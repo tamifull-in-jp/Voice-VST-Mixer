@@ -158,10 +158,10 @@ private:
             while (scanner.scanNextFile (true, name)) {}
         }
         pluginBox.clear();
-        auto types = knownPlugins.getTypes();
-        types.sort ([] (const juce::PluginDescription& a, const juce::PluginDescription& b)
-                    { return a.name.compareIgnoreCase (b.name); });
-        descriptions = types;
+        descriptions = knownPlugins.getTypes();
+        std::sort (descriptions.begin(), descriptions.end(),
+                   [] (const juce::PluginDescription& a, const juce::PluginDescription& b)
+                   { return a.name.compareIgnoreCase (b.name) < 0; });
         for (int i = 0; i < descriptions.size(); ++i)
             if (! descriptions[i].isInstrument)
                 pluginBox.addItem (descriptions[i].name + " (" + descriptions[i].manufacturerName + ")", i + 1);
