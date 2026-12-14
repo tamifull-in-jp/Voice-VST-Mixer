@@ -136,8 +136,14 @@ public:
                 juce::AudioBuffer<float> view (channels, 2, bufferToFill.numSamples);
                 juce::MidiBuffer midi;
                 for (auto& slot : chain)
-                    if (! slot->bypassed.load())
-                        slot->plugin->processBlock (view, midi);
+                {
+                    if (slot->bypassed.load())
+                        continue;
+                    slot->plugin->processBlock (view, midi);
+                    // mono専用プラグインは左だけ書くので、右へ複製してセンターにする
+                    if (slot->plugin->getTotalNumOutputChannels() == 1)
+                        view.copyFrom (1, 0, view, 0, 0, view.getNumSamples());
+                }
             }
         }
 
@@ -408,7 +414,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.3.1"; }
+    const juce::String getApplicationVersion() override { return "0.3.2"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));

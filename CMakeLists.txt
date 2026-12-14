@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LatencyProbe VERSION 0.3.1)
+project(LatencyProbe VERSION 0.3.2)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -8,7 +8,9 @@ FetchContent_Declare(JUCE
 FetchContent_MakeAvailable(JUCE)
 juce_add_gui_app(LatencyProbe
   PRODUCT_NAME "LatencyProbe"
-  COMPANY_NAME "tami")
+  COMPANY_NAME "tami"
+  ICON_BIG Assets/icon.png
+  ICON_SMALL Assets/icon.png)
 target_sources(LatencyProbe PRIVATE Source/Main.cpp)
 juce_generate_juce_header(LatencyProbe)
 target_compile_definitions(LatencyProbe PRIVATE
