@@ -83,67 +83,6 @@ public:
     }
 private:
 
-    void openFxWindow()
-    {
-        struct FxContent : public juce::Component
-        {
-            MainComponent& owner;
-            explicit FxContent (MainComponent& o) : owner (o)
-            {
-                for (auto* c : std::initializer_list<juce::Component*> {
-                        &owner.gateLabel, &owner.gateSlider, &owner.compLabel, &owner.compSlider,
-                        &owner.ratioLabel, &owner.ratioSlider, &owner.limiterLabel, &owner.limiterSlider,
-                        &owner.lcLabel, &owner.lcSlider, &owner.hcLabel, &owner.hcSlider })
-                    addAndMakeVisible (c);
-                for (int i = 0; i < 8; ++i)
-                {
-                    owner.eqSliders[(size_t) i].setSliderStyle (juce::Slider::LinearVertical);
-                    owner.eqSliders[(size_t) i].setTextBoxStyle (juce::Slider::TextBoxBelow, false, 56, 20);
-                    addAndMakeVisible (owner.eqLabels[(size_t) i]);
-                    addAndMakeVisible (owner.eqSliders[(size_t) i]);
-                }
-                setSize (640, 520);
-            }
-            void resized() override
-            {
-                auto area = getLocalBounds().reduced (12);
-                auto row = [&area] (juce::Label& lb, juce::Slider& sl)
-                {
-                    auto r = area.removeFromTop (28);
-                    lb.setBounds (r.removeFromLeft (110)); sl.setBounds (r);
-                };
-                row (owner.gateLabel, owner.gateSlider);
-                row (owner.compLabel, owner.compSlider);
-                row (owner.ratioLabel, owner.ratioSlider);
-                row (owner.limiterLabel, owner.limiterSlider);
-                row (owner.lcLabel, owner.lcSlider);
-                row (owner.hcLabel, owner.hcSlider);
-                area.removeFromTop (10);
-                const int w = area.getWidth() / 8;
-                for (int i = 0; i < 8; ++i)
-                {
-                    auto cell = area.removeFromLeft (w);
-                    owner.eqLabels[(size_t) i].setBounds (cell.removeFromTop (20));
-                    owner.eqSliders[(size_t) i].setBounds (cell);
-                }
-            }
-        };
-        struct FxWindow : public juce::DocumentWindow
-        {
-            explicit FxWindow (MainComponent& o)
-                : DocumentWindow (juce::String::fromUTF8 ("FX+ 標準FX"),
-                                  juce::Colours::darkgrey, DocumentWindow::closeButton)
-            {
-                setUsingNativeTitleBar (true);
-                setContentOwned (new FxContent (o), true);
-                centreWithSize (getWidth(), getHeight());
-                setVisible (true);
-            }
-            void closeButtonPressed() override { setVisible (false); }
-        };
-        fxWindow = std::make_unique<FxWindow> (*this);
-    }
-
     void timerCallback() override
     {
         if (ready.exchange (false))
@@ -628,6 +567,67 @@ private:
             chain.erase (chain.begin() + row);
         }
         chainList.updateContent();
+    }
+
+    void openFxWindow()
+    {
+        struct FxContent : public juce::Component
+        {
+            MainComponent& owner;
+            explicit FxContent (MainComponent& o) : owner (o)
+            {
+                for (auto* c : std::initializer_list<juce::Component*> {
+                        &owner.gateLabel, &owner.gateSlider, &owner.compLabel, &owner.compSlider,
+                        &owner.ratioLabel, &owner.ratioSlider, &owner.limiterLabel, &owner.limiterSlider,
+                        &owner.lcLabel, &owner.lcSlider, &owner.hcLabel, &owner.hcSlider })
+                    addAndMakeVisible (c);
+                for (int i = 0; i < 8; ++i)
+                {
+                    owner.eqSliders[(size_t) i].setSliderStyle (juce::Slider::LinearVertical);
+                    owner.eqSliders[(size_t) i].setTextBoxStyle (juce::Slider::TextBoxBelow, false, 56, 20);
+                    addAndMakeVisible (owner.eqLabels[(size_t) i]);
+                    addAndMakeVisible (owner.eqSliders[(size_t) i]);
+                }
+                setSize (640, 520);
+            }
+            void resized() override
+            {
+                auto area = getLocalBounds().reduced (12);
+                auto row = [&area] (juce::Label& lb, juce::Slider& sl)
+                {
+                    auto r = area.removeFromTop (28);
+                    lb.setBounds (r.removeFromLeft (110)); sl.setBounds (r);
+                };
+                row (owner.gateLabel, owner.gateSlider);
+                row (owner.compLabel, owner.compSlider);
+                row (owner.ratioLabel, owner.ratioSlider);
+                row (owner.limiterLabel, owner.limiterSlider);
+                row (owner.lcLabel, owner.lcSlider);
+                row (owner.hcLabel, owner.hcSlider);
+                area.removeFromTop (10);
+                const int w = area.getWidth() / 8;
+                for (int i = 0; i < 8; ++i)
+                {
+                    auto cell = area.removeFromLeft (w);
+                    owner.eqLabels[(size_t) i].setBounds (cell.removeFromTop (20));
+                    owner.eqSliders[(size_t) i].setBounds (cell);
+                }
+            }
+        };
+        struct FxWindow : public juce::DocumentWindow
+        {
+            explicit FxWindow (MainComponent& o)
+                : DocumentWindow (juce::String::fromUTF8 ("FX+ 標準FX"),
+                                  juce::Colours::darkgrey, DocumentWindow::closeButton)
+            {
+                setUsingNativeTitleBar (true);
+                setContentOwned (new FxContent (o), true);
+                centreWithSize (getWidth(), getHeight());
+                setVisible (true);
+            }
+            void closeButtonPressed() override { setVisible (false); }
+        };
+        fxWindow = std::make_unique<FxWindow> (*this);
     }
 
     void timerCallback() override
