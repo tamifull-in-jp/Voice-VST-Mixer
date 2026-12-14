@@ -26,6 +26,99 @@ struct PluginSlot
     std::atomic<bool> bypassed { false };
 };
 
+
+class SpectrumComponent : public juce::Component, private juce::Timer
+{
+public:
+    SpectrumComponent() { startTimerHz (30); }
+    void pushSamples (const float* data, int num)
+    {
+        for (int i = 0; i < num; ++i)
+        {
+            fifo[(size_t) fifoIndex++] = data[i];
+            if (fifoIndex >= fftSize) { fifoIndex = 0; ready.store (true); }
+        }
+    }
+    void paint (juce::Graphics& g) override
+    {
+        auto bounds = getLocalBounds().toFloat();
+        g.fillAll (juce::Colour (0xff101826));
+        const float labelW = 34.0f;
+        auto plot = bounds.withTrimmedLeft (labelW);
+        auto yFor = [&] (float db) { return plot.getY() + (5.0f - db) / 65.0f * plot.getHeight(); };
+        const struct { float db; juce::Colour c; } lines[] = {
+            { 5.0f, juce::Colours::grey }, { 0.0f, juce::Colours::red },
+            { -10.0f, juce::Colours::yellow }, { -20.0f, juce::Colours::darkgrey },
+            { -40.0f, juce::Colours::darkgrey }, { -60.0f, juce::Colours::darkgrey } };
+        g.setFont (11.0f);
+        for (auto& l : lines)
+        {
+            g.setColour (l.c.withAlpha (0.7f));
+            g.drawHorizontalLine ((int) yFor (l.db), plot.getX(), plot.getRight());
+            g.setColour (juce::Colours::lightgrey);
+            g.drawText (juce::String ((int) l.db), 0, (int) yFor (l.db) - 7, (int) labelW - 4, 14,
+                        juce::Justification::centredRight);
+        }
+        const int bands = 31;
+        const float bw = plot.getWidth() / bands;
+        for (int b = 0; b < bands; ++b)
+        {
+            const float db = bandDb[(size_t) b];
+            const float x = plot.getX() + b * bw;
+            g.setColour (db > 0.0f ? juce::Colours::red : juce::Colour (0xff35c4e8));
+            g.fillRect (x + 1.0f, yFor (juce::jmax (db, -60.0f)), bw - 2.0f,
+                        yFor (-60.0f) - yFor (juce::jmax (db, -60.0f)));
+            g.setColour (juce::Colours::white);
+            g.fillRect (x + 1.0f, yFor (peakDb[(size_t) b]) - 1.0f, bw - 2.0f, 2.0f);
+        }
+    }
+private:
+    void timerCallback() override
+    {
+        if (ready.exchange (false))
+        {
+            std::copy (fifo.begin(), fifo.end(), fftData.begin());
+            window.multiplyWithWindowingTable (fftData.data(), fftSize);
+            fft.performFrequencyOnlyForwardTransform (fftData.data());
+            const double sr = sampleRate.load();
+            for (int b = 0; b < 31; ++b)
+            {
+                const double f0 = 20.0 * std::pow (1000.0, b / 31.0);
+                const double f1 = 20.0 * std::pow (1000.0, (b + 1) / 31.0);
+                int i0 = juce::jmax (1, (int) (f0 * fftSize / sr));
+                int i1 = juce::jmax (i0 + 1, (int) (f1 * fftSize / sr));
+                float mag = 0.0f;
+                for (int i = i0; i < juce::jmin (i1, fftSize / 2); ++i)
+                    mag = juce::jmax (mag, fftData[(size_t) i]);
+                const float db = juce::Decibels::gainToDecibels (mag / (fftSize * 0.25f), -60.0f);
+                bandDb[(size_t) b] = juce::jlimit (-60.0f, 5.0f, db);
+                if (bandDb[(size_t) b] >= peakDb[(size_t) b])
+                { peakDb[(size_t) b] = bandDb[(size_t) b]; peakHold[(size_t) b] = 60; }
+            }
+        }
+        for (int b = 0; b < 31; ++b)
+        {
+            if (peakHold[(size_t) b] > 0) --peakHold[(size_t) b];
+            else peakDb[(size_t) b] = juce::jmax (bandDb[(size_t) b], peakDb[(size_t) b] - 10.0f / 30.0f);
+        }
+        repaint();
+    }
+public:
+    std::atomic<double> sampleRate { 48000.0 };
+private:
+    static constexpr int fftOrder = 11;
+    static constexpr int fftSize = 1 << fftOrder;
+    juce::dsp::FFT fft { fftOrder };
+    juce::dsp::WindowingFunction<float> window { fftSize, juce::dsp::WindowingFunction<float>::hann };
+    std::array<float, fftSize> fifo {};
+    std::array<float, fftSize * 2> fftData {};
+    int fifoIndex = 0;
+    std::atomic<bool> ready { false };
+    std::array<float, 31> bandDb {};
+    std::array<float, 31> peakDb {};
+    std::array<int, 31> peakHold {};
+};
+
 class MainComponent : public juce::AudioAppComponent,
                       private juce::Timer,
                       private juce::ListBoxModel
@@ -46,6 +139,14 @@ public:
         scanButton.onClick = [this] { scanPlugins(); };
         addAndMakeVisible (scanButton);
         addAndMakeVisible (pluginBox);
+        categoryBox.addItem (juce::String::fromUTF8 ("すべて"), 1);
+        categoryBox.addItem (juce::String::fromUTF8 ("ゲイン・EQ類"), 2);
+        categoryBox.addItem (juce::String::fromUTF8 ("ダイナミクス"), 3);
+        categoryBox.addItem (juce::String::fromUTF8 ("空間系"), 4);
+        categoryBox.addItem (juce::String::fromUTF8 ("その他"), 5);
+        categoryBox.setSelectedId (1, juce::dontSendNotification);
+        categoryBox.onChange = [this] { populatePluginBox(); };
+        addAndMakeVisible (categoryBox);
         addButton.onClick = [this] { addSelected(); };
         addAndMakeVisible (addButton);
         editorButton.onClick = [this] { openEditor(); };
@@ -61,13 +162,32 @@ public:
         statusLabel.setJustificationType (juce::Justification::centredLeft);
         addAndMakeVisible (statusLabel);
 
+        addAndMakeVisible (spectrum);
+        auto setupSlider = [this] (juce::Slider& sl, juce::Label& lb, const char* name,
+                                   double lo, double hi, double def, const char* suffix)
+        {
+            sl.setRange (lo, hi, 0.1); sl.setValue (def);
+            sl.setTextValueSuffix (suffix);
+            lb.setText (juce::String::fromUTF8 (name), juce::dontSendNotification);
+            addAndMakeVisible (sl); addAndMakeVisible (lb);
+        };
+        setupSlider (inGainSlider, inGainLabel, "入力ゲイン", -12, 24, 0, " dB");
+        setupSlider (gateSlider, gateLabel, "ゲート", -60, 0, -50, " dB");
+        setupSlider (compSlider, compLabel, "コンプ閾値", -40, 0, -18, " dB");
+        setupSlider (ratioSlider, ratioLabel, "比率", 1, 10, 3, " :1");
+        setupSlider (limiterSlider, limiterLabel, "リミッター", -12, 0, -1, " dB");
+        setupSlider (lcSlider, lcLabel, "ローカット", 20, 300, 80, " Hz");
+        setupSlider (hcSlider, hcLabel, "ハイカット", 4000, 20000, 16000, " Hz");
+        const char* eqNames[8] = { "62", "125", "250", "500", "1k", "2k", "4k", "8k" };
+        for (int i = 0; i < 8; ++i)
+            setupSlider (eqSliders[(size_t) i], eqLabels[(size_t) i], eqNames[i], -15, 15, 0, " dB");
         chainList.setModel (this);
         chainList.setRowHeight (26);
         addAndMakeVisible (chainList);
 
         loadPluginCache();
 
-        setSize (780, 840);
+        setSize (820, 1020);
         setAudioChannels (2, 2);
         startTimerHz (4);
     }
@@ -82,6 +202,8 @@ public:
     {
         currentBlockSize = samplesPerBlock;
         currentSampleRate = sampleRate;
+        spectrum.sampleRate.store (sampleRate);
+        for (auto& ch : biquadState) for (auto& st : ch) st = {};
         const juce::ScopedLock lock (chainLock);
         for (auto& slot : chain)
         {
@@ -125,6 +247,33 @@ public:
             }
         }
 
+
+        // ---- 標準FX 前段: 入力ゲイン -> ゲート -> EQ ----
+        {
+            const float inGain = juce::Decibels::decibelsToGain ((float) inGainSlider.getValue());
+            const float gateThresh = juce::Decibels::decibelsToGain ((float) gateSlider.getValue());
+            const double sr = currentSampleRate > 0 ? currentSampleRate : 48000.0;
+            updateCoeffs (sr);
+            const float attack = std::exp (-1.0f / (0.002f * (float) sr));
+            const float release = std::exp (-1.0f / (0.100f * (float) sr));
+            for (int i = 0; i < bufferToFill.numSamples; ++i)
+            {
+                float x[2] = { 0.0f, 0.0f };
+                for (int ch = 0; ch < 2 && ch < buffer.getNumChannels(); ++ch)
+                    x[ch] = buffer.getSample (ch, bufferToFill.startSample + i) * inGain;
+                const float level = juce::jmax (std::abs (x[0]), std::abs (x[1]));
+                env = level > env ? attack * env + (1.0f - attack) * level
+                                  : release * env + (1.0f - release) * level;
+                const float gateGain = env >= gateThresh ? 1.0f : env / juce::jmax (gateThresh, 1.0e-6f) * 0.1f;
+                for (int ch = 0; ch < 2 && ch < buffer.getNumChannels(); ++ch)
+                {
+                    float y = x[ch] * gateGain;
+                    for (int b = 0; b < 10; ++b)
+                        y = processBiquad (coeffs[(size_t) b], biquadState[(size_t) ch][(size_t) b], y);
+                    buffer.setSample (ch, bufferToFill.startSample + i, y);
+                }
+            }
+        }
         {
             const juce::ScopedTryLock tryLock (chainLock);
             if (tryLock.isLocked() && buffer.getNumChannels() >= 1)
@@ -147,6 +296,34 @@ public:
             }
         }
 
+
+        // ---- 標準FX 後段: コンプ -> リミッター ----
+        {
+            const float thresh = juce::Decibels::decibelsToGain ((float) compSlider.getValue());
+            const float ratio = (float) ratioSlider.getValue();
+            const float ceiling = juce::Decibels::decibelsToGain ((float) limiterSlider.getValue());
+            const double sr = currentSampleRate > 0 ? currentSampleRate : 48000.0;
+            const float attack = std::exp (-1.0f / (0.005f * (float) sr));
+            const float release = std::exp (-1.0f / (0.150f * (float) sr));
+            for (int i = 0; i < bufferToFill.numSamples; ++i)
+            {
+                float x[2] = { 0.0f, 0.0f };
+                for (int ch = 0; ch < 2 && ch < buffer.getNumChannels(); ++ch)
+                    x[ch] = buffer.getSample (ch, bufferToFill.startSample + i);
+                const float level = juce::jmax (std::abs (x[0]), std::abs (x[1]));
+                compEnv = level > compEnv ? attack * compEnv + (1.0f - attack) * level
+                                          : release * compEnv + (1.0f - release) * level;
+                float gr = 1.0f;
+                if (compEnv > thresh && ratio > 1.0f)
+                    gr = std::pow (thresh / compEnv, 1.0f - 1.0f / ratio);
+                for (int ch = 0; ch < 2 && ch < buffer.getNumChannels(); ++ch)
+                    buffer.setSample (ch, bufferToFill.startSample + i,
+                                      juce::jlimit (-ceiling, ceiling, x[ch] * gr));
+            }
+            if (buffer.getNumChannels() > 0)
+                spectrum.pushSamples (buffer.getReadPointer (0, bufferToFill.startSample),
+                                      bufferToFill.numSamples);
+        }
         for (int out = 0; out < maxOut; ++out)
             if (activeOut[out])
                 buffer.applyGain (out, bufferToFill.startSample, bufferToFill.numSamples, gain);
@@ -165,8 +342,9 @@ public:
         infoLabel.setBounds (area.removeFromTop (54));
         gainSlider.setBounds (area.removeFromTop (32));
         auto row = area.removeFromTop (34);
-        scanButton.setBounds (row.removeFromLeft (130));
-        pluginBox.setBounds (row.removeFromLeft (280));
+        scanButton.setBounds (row.removeFromLeft (120));
+        categoryBox.setBounds (row.removeFromLeft (120));
+        pluginBox.setBounds (row.removeFromLeft (220));
         addButton.setBounds (row.removeFromLeft (80));
         editorButton.setBounds (row.removeFromLeft (60));
         bypassButton.setBounds (row.removeFromLeft (70));
@@ -174,6 +352,25 @@ public:
         downButton.setBounds (row.removeFromLeft (40));
         removeButton.setBounds (row);
         statusLabel.setBounds (area.removeFromTop (30));
+        spectrum.setBounds (area.removeFromTop (170));
+        auto fxRow = [&area] (juce::Label& lb, juce::Slider& sl)
+        {
+            auto r = area.removeFromTop (26);
+            lb.setBounds (r.removeFromLeft (110)); sl.setBounds (r);
+        };
+        fxRow (inGainLabel, inGainSlider); fxRow (gateLabel, gateSlider);
+        fxRow (compLabel, compSlider); fxRow (ratioLabel, ratioSlider);
+        fxRow (limiterLabel, limiterSlider); fxRow (lcLabel, lcSlider); fxRow (hcLabel, hcSlider);
+        {
+            auto r = area.removeFromTop (26);
+            const int w = r.getWidth() / 8;
+            for (int i = 0; i < 8; ++i)
+            {
+                auto cell = r.removeFromLeft (w);
+                eqLabels[(size_t) i].setBounds (cell.removeFromLeft (32));
+                eqSliders[(size_t) i].setBounds (cell);
+            }
+        }
         chainList.setBounds (area.removeFromTop (140));
         selector.setBounds (area);
     }
@@ -212,8 +409,29 @@ private:
         std::sort (descriptions.begin(), descriptions.end(),
                    [] (const juce::PluginDescription& a, const juce::PluginDescription& b)
                    { return a.name.compareIgnoreCase (b.name) < 0; });
+        const int cat = categoryBox.getSelectedId();
+        auto matches = [cat] (const juce::PluginDescription& d)
+        {
+            const auto c = d.category.toLowerCase();
+            const auto n = d.name.toLowerCase();
+            auto has = [&] (std::initializer_list<const char*> words)
+            {
+                for (auto* w : words) if (c.contains (w) || n.contains (w)) return true;
+                return false;
+            };
+            switch (cat)
+            {
+                case 2: return has ({ "eq", "equali", "filter", "gain", "volume", "channel strip" });
+                case 3: return has ({ "dynamics", "compress", "limiter", "gate", "expander", "de-ess", "leveler" });
+                case 4: return has ({ "reverb", "delay", "echo", "chorus", "phaser", "flanger", "modulation", "spatial" });
+                case 5: return ! has ({ "eq", "equali", "filter", "gain", "volume", "channel strip",
+                                         "dynamics", "compress", "limiter", "gate", "expander", "de-ess", "leveler",
+                                         "reverb", "delay", "echo", "chorus", "phaser", "flanger", "modulation", "spatial" });
+                default: return true;
+            }
+        };
         for (int i = 0; i < descriptions.size(); ++i)
-            if (! descriptions[i].isInstrument)
+            if (! descriptions[i].isInstrument && matches (descriptions[i]))
                 pluginBox.addItem (descriptions[i].name + " (" + descriptions[i].manufacturerName + ")", i + 1);
     }
 
@@ -385,6 +603,36 @@ private:
         chainList.repaint();
     }
 
+
+    struct Biquad { float b0=1,b1=0,b2=0,a1=0,a2=0; };
+    struct BiquadState { float x1=0,x2=0,y1=0,y2=0; };
+    static float processBiquad (const Biquad& c, BiquadState& st, float x)
+    {
+        const float y = c.b0 * x + c.b1 * st.x1 + c.b2 * st.x2 - c.a1 * st.y1 - c.a2 * st.y2;
+        st.x2 = st.x1; st.x1 = x; st.y2 = st.y1; st.y1 = y;
+        return y;
+    }
+    void updateCoeffs (double sr)
+    {
+        auto make = [sr] (double freq, double gainDb, double q, int type) // 0=peak 1=lowcut 2=highcut
+        {
+            const double w = 2.0 * juce::MathConstants<double>::pi * juce::jlimit (10.0, sr * 0.45, freq) / sr;
+            const double alpha = std::sin (w) / (2.0 * q);
+            const double cw = std::cos (w);
+            const double A = std::pow (10.0, gainDb / 40.0);
+            double b0,b1,b2,a0,a1,a2;
+            if (type == 1)      { b0=(1+cw)/2; b1=-(1+cw); b2=(1+cw)/2; a0=1+alpha; a1=-2*cw; a2=1-alpha; }
+            else if (type == 2) { b0=(1-cw)/2; b1=(1-cw);  b2=(1-cw)/2; a0=1+alpha; a1=-2*cw; a2=1-alpha; }
+            else { b0=1+alpha*A; b1=-2*cw; b2=1-alpha*A; a0=1+alpha/A; a1=-2*cw; a2=1-alpha/A; }
+            return Biquad { (float)(b0/a0), (float)(b1/a0), (float)(b2/a0), (float)(a1/a0), (float)(a2/a0) };
+        };
+        coeffs[0] = make (lcSlider.getValue(), 0, 0.707, 1);
+        const double freqs[8] = { 62,125,250,500,1000,2000,4000,8000 };
+        for (int i = 0; i < 8; ++i)
+            coeffs[(size_t) i + 1] = make (freqs[i], eqSliders[(size_t) i].getValue(), 1.0, 0);
+        coeffs[9] = make (hcSlider.getValue(), 0, 0.707, 2);
+    }
+
     juce::AudioPluginFormatManager formatManager;
     juce::KnownPluginList knownPlugins;
     juce::Array<juce::PluginDescription> descriptions;
@@ -398,6 +646,7 @@ private:
     juce::Label infoLabel;
     juce::TextButton scanButton { juce::String::fromUTF8 ("VST3をスキャン") };
     juce::ComboBox pluginBox;
+    juce::ComboBox categoryBox;
     juce::TextButton addButton { juce::String::fromUTF8 ("追加") };
     juce::TextButton editorButton { juce::String::fromUTF8 ("開く") };
     juce::TextButton bypassButton { juce::String::fromUTF8 ("M切替") };
@@ -405,6 +654,14 @@ private:
     juce::TextButton downButton { juce::String::fromUTF8 ("↓") };
     juce::TextButton removeButton { juce::String::fromUTF8 ("削除") };
     juce::Label statusLabel;
+    SpectrumComponent spectrum;
+    juce::Slider inGainSlider, gateSlider, compSlider, ratioSlider, limiterSlider, lcSlider, hcSlider;
+    juce::Label inGainLabel, gateLabel, compLabel, ratioLabel, limiterLabel, lcLabel, hcLabel;
+    std::array<juce::Slider, 8> eqSliders;
+    std::array<juce::Label, 8> eqLabels;
+    std::array<Biquad, 10> coeffs;
+    std::array<std::array<BiquadState, 10>, 2> biquadState;
+    float env = 0.0f, compEnv = 0.0f;
     juce::ListBox chainList;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
@@ -414,7 +671,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.3.2"; }
+    const juce::String getApplicationVersion() override { return "0.4.0"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
