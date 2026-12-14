@@ -208,15 +208,34 @@ public:
             setupSlider (eqSliders[(size_t) i], eqLabels[(size_t) i], eqNames[i], -15, 15, 0, " dB");
         fxButton.onClick = [this] { openFxWindow(); };
         addAndMakeVisible (fxButton);
+        auto stripSlider = [this] (juce::Slider& sl, juce::Label& lb, const char* name,
+                                   double lo, double hi, double def, const char* suffix)
+        {
+            lb.setText (juce::String::fromUTF8 (name), juce::dontSendNotification);
+            sl.setRange (lo, hi, 0.01); sl.setValue (def);
+            sl.setTextValueSuffix (suffix);
+            addAndMakeVisible (lb); addAndMakeVisible (sl);
+        };
+        stripSlider (streamSlider, streamLabel, "配信へ", 0, 1.5, 1.0, "");
+        stripSlider (talkbackSlider, talkbackLabel, "トークバック", 0, 1.5, 0.0, "");
+        stripSlider (panSlider, panLabel, "PAN", -50, 50, 0, "");
+        panSlider.setDoubleClickReturnValue (true, 0.0);
+        muteButton.setClickingTogglesState (true);
+        soloButton.setClickingTogglesState (true);
+        addAndMakeVisible (muteButton);
+        addAndMakeVisible (soloButton);
+        addAndMakeVisible (channelNameLabel);
+        channelNameLabel.setText (juce::String::fromUTF8 ("声マイク"), juce::dontSendNotification);
+        channelNameLabel.setFont (juce::FontOptions (20.0f, juce::Font::bold));
         chainList.setModel (this);
         chainList.setRowHeight (38);
         addAndMakeVisible (chainList);
 
         loadPluginCache();
 
-        setSize (820, 1020);
+        setSize (820, 860);
         setAudioChannels (2, 2);
-        startTimerHz (4);
+        startTimerHz (15);
     }
 
     ~MainComponent() override
@@ -345,7 +364,8 @@ public:
         const auto activeOut = device->getActiveOutputChannels();
         const auto maxIn  = activeIn.getHighestBit() + 1;
         const auto maxOut = activeOut.getHighestBit() + 1;
-        const float gain = (float) gainSlider.getValue();
+        const float gain = muteButton.getToggleState() ? 0.0f
+            : (float) (gainSlider.getValue() * streamSlider.getValue());
         auto& buffer = *bufferToFill.buffer;
 
         for (int out = 0; out < maxOut; ++out)
@@ -399,9 +419,20 @@ public:
         if (buffer.getNumChannels() > 0)
             spectrum.pushSamples (buffer.getReadPointer (0, bufferToFill.startSample),
                                   bufferToFill.numSamples);
-        for (int out = 0; out < maxOut; ++out)
-            if (activeOut[out])
-                buffer.applyGain (out, bufferToFill.startSample, bufferToFill.numSamples, gain);
+        {
+            const float pan = (float) panSlider.getValue() / 50.0f; // -1..1
+            const float lGain = gain * std::sqrt (juce::jlimit (0.0f, 1.0f, 1.0f - pan));
+            const float rGain = gain * std::sqrt (juce::jlimit (0.0f, 1.0f, 1.0f + pan));
+            if (maxOut > 0 && activeOut[0])
+                buffer.applyGain (0, bufferToFill.startSample, bufferToFill.numSamples, lGain);
+            if (maxOut > 1 && activeOut[1])
+                buffer.applyGain (1, bufferToFill.startSample, bufferToFill.numSamples, rGain);
+            float peak = 0.0f;
+            for (int ch = 0; ch < juce::jmin (2, buffer.getNumChannels()); ++ch)
+                peak = juce::jmax (peak, buffer.getMagnitude (ch, bufferToFill.startSample,
+                                                               bufferToFill.numSamples));
+            meterPeak.store (peak);
+        }
     }
 
     void releaseResources() override
@@ -416,26 +447,52 @@ public:
     {
         auto area = getLocalBounds().reduced (12);
         infoLabel.setBounds (area.removeFromTop (54));
-        gainSlider.setBounds (area.removeFromTop (32));
-        auto row = area.removeFromTop (34);
-        scanButton.setBounds (row.removeFromLeft (120));
-        categoryBox.setBounds (row.removeFromLeft (120));
-        pluginBox.setBounds (row.removeFromLeft (220));
-        addButton.setBounds (row.removeFromLeft (80));
-        editorButton.setBounds (row.removeFromLeft (60));
-        bypassButton.setBounds (row.removeFromLeft (70));
-        upButton.setBounds (row.removeFromLeft (40));
-        downButton.setBounds (row.removeFromLeft (40));
-        removeButton.setBounds (row);
-        statusLabel.setBounds (area.removeFromTop (30));
-        spectrum.setBounds (area.removeFromTop (186));
+        // チャンネルストリップ (声マイク)
+        auto strip = area.removeFromTop (300);
+        strip = strip.removeFromLeft (360);
+        channelNameLabel.setBounds (strip.removeFromTop (32));
+        auto row = [&strip] (juce::Label& lb, juce::Slider& sl)
         {
-            auto r = area.removeFromTop (30);
-            inGainLabel.setBounds (r.removeFromLeft (110));
-            inGainSlider.setBounds (r);
+            auto r = strip.removeFromTop (34);
+            lb.setBounds (r.removeFromLeft (110)); sl.setBounds (r);
+        };
+        row (inGainLabel, inGainSlider);
+        row (streamLabel, streamSlider);
+        row (talkbackLabel, talkbackSlider);
+        row (panLabel, panSlider);
+        {
+            auto r = strip.removeFromTop (40);
+            muteButton.setBounds (r.removeFromLeft (80));
+            soloButton.setBounds (r.removeFromLeft (90));
+            fxButton.setBounds (r.removeFromLeft (90));
         }
-        chainList.setBounds (area.removeFromTop (140));
+        meterBounds = strip.removeFromTop (28);
+        // FX+窓へ移す部品は表では隠す
+        for (auto* c : std::initializer_list<juce::Component*> {
+                &scanButton, &categoryBox, &pluginBox, &addButton, &editorButton,
+                &bypassButton, &upButton, &downButton, &removeButton, &statusLabel,
+                &chainList, &spectrum, &gainSlider })
+            if (c->getParentComponent() == this)
+                c->setBounds ({});
         selector.setBounds (area);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colour (0xff141e2c));
+        // OBS式メーター
+        auto r = meterBounds.toFloat();
+        g.setColour (juce::Colour (0xff0a0f16));
+        g.fillRoundedRectangle (r, 4.0f);
+        const float db = juce::Decibels::gainToDecibels (meterPeak.load(), -60.0f);
+        const float frac = juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 60.0f);
+        auto bar = r.withWidth (r.getWidth() * frac);
+        g.setColour (db > -3.0f ? juce::Colours::red
+                     : db > -10.0f ? juce::Colours::yellow : juce::Colour (0xff35e08a));
+        g.fillRoundedRectangle (bar, 4.0f);
+        g.setColour (juce::Colours::white);
+        g.setFont (12.0f);
+        g.drawText (juce::String (db, 1) + " dB", meterBounds, juce::Justification::centredRight);
     }
 
     int getNumRows() override { return (int) chain.size(); }
@@ -997,47 +1054,34 @@ private:
             explicit FxContent (MainComponent& o) : owner (o)
             {
                 for (auto* c : std::initializer_list<juce::Component*> {
-                        &owner.gateLabel, &owner.gateSlider, &owner.compLabel, &owner.compSlider,
-                        &owner.ratioLabel, &owner.ratioSlider, &owner.limiterLabel, &owner.limiterSlider,
-                        &owner.lcLabel, &owner.lcSlider, &owner.hcLabel, &owner.hcSlider })
+                        &owner.scanButton, &owner.categoryBox, &owner.pluginBox, &owner.addButton,
+                        &owner.editorButton, &owner.bypassButton, &owner.upButton, &owner.downButton,
+                        &owner.removeButton, &owner.statusLabel, &owner.chainList, &owner.spectrum })
                     addAndMakeVisible (c);
-                for (int i = 0; i < 8; ++i)
-                {
-                    owner.eqSliders[(size_t) i].setSliderStyle (juce::Slider::LinearVertical);
-                    owner.eqSliders[(size_t) i].setTextBoxStyle (juce::Slider::TextBoxBelow, false, 56, 20);
-                    addAndMakeVisible (owner.eqLabels[(size_t) i]);
-                    addAndMakeVisible (owner.eqSliders[(size_t) i]);
-                }
-                setSize (640, 520);
+                setSize (780, 640);
             }
             void resized() override
             {
                 auto area = getLocalBounds().reduced (12);
-                auto row = [&area] (juce::Label& lb, juce::Slider& sl)
-                {
-                    auto r = area.removeFromTop (28);
-                    lb.setBounds (r.removeFromLeft (110)); sl.setBounds (r);
-                };
-                row (owner.gateLabel, owner.gateSlider);
-                row (owner.compLabel, owner.compSlider);
-                row (owner.ratioLabel, owner.ratioSlider);
-                row (owner.limiterLabel, owner.limiterSlider);
-                row (owner.lcLabel, owner.lcSlider);
-                row (owner.hcLabel, owner.hcSlider);
-                area.removeFromTop (10);
-                const int w = area.getWidth() / 8;
-                for (int i = 0; i < 8; ++i)
-                {
-                    auto cell = area.removeFromLeft (w);
-                    owner.eqLabels[(size_t) i].setBounds (cell.removeFromTop (20));
-                    owner.eqSliders[(size_t) i].setBounds (cell);
-                }
+                auto row = area.removeFromTop (34);
+                owner.scanButton.setBounds (row.removeFromLeft (120));
+                owner.categoryBox.setBounds (row.removeFromLeft (130));
+                owner.pluginBox.setBounds (row.removeFromLeft (220));
+                owner.addButton.setBounds (row.removeFromLeft (60));
+                owner.editorButton.setBounds (row.removeFromLeft (50));
+                owner.bypassButton.setBounds (row.removeFromLeft (60));
+                owner.upButton.setBounds (row.removeFromLeft (36));
+                owner.downButton.setBounds (row.removeFromLeft (36));
+                owner.removeButton.setBounds (row);
+                owner.statusLabel.setBounds (area.removeFromTop (28));
+                owner.spectrum.setBounds (area.removeFromTop (200));
+                owner.chainList.setBounds (area);
             }
         };
         struct FxWindow : public juce::DocumentWindow
         {
             explicit FxWindow (MainComponent& o)
-                : DocumentWindow (juce::String::fromUTF8 ("FX+ 標準FX"),
+                : DocumentWindow (juce::String::fromUTF8 ("FX+ 声マイク"),
                                   juce::Colours::darkgrey, DocumentWindow::closeButton)
             {
                 setUsingNativeTitleBar (true);
@@ -1082,6 +1126,7 @@ private:
                            + juce::String (inMs + outMs + plugMs, 2) + "ms",
                            juce::dontSendNotification);
         chainList.repaint();
+        repaint (meterBounds);
     }
 
 
@@ -1137,6 +1182,13 @@ private:
     juce::Label statusLabel;
     SpectrumComponent spectrum;
     juce::TextButton fxButton { "FX+" };
+    juce::Label channelNameLabel;
+    juce::Slider streamSlider, talkbackSlider, panSlider;
+    juce::Label streamLabel, talkbackLabel, panLabel;
+    juce::TextButton muteButton { "M" };
+    juce::TextButton soloButton { "SOLO" };
+    juce::Rectangle<int> meterBounds;
+    std::atomic<float> meterPeak { 0.0f };
     std::unique_ptr<juce::DocumentWindow> fxWindow;
     juce::Slider inGainSlider, gateSlider, compSlider, ratioSlider, limiterSlider, lcSlider, hcSlider;
     juce::Label inGainLabel, gateLabel, compLabel, ratioLabel, limiterLabel, lcLabel, hcLabel;
@@ -1154,7 +1206,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.6.0"; }
+    const juce::String getApplicationVersion() override { return "0.7.0"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
