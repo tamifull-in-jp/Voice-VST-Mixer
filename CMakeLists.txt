@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LatencyProbe VERSION 0.1.0)
+project(LatencyProbe VERSION 0.2.0)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -14,8 +14,12 @@ juce_generate_juce_header(LatencyProbe)
 target_compile_definitions(LatencyProbe PRIVATE
   JUCE_WEB_BROWSER=0
   JUCE_USE_CURL=0
+  JUCE_PLUGINHOST_VST3=1
   JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:LatencyProbe,JUCE_PRODUCT_NAME>"
   JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:LatencyProbe,JUCE_VERSION>")
+if(MSVC)
+  target_compile_options(LatencyProbe PRIVATE /utf-8)
+endif()
 target_link_libraries(LatencyProbe PRIVATE
   juce::juce_audio_utils
   juce::juce_recommended_config_flags
