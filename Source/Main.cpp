@@ -365,7 +365,7 @@ public:
         const auto maxIn  = activeIn.getHighestBit() + 1;
         const auto maxOut = activeOut.getHighestBit() + 1;
         const float gain = muteButton.getToggleState() ? 0.0f
-            : (float) (gainSlider.getValue() * streamSlider.getValue());
+            : (float) streamSlider.getValue();
         auto& buffer = *bufferToFill.buffer;
 
         for (int out = 0; out < maxOut; ++out)
@@ -389,6 +389,11 @@ public:
         }
 
 
+        {
+            const float inGain = juce::Decibels::decibelsToGain ((float) inGainSlider.getValue());
+            for (int ch = 0; ch < juce::jmin (2, buffer.getNumChannels()); ++ch)
+                buffer.applyGain (ch, bufferToFill.startSample, bufferToFill.numSamples, inGain);
+        }
         {
             const juce::ScopedTryLock tryLock (chainLock);
             if (tryLock.isLocked() && buffer.getNumChannels() >= 1)
@@ -1206,7 +1211,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.7.0"; }
+    const juce::String getApplicationVersion() override { return "0.7.1"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
