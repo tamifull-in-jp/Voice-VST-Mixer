@@ -24,7 +24,7 @@ class MainComponent : public juce::AudioAppComponent,
 public:
     MainComponent()
     {
-        formatManager.addDefaultFormats();
+        juce::addDefaultFormatsToManager (formatManager);
 
         addAndMakeVisible (selector);
         gainSlider.setRange (0.0, 1.5, 0.01);
