@@ -270,6 +270,15 @@ private:
                                  juce::dontSendNotification);
             return;
         }
+        // mono版プラグインで片側だけにならないよう、ステレオ入出力を要求する
+        {
+            auto layout = instance->getBusesLayout();
+            if (! layout.inputBuses.isEmpty())
+                layout.inputBuses.getReference (0) = juce::AudioChannelSet::stereo();
+            if (! layout.outputBuses.isEmpty())
+                layout.outputBuses.getReference (0) = juce::AudioChannelSet::stereo();
+            instance->setBusesLayout (layout);
+        }
         instance->setPlayConfigDetails (2, 2, sr, block);
         instance->prepareToPlay (sr, block);
         auto slot = std::make_unique<PluginSlot>();
@@ -399,7 +408,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.3.0"; }
+    const juce::String getApplicationVersion() override { return "0.3.1"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
