@@ -10,6 +10,7 @@ juce_add_gui_app(LatencyProbe
   PRODUCT_NAME "LatencyProbe"
   COMPANY_NAME "tami")
 target_sources(LatencyProbe PRIVATE Source/Main.cpp)
+juce_generate_juce_header(LatencyProbe)
 target_compile_definitions(LatencyProbe PRIVATE
   JUCE_WEB_BROWSER=0
   JUCE_USE_CURL=0
