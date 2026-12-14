@@ -44,7 +44,7 @@ public:
         auto bounds = getLocalBounds().toFloat();
         g.fillAll (juce::Colour (0xff101826));
         const float labelW = 34.0f;
-        auto plot = bounds.withTrimmedLeft (labelW);
+        auto plot = bounds.withTrimmedLeft (labelW).withTrimmedBottom (16.0f);
         auto yFor = [&] (float db) { return plot.getY() + (5.0f - db) / 65.0f * plot.getHeight(); };
         const struct { float db; juce::Colour c; } lines[] = {
             { 5.0f, juce::Colours::grey }, { 0.0f, juce::Colours::red },
@@ -58,6 +58,15 @@ public:
             g.setColour (juce::Colours::lightgrey);
             g.drawText (juce::String ((int) l.db), 0, (int) yFor (l.db) - 7, (int) labelW - 4, 14,
                         juce::Justification::centredRight);
+        }
+        g.setColour (juce::Colours::lightgrey);
+        const struct { double f; const char* t; } freqs[] = {
+            {20,"20"},{100,"100"},{1000,"1k"},{10000,"10k"},{20000,"20kHz"} };
+        for (auto& fr : freqs)
+        {
+            const float x = plot.getX() + (float) (std::log10 (fr.f / 20.0) / 3.0) * plot.getWidth();
+            g.drawText (fr.t, (int) x - 20, (int) plot.getBottom() + 2, 40, 12,
+                        juce::Justification::centred);
         }
         const int bands = 31;
         const float bw = plot.getWidth() / bands;
@@ -73,6 +82,68 @@ public:
         }
     }
 private:
+
+    void openFxWindow()
+    {
+        struct FxContent : public juce::Component
+        {
+            MainComponent& owner;
+            explicit FxContent (MainComponent& o) : owner (o)
+            {
+                for (auto* c : std::initializer_list<juce::Component*> {
+                        &owner.gateLabel, &owner.gateSlider, &owner.compLabel, &owner.compSlider,
+                        &owner.ratioLabel, &owner.ratioSlider, &owner.limiterLabel, &owner.limiterSlider,
+                        &owner.lcLabel, &owner.lcSlider, &owner.hcLabel, &owner.hcSlider })
+                    addAndMakeVisible (c);
+                for (int i = 0; i < 8; ++i)
+                {
+                    owner.eqSliders[(size_t) i].setSliderStyle (juce::Slider::LinearVertical);
+                    owner.eqSliders[(size_t) i].setTextBoxStyle (juce::Slider::TextBoxBelow, false, 56, 20);
+                    addAndMakeVisible (owner.eqLabels[(size_t) i]);
+                    addAndMakeVisible (owner.eqSliders[(size_t) i]);
+                }
+                setSize (640, 520);
+            }
+            void resized() override
+            {
+                auto area = getLocalBounds().reduced (12);
+                auto row = [&area] (juce::Label& lb, juce::Slider& sl)
+                {
+                    auto r = area.removeFromTop (28);
+                    lb.setBounds (r.removeFromLeft (110)); sl.setBounds (r);
+                };
+                row (owner.gateLabel, owner.gateSlider);
+                row (owner.compLabel, owner.compSlider);
+                row (owner.ratioLabel, owner.ratioSlider);
+                row (owner.limiterLabel, owner.limiterSlider);
+                row (owner.lcLabel, owner.lcSlider);
+                row (owner.hcLabel, owner.hcSlider);
+                area.removeFromTop (10);
+                const int w = area.getWidth() / 8;
+                for (int i = 0; i < 8; ++i)
+                {
+                    auto cell = area.removeFromLeft (w);
+                    owner.eqLabels[(size_t) i].setBounds (cell.removeFromTop (20));
+                    owner.eqSliders[(size_t) i].setBounds (cell);
+                }
+            }
+        };
+        struct FxWindow : public juce::DocumentWindow
+        {
+            explicit FxWindow (MainComponent& o)
+                : DocumentWindow (juce::String::fromUTF8 ("FX+ 標準FX"),
+                                  juce::Colours::darkgrey, DocumentWindow::closeButton)
+            {
+                setUsingNativeTitleBar (true);
+                setContentOwned (new FxContent (o), true);
+                centreWithSize (getWidth(), getHeight());
+                setVisible (true);
+            }
+            void closeButtonPressed() override { setVisible (false); }
+        };
+        fxWindow = std::make_unique<FxWindow> (*this);
+    }
+
     void timerCallback() override
     {
         if (ready.exchange (false))
@@ -181,6 +252,8 @@ public:
         const char* eqNames[8] = { "62", "125", "250", "500", "1k", "2k", "4k", "8k" };
         for (int i = 0; i < 8; ++i)
             setupSlider (eqSliders[(size_t) i], eqLabels[(size_t) i], eqNames[i], -15, 15, 0, " dB");
+        fxButton.onClick = [this] { openFxWindow(); };
+        addAndMakeVisible (fxButton);
         chainList.setModel (this);
         chainList.setRowHeight (26);
         addAndMakeVisible (chainList);
@@ -352,24 +425,12 @@ public:
         downButton.setBounds (row.removeFromLeft (40));
         removeButton.setBounds (row);
         statusLabel.setBounds (area.removeFromTop (30));
-        spectrum.setBounds (area.removeFromTop (170));
-        auto fxRow = [&area] (juce::Label& lb, juce::Slider& sl)
+        spectrum.setBounds (area.removeFromTop (186));
         {
-            auto r = area.removeFromTop (26);
-            lb.setBounds (r.removeFromLeft (110)); sl.setBounds (r);
-        };
-        fxRow (inGainLabel, inGainSlider); fxRow (gateLabel, gateSlider);
-        fxRow (compLabel, compSlider); fxRow (ratioLabel, ratioSlider);
-        fxRow (limiterLabel, limiterSlider); fxRow (lcLabel, lcSlider); fxRow (hcLabel, hcSlider);
-        {
-            auto r = area.removeFromTop (26);
-            const int w = r.getWidth() / 8;
-            for (int i = 0; i < 8; ++i)
-            {
-                auto cell = r.removeFromLeft (w);
-                eqLabels[(size_t) i].setBounds (cell.removeFromLeft (32));
-                eqSliders[(size_t) i].setBounds (cell);
-            }
+            auto r = area.removeFromTop (30);
+            inGainLabel.setBounds (r.removeFromLeft (110));
+            fxButton.setBounds (r.removeFromRight (90));
+            inGainSlider.setBounds (r);
         }
         chainList.setBounds (area.removeFromTop (140));
         selector.setBounds (area);
@@ -655,6 +716,8 @@ private:
     juce::TextButton removeButton { juce::String::fromUTF8 ("削除") };
     juce::Label statusLabel;
     SpectrumComponent spectrum;
+    juce::TextButton fxButton { "FX+" };
+    std::unique_ptr<juce::DocumentWindow> fxWindow;
     juce::Slider inGainSlider, gateSlider, compSlider, ratioSlider, limiterSlider, lcSlider, hcSlider;
     juce::Label inGainLabel, gateLabel, compLabel, ratioLabel, limiterLabel, lcLabel, hcLabel;
     std::array<juce::Slider, 8> eqSliders;
@@ -671,7 +734,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.4.0"; }
+    const juce::String getApplicationVersion() override { return "0.4.1"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
