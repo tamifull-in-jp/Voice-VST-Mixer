@@ -29,10 +29,10 @@ struct PluginSlot
     std::unique_ptr<juce::DocumentWindow> builtinEditor;
     std::atomic<bool> bypassed { false };
     // 標準FXパラメータ (kindごとに意味が変わる)
-    std::array<std::atomic<float>, 12> params {};
+    std::array<std::atomic<float>, 40> params {};
     float env = 0.0f;
     struct BQState { float x1=0,x2=0,y1=0,y2=0; };
-    std::array<std::array<BQState, 10>, 2> bqState {};
+    std::array<std::array<BQState, 30>, 2> bqState {};
     juce::String displayName() const
     { return kind == SlotKind::vst && plugin != nullptr ? plugin->getName() : builtinName; }
     int latencySamples() const
@@ -267,10 +267,16 @@ public:
                 else { b0=1+alpha*A; b1=-2*cw; b2=1-alpha*A; a0=1+alpha/A; a1=-2*cw; a2=1-alpha/A; }
                 return BiquadCoeffs { (float)(b0/a0), (float)(b1/a0), (float)(b2/a0), (float)(a1/a0), (float)(a2/a0) };
             };
-            cf[0] = make (p (0), 0, 0.707, 1);
-            const double freqs[8] = { 62,125,250,500,1000,2000,4000,8000 };
-            for (int i = 0; i < 8; ++i) cf[(size_t) i + 1] = make (freqs[i], p (i + 1), 1.0, 0);
-            cf[9] = make (p (9), 0, 0.707, 2);
+            // params: band*3 = freq/gain/Q, [30]=LC mode, [31]=HC mode, [32]=slope
+            const int stages = p (32) < 0.5f ? 1 : (p (32) < 1.5f ? 2 : 4);
+            for (int b = 0; b < 10; ++b)
+            {
+                const float freq = p (b * 3), gain = p (b * 3 + 1), q = juce::jmax (0.3f, p (b * 3 + 2));
+                int type = 0;
+                if (b == 0 && p (30) < 0.5f) type = 1;
+                if (b == 9 && p (31) < 0.5f) type = 2;
+                cf[(size_t) b] = make (freq, gain, q, type);
+            }
             for (int ch = 0; ch < 2; ++ch)
             {
                 auto* d = view.getWritePointer (ch);
@@ -279,10 +285,14 @@ public:
                     float y = d[i];
                     for (int b = 0; b < 10; ++b)
                     {
-                        auto& st = slot.bqState[(size_t) ch][(size_t) b];
-                        const float out = cf[(size_t) b].b0 * y + cf[(size_t) b].b1 * st.x1
-                            + cf[(size_t) b].b2 * st.x2 - cf[(size_t) b].a1 * st.y1 - cf[(size_t) b].a2 * st.y2;
-                        st.x2 = st.x1; st.x1 = y; st.y2 = st.y1; st.y1 = out; y = out;
+                        const int reps = ((b == 0 && p (30) < 0.5f) || (b == 9 && p (31) < 0.5f)) ? stages : 1;
+                        for (int r = 0; r < reps; ++r)
+                        {
+                            auto& st = slot.bqState[(size_t) ch][(size_t) (b * 3 + r % 3)];
+                            const float out = cf[(size_t) b].b0 * y + cf[(size_t) b].b1 * st.x1
+                                + cf[(size_t) b].b2 * st.x2 - cf[(size_t) b].a1 * st.y1 - cf[(size_t) b].a2 * st.y2;
+                            st.x2 = st.x1; st.x1 = y; st.y2 = st.y1; st.y1 = out; y = out;
+                        }
                     }
                     d[i] = y;
                 }
@@ -442,27 +452,41 @@ public:
         g.setFont (15.0f);
         const double sr = currentSampleRate > 0 ? currentSampleRate : 48000.0;
         const double ms = slot->latencySamples() * 1000.0 / sr;
+        g.setColour (juce::Colours::grey);
+        g.drawText (juce::String::fromUTF8 ("⠿"), 8, 0, 20, height, juce::Justification::centred);
+        g.setColour (juce::Colours::white);
         g.drawText (juce::String (row + 1) + ". " + slot->displayName()
                         + "   " + juce::String (ms, 2) + "ms",
-                    14, 0, width - 90, height, juce::Justification::centredLeft);
-        // Mボタン (右端)
-        auto mRect = juce::Rectangle<int> (width - 52, 6, 40, height - 12);
-        g.setColour (slot->bypassed.load() ? juce::Colours::red : juce::Colour (0xff33465e));
-        g.fillRoundedRectangle (mRect.toFloat(), 6.0f);
-        g.setColour (juce::Colours::white);
-        g.drawText ("M", mRect, juce::Justification::centred);
+                    34, 0, width - 190, height, juce::Justification::centredLeft);
+        auto btn = [&g, height] (int x, const juce::String& t, juce::Colour bg)
+        {
+            auto r = juce::Rectangle<int> (x, 6, 40, height - 12);
+            g.setColour (bg);
+            g.fillRoundedRectangle (r.toFloat(), 6.0f);
+            g.setColour (juce::Colours::white);
+            g.drawText (t, r, juce::Justification::centred);
+        };
+        btn (width - 148, "M", slot->bypassed.load() ? juce::Colours::red : juce::Colour (0xff33465e));
+        btn (width - 100, juce::String::fromUTF8 ("⚙"), juce::Colour (0xff33465e));
+        btn (width - 52, juce::String::fromUTF8 ("🗑"), juce::Colour (0xff33465e));
     }
 
     void listBoxItemClicked (int row, const juce::MouseEvent& e) override
     {
         if (row < 0 || row >= (int) chain.size())
             return;
-        if (e.x >= chainList.getWidth() - 60)
+        const int w = chainList.getWidth();
+        chainList.selectRow (row);
+        if (e.x >= w - 148 && e.x < w - 108)
         {
             auto& slot = chain[(size_t) row];
             slot->bypassed.store (! slot->bypassed.load());
             chainList.repaint();
         }
+        else if (e.x >= w - 100 && e.x < w - 60)
+            openEditor();
+        else if (e.x >= w - 52)
+            removeSelected();
     }
 
     void listBoxItemDoubleClicked (int, const juce::MouseEvent&) override { openEditor(); }
@@ -572,7 +596,19 @@ private:
             if (slot->kind == SlotKind::gate) slot->params[0].store (-50.0f);
             if (slot->kind == SlotKind::comp) { slot->params[0].store (-18.0f); slot->params[1].store (3.0f); }
             if (slot->kind == SlotKind::limiter) slot->params[0].store (-1.0f);
-            if (slot->kind == SlotKind::eq) { slot->params[0].store (80.0f); slot->params[9].store (16000.0f); }
+            if (slot->kind == SlotKind::eq)
+            {
+                const float f[10] = { 80,62,125,250,500,1000,2000,4000,8000,16000 };
+                for (int b = 0; b < 10; ++b)
+                {
+                    slot->params[(size_t) b * 3].store (f[b]);
+                    slot->params[(size_t) b * 3 + 1].store (0.0f);
+                    slot->params[(size_t) b * 3 + 2].store ((b == 0 || b == 9) ? 0.707f : 1.0f);
+                }
+                slot->params[30].store (0.0f); // 0=ローカット落とす 1=ピンポイント
+                slot->params[31].store (0.0f); // ハイカット同上
+                slot->params[32].store (1.0f); // 傾斜 0=12 1=24 2=48 dB/oct
+            }
             {
                 const juce::ScopedLock lock (chainLock);
                 chain.push_back (std::move (slot));
@@ -637,6 +673,221 @@ private:
         if (slot->kind == SlotKind::vst)
         {
             slot->editor = std::make_unique<PluginEditorWindow> (*slot->plugin);
+            return;
+        }
+
+        if (slot->kind == SlotKind::eq)
+        {
+            struct EqContent : public juce::Component
+            {
+                PluginSlot& slot;
+                int selected = 4;
+                juce::Slider freqSlider, gainSlider, qSlider;
+                juce::Label freqLabel, gainLabel, qLabel, bandLabel;
+                juce::ComboBox lcMode, hcMode, slopeBox;
+                explicit EqContent (PluginSlot& sl) : slot (sl)
+                {
+                    auto setup = [this] (juce::Slider& sld, juce::Label& lb, const char* name,
+                                         double lo, double hi, const char* suffix)
+                    {
+                        lb.setText (juce::String::fromUTF8 (name), juce::dontSendNotification);
+                        addAndMakeVisible (lb);
+                        sld.setRange (lo, hi, 0.01);
+                        sld.setTextValueSuffix (suffix);
+                        addAndMakeVisible (sld);
+                    };
+                    setup (freqSlider, freqLabel, "周波数", 20, 20000, " Hz");
+                    freqSlider.setSkewFactorFromMidPoint (1000.0);
+                    setup (gainSlider, gainLabel, "ゲイン", -15, 15, " dB");
+                    setup (qSlider, qLabel, "Q", 0.3, 10, "");
+                    qSlider.setSkewFactorFromMidPoint (1.0);
+                    addAndMakeVisible (bandLabel);
+                    freqSlider.onValueChange = [this] { setParam (0, (float) freqSlider.getValue()); };
+                    gainSlider.onValueChange = [this] { setParam (1, (float) gainSlider.getValue()); };
+                    qSlider.onValueChange = [this] { setParam (2, (float) qSlider.getValue()); };
+                    lcMode.addItem (juce::String::fromUTF8 ("ローカット: 落とす"), 1);
+                    lcMode.addItem (juce::String::fromUTF8 ("ローカット: ピンポイント"), 2);
+                    hcMode.addItem (juce::String::fromUTF8 ("ハイカット: 落とす"), 1);
+                    hcMode.addItem (juce::String::fromUTF8 ("ハイカット: ピンポイント"), 2);
+                    slopeBox.addItem ("12 dB/oct", 1);
+                    slopeBox.addItem ("24 dB/oct", 2);
+                    slopeBox.addItem ("48 dB/oct", 3);
+                    lcMode.setSelectedId (slot.params[30].load() < 0.5f ? 1 : 2, juce::dontSendNotification);
+                    hcMode.setSelectedId (slot.params[31].load() < 0.5f ? 1 : 2, juce::dontSendNotification);
+                    slopeBox.setSelectedId ((int) slot.params[32].load() + 1, juce::dontSendNotification);
+                    lcMode.onChange = [this] { slot.params[30].store ((float) (lcMode.getSelectedId() - 1)); repaint(); };
+                    hcMode.onChange = [this] { slot.params[31].store ((float) (hcMode.getSelectedId() - 1)); repaint(); };
+                    slopeBox.onChange = [this] { slot.params[32].store ((float) (slopeBox.getSelectedId() - 1)); repaint(); };
+                    addAndMakeVisible (lcMode); addAndMakeVisible (hcMode); addAndMakeVisible (slopeBox);
+                    syncSliders();
+                    setSize (720, 460);
+                }
+                float getParam (int off) const { return slot.params[(size_t) selected * 3 + off].load(); }
+                void setParam (int off, float v)
+                {
+                    slot.params[(size_t) selected * 3 + off].store (v);
+                    repaint();
+                }
+                void syncSliders()
+                {
+                    freqSlider.setValue (getParam (0), juce::dontSendNotification);
+                    gainSlider.setValue (getParam (1), juce::dontSendNotification);
+                    qSlider.setValue (getParam (2), juce::dontSendNotification);
+                    bandLabel.setText (juce::String::fromUTF8 ("ポイント ") + juce::String (selected + 1)
+                                           + (selected == 0 ? juce::String::fromUTF8 ("（ローカット）")
+                                              : selected == 9 ? juce::String::fromUTF8 ("（ハイカット）") : juce::String()),
+                                       juce::dontSendNotification);
+                }
+                juce::Rectangle<float> plot() const
+                { return getLocalBounds().toFloat().reduced (12).withTrimmedBottom (150).withTrimmedLeft (36); }
+                float xForFreq (double f) const
+                { auto pl = plot(); return pl.getX() + (float) (std::log10 (f / 20.0) / 3.0) * pl.getWidth(); }
+                double freqForX (float x) const
+                { auto pl = plot(); return 20.0 * std::pow (10.0, 3.0 * (x - pl.getX()) / pl.getWidth()); }
+                float yForDb (double db) const
+                { auto pl = plot(); return pl.getCentreY() - (float) (db / 18.0) * pl.getHeight() * 0.5f; }
+                double dbForY (float y) const
+                { auto pl = plot(); return (pl.getCentreY() - y) / (pl.getHeight() * 0.5f) * 18.0; }
+                double responseDb (double f) const
+                {
+                    double total = 0.0;
+                    for (int b = 0; b < 10; ++b)
+                    {
+                        const double bf = slot.params[(size_t) b * 3].load();
+                        const double gain = slot.params[(size_t) b * 3 + 1].load();
+                        const double q = juce::jmax (0.3f, slot.params[(size_t) b * 3 + 2].load());
+                        const bool cut = (b == 0 && slot.params[30].load() < 0.5f)
+                                      || (b == 9 && slot.params[31].load() < 0.5f);
+                        if (cut)
+                        {
+                            const double slope = slot.params[32].load() < 0.5f ? 12.0
+                                               : slot.params[32].load() < 1.5f ? 24.0 : 48.0;
+                            const double oct = std::log2 (f / bf);
+                            total += b == 0 ? juce::jmin (0.0, oct * slope) : juce::jmin (0.0, -oct * slope);
+                        }
+                        else
+                        {
+                            const double bw = std::log2 (f / bf) * q;
+                            total += gain * std::exp (-bw * bw * 1.4);
+                        }
+                    }
+                    return total;
+                }
+                void paint (juce::Graphics& g) override
+                {
+                    g.fillAll (juce::Colour (0xff101826));
+                    auto pl = plot();
+                    g.setFont (11.0f);
+                    for (double db : { 15.0, 0.0, -15.0 })
+                    {
+                        g.setColour (db == 0 ? juce::Colours::grey : juce::Colours::darkgrey);
+                        g.drawHorizontalLine ((int) yForDb (db), pl.getX(), pl.getRight());
+                        g.setColour (juce::Colours::lightgrey);
+                        g.drawText (juce::String ((int) db), 0, (int) yForDb (db) - 7, 32, 14,
+                                    juce::Justification::centredRight);
+                    }
+                    const struct { double f; const char* t; } fr[] = {
+                        {20,"20"},{100,"100"},{1000,"1k"},{10000,"10k"},{20000,"20k"} };
+                    for (auto& e : fr)
+                        g.drawText (e.t, (int) xForFreq (e.f) - 20, (int) pl.getBottom() + 2, 40, 12,
+                                    juce::Justification::centred);
+                    juce::Path curve;
+                    for (int x = 0; x <= (int) pl.getWidth(); x += 4)
+                    {
+                        const double f = freqForX (pl.getX() + x);
+                        const float y = yForDb (juce::jlimit (-18.0, 18.0, responseDb (f)));
+                        if (x == 0) curve.startNewSubPath (pl.getX() + x, y);
+                        else curve.lineTo (pl.getX() + x, y);
+                    }
+                    g.setColour (juce::Colour (0xff35c4e8));
+                    g.strokePath (curve, juce::PathStrokeType (2.5f));
+                    for (int b = 0; b < 10; ++b)
+                    {
+                        const float x = xForFreq (slot.params[(size_t) b * 3].load());
+                        const bool cut = (b == 0 && slot.params[30].load() < 0.5f)
+                                      || (b == 9 && slot.params[31].load() < 0.5f);
+                        const float y = cut ? yForDb (0) : yForDb (slot.params[(size_t) b * 3 + 1].load());
+                        g.setColour (b == selected ? juce::Colours::yellow : juce::Colours::white);
+                        g.fillEllipse (x - 8, y - 8, 16, 16);
+                        g.setColour (juce::Colours::black);
+                        g.drawText (juce::String (b + 1), (int) x - 8, (int) y - 7, 16, 14,
+                                    juce::Justification::centred);
+                    }
+                }
+                int bandAt (juce::Point<float> pos) const
+                {
+                    for (int b = 0; b < 10; ++b)
+                    {
+                        const float x = xForFreq (slot.params[(size_t) b * 3].load());
+                        const bool cut = (b == 0 && slot.params[30].load() < 0.5f)
+                                      || (b == 9 && slot.params[31].load() < 0.5f);
+                        const float y = cut ? yForDb (0) : yForDb (slot.params[(size_t) b * 3 + 1].load());
+                        if (pos.getDistanceFrom ({ x, y }) < 16.0f) return b;
+                    }
+                    return -1;
+                }
+                void mouseDown (const juce::MouseEvent& e) override
+                {
+                    const int b = bandAt (e.position);
+                    if (b >= 0) { selected = b; syncSliders(); repaint(); }
+                }
+                void mouseDrag (const juce::MouseEvent& e) override
+                {
+                    slot.params[(size_t) selected * 3].store (
+                        (float) juce::jlimit (20.0, 20000.0, freqForX (e.position.x)));
+                    const bool cut = (selected == 0 && slot.params[30].load() < 0.5f)
+                                  || (selected == 9 && slot.params[31].load() < 0.5f);
+                    if (! cut)
+                        slot.params[(size_t) selected * 3 + 1].store (
+                            (float) juce::jlimit (-15.0, 15.0, dbForY (e.position.y)));
+                    syncSliders(); repaint();
+                }
+                void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w) override
+                {
+                    const float q = juce::jlimit (0.3f, 10.0f,
+                        getParam (2) * (w.deltaY > 0 ? 1.15f : 0.87f));
+                    setParam (2, q); syncSliders();
+                }
+                void mouseDoubleClick (const juce::MouseEvent& e) override
+                {
+                    const int b = bandAt (e.position);
+                    if (b >= 0)
+                    {
+                        selected = b;
+                        slot.params[(size_t) b * 3 + 1].store (0.0f);
+                        syncSliders(); repaint();
+                    }
+                }
+                void resized() override
+                {
+                    auto area = getLocalBounds().reduced (12);
+                    area.removeFromTop ((int) plot().getHeight() + 24);
+                    bandLabel.setBounds (area.removeFromTop (24));
+                    auto row = [&area] (juce::Label& lb, juce::Slider& sld)
+                    {
+                        auto r = area.removeFromTop (28);
+                        lb.setBounds (r.removeFromLeft (80)); sld.setBounds (r);
+                    };
+                    row (freqLabel, freqSlider); row (gainLabel, gainSlider); row (qLabel, qSlider);
+                    auto r = area.removeFromTop (30);
+                    lcMode.setBounds (r.removeFromLeft (210));
+                    hcMode.setBounds (r.removeFromLeft (210));
+                    slopeBox.setBounds (r.removeFromLeft (130));
+                }
+            };
+            struct EqWin : public juce::DocumentWindow
+            {
+                explicit EqWin (PluginSlot& sl)
+                    : DocumentWindow (sl.displayName(), juce::Colours::darkgrey, DocumentWindow::closeButton)
+                {
+                    setUsingNativeTitleBar (true);
+                    setContentOwned (new EqContent (sl), true);
+                    centreWithSize (getWidth(), getHeight());
+                    setVisible (true);
+                }
+                void closeButtonPressed() override { setVisible (false); }
+            };
+            slot->builtinEditor = std::make_unique<EqWin> (*slot);
             return;
         }
         struct Content : public juce::Component
@@ -903,7 +1154,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.5.0"; }
+    const juce::String getApplicationVersion() override { return "0.6.0"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
