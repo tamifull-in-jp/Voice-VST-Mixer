@@ -19,11 +19,24 @@ public:
     void closeButtonPressed() override { setVisible (false); }
 };
 
+enum class SlotKind { vst, gain, gate, eq, comp, limiter };
 struct PluginSlot
 {
+    SlotKind kind = SlotKind::vst;
+    juce::String builtinName;
     std::unique_ptr<juce::AudioPluginInstance> plugin;
     std::unique_ptr<PluginEditorWindow> editor;
+    std::unique_ptr<juce::DocumentWindow> builtinEditor;
     std::atomic<bool> bypassed { false };
+    // 標準FXパラメータ (kindごとに意味が変わる)
+    std::array<std::atomic<float>, 12> params {};
+    float env = 0.0f;
+    struct BQState { float x1=0,x2=0,y1=0,y2=0; };
+    std::array<std::array<BQState, 10>, 2> bqState {};
+    juce::String displayName() const
+    { return kind == SlotKind::vst && plugin != nullptr ? plugin->getName() : builtinName; }
+    int latencySamples() const
+    { return kind == SlotKind::vst && plugin != nullptr ? plugin->getLatencySamples() : 0; }
 };
 
 
@@ -129,6 +142,7 @@ private:
     std::array<int, 31> peakHold {};
 };
 
+struct BiquadCoeffs { float b0=1,b1=0,b2=0,a1=0,a2=0; };
 class MainComponent : public juce::AudioAppComponent,
                       private juce::Timer,
                       private juce::ListBoxModel
@@ -154,6 +168,7 @@ public:
         categoryBox.addItem (juce::String::fromUTF8 ("ダイナミクス"), 3);
         categoryBox.addItem (juce::String::fromUTF8 ("空間系"), 4);
         categoryBox.addItem (juce::String::fromUTF8 ("その他"), 5);
+        categoryBox.addItem (juce::String::fromUTF8 ("標準プラグイン"), 6);
         categoryBox.setSelectedId (1, juce::dontSendNotification);
         categoryBox.onChange = [this] { populatePluginBox(); };
         addAndMakeVisible (categoryBox);
@@ -194,7 +209,7 @@ public:
         fxButton.onClick = [this] { openFxWindow(); };
         addAndMakeVisible (fxButton);
         chainList.setModel (this);
-        chainList.setRowHeight (26);
+        chainList.setRowHeight (38);
         addAndMakeVisible (chainList);
 
         loadPluginCache();
@@ -218,9 +233,93 @@ public:
         for (auto& ch : biquadState) for (auto& st : ch) st = {};
         const juce::ScopedLock lock (chainLock);
         for (auto& slot : chain)
+            if (slot->plugin != nullptr)
+            {
+                slot->plugin->setPlayConfigDetails (2, 2, sampleRate, samplesPerBlock);
+                slot->plugin->prepareToPlay (sampleRate, samplesPerBlock);
+            }
+    }
+
+
+    void processBuiltin (PluginSlot& slot, juce::AudioBuffer<float>& view)
+    {
+        const double sr = currentSampleRate > 0 ? currentSampleRate : 48000.0;
+        const int num = view.getNumSamples();
+        auto p = [&slot] (int i) { return slot.params[(size_t) i].load(); };
+        if (slot.kind == SlotKind::gain)
         {
-            slot->plugin->setPlayConfigDetails (2, 2, sampleRate, samplesPerBlock);
-            slot->plugin->prepareToPlay (sampleRate, samplesPerBlock);
+            view.applyGain (juce::Decibels::decibelsToGain (p (0)));
+            return;
+        }
+        if (slot.kind == SlotKind::eq)
+        {
+            // params[0]=ローカットHz, [1..8]=62..8kゲイン, [9]=ハイカットHz
+            std::array<BiquadCoeffs, 10> cf;
+            auto make = [sr] (double freq, double gainDb, double q, int type)
+            {
+                const double w = 2.0 * juce::MathConstants<double>::pi * juce::jlimit (10.0, sr * 0.45, freq) / sr;
+                const double alpha = std::sin (w) / (2.0 * q);
+                const double cw = std::cos (w);
+                const double A = std::pow (10.0, gainDb / 40.0);
+                double b0,b1,b2,a0,a1,a2;
+                if (type == 1)      { b0=(1+cw)/2; b1=-(1+cw); b2=(1+cw)/2; a0=1+alpha; a1=-2*cw; a2=1-alpha; }
+                else if (type == 2) { b0=(1-cw)/2; b1=(1-cw);  b2=(1-cw)/2; a0=1+alpha; a1=-2*cw; a2=1-alpha; }
+                else { b0=1+alpha*A; b1=-2*cw; b2=1-alpha*A; a0=1+alpha/A; a1=-2*cw; a2=1-alpha/A; }
+                return BiquadCoeffs { (float)(b0/a0), (float)(b1/a0), (float)(b2/a0), (float)(a1/a0), (float)(a2/a0) };
+            };
+            cf[0] = make (p (0), 0, 0.707, 1);
+            const double freqs[8] = { 62,125,250,500,1000,2000,4000,8000 };
+            for (int i = 0; i < 8; ++i) cf[(size_t) i + 1] = make (freqs[i], p (i + 1), 1.0, 0);
+            cf[9] = make (p (9), 0, 0.707, 2);
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                auto* d = view.getWritePointer (ch);
+                for (int i = 0; i < num; ++i)
+                {
+                    float y = d[i];
+                    for (int b = 0; b < 10; ++b)
+                    {
+                        auto& st = slot.bqState[(size_t) ch][(size_t) b];
+                        const float out = cf[(size_t) b].b0 * y + cf[(size_t) b].b1 * st.x1
+                            + cf[(size_t) b].b2 * st.x2 - cf[(size_t) b].a1 * st.y1 - cf[(size_t) b].a2 * st.y2;
+                        st.x2 = st.x1; st.x1 = y; st.y2 = st.y1; st.y1 = out; y = out;
+                    }
+                    d[i] = y;
+                }
+            }
+            return;
+        }
+        // gate / comp / limiter (linked)
+        const float attack = std::exp (-1.0f / (0.005f * (float) sr));
+        const float release = std::exp (-1.0f / (0.150f * (float) sr));
+        for (int i = 0; i < num; ++i)
+        {
+            float x[2] = { view.getSample (0, i), view.getSample (1, i) };
+            const float level = juce::jmax (std::abs (x[0]), std::abs (x[1]));
+            slot.env = level > slot.env ? attack * slot.env + (1.0f - attack) * level
+                                        : release * slot.env + (1.0f - release) * level;
+            float g = 1.0f;
+            if (slot.kind == SlotKind::gate)
+            {
+                const float th = juce::Decibels::decibelsToGain (p (0));
+                g = slot.env >= th ? 1.0f : slot.env / juce::jmax (th, 1.0e-6f) * 0.1f;
+            }
+            else if (slot.kind == SlotKind::comp)
+            {
+                const float th = juce::Decibels::decibelsToGain (p (0));
+                const float ratio = juce::jmax (1.0f, p (1));
+                if (slot.env > th) g = std::pow (th / slot.env, 1.0f - 1.0f / ratio);
+            }
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                float y = x[ch] * g;
+                if (slot.kind == SlotKind::limiter)
+                {
+                    const float ceil = juce::Decibels::decibelsToGain (p (0));
+                    y = juce::jlimit (-ceil, ceil, y);
+                }
+                view.setSample (ch, i, y);
+            }
         }
     }
 
@@ -260,32 +359,6 @@ public:
         }
 
 
-        // ---- 標準FX 前段: 入力ゲイン -> ゲート -> EQ ----
-        {
-            const float inGain = juce::Decibels::decibelsToGain ((float) inGainSlider.getValue());
-            const float gateThresh = juce::Decibels::decibelsToGain ((float) gateSlider.getValue());
-            const double sr = currentSampleRate > 0 ? currentSampleRate : 48000.0;
-            updateCoeffs (sr);
-            const float attack = std::exp (-1.0f / (0.002f * (float) sr));
-            const float release = std::exp (-1.0f / (0.100f * (float) sr));
-            for (int i = 0; i < bufferToFill.numSamples; ++i)
-            {
-                float x[2] = { 0.0f, 0.0f };
-                for (int ch = 0; ch < 2 && ch < buffer.getNumChannels(); ++ch)
-                    x[ch] = buffer.getSample (ch, bufferToFill.startSample + i) * inGain;
-                const float level = juce::jmax (std::abs (x[0]), std::abs (x[1]));
-                env = level > env ? attack * env + (1.0f - attack) * level
-                                  : release * env + (1.0f - release) * level;
-                const float gateGain = env >= gateThresh ? 1.0f : env / juce::jmax (gateThresh, 1.0e-6f) * 0.1f;
-                for (int ch = 0; ch < 2 && ch < buffer.getNumChannels(); ++ch)
-                {
-                    float y = x[ch] * gateGain;
-                    for (int b = 0; b < 10; ++b)
-                        y = processBiquad (coeffs[(size_t) b], biquadState[(size_t) ch][(size_t) b], y);
-                    buffer.setSample (ch, bufferToFill.startSample + i, y);
-                }
-            }
-        }
         {
             const juce::ScopedTryLock tryLock (chainLock);
             if (tryLock.isLocked() && buffer.getNumChannels() >= 1)
@@ -300,42 +373,22 @@ public:
                 {
                     if (slot->bypassed.load())
                         continue;
-                    slot->plugin->processBlock (view, midi);
-                    // mono専用プラグインは左だけ書くので、右へ複製してセンターにする
-                    if (slot->plugin->getTotalNumOutputChannels() == 1)
-                        view.copyFrom (1, 0, view, 0, 0, view.getNumSamples());
+                    if (slot->kind == SlotKind::vst)
+                    {
+                        slot->plugin->processBlock (view, midi);
+                        if (slot->plugin->getTotalNumOutputChannels() == 1)
+                            view.copyFrom (1, 0, view, 0, 0, view.getNumSamples());
+                    }
+                    else
+                        processBuiltin (*slot, view);
                 }
             }
         }
 
 
-        // ---- 標準FX 後段: コンプ -> リミッター ----
-        {
-            const float thresh = juce::Decibels::decibelsToGain ((float) compSlider.getValue());
-            const float ratio = (float) ratioSlider.getValue();
-            const float ceiling = juce::Decibels::decibelsToGain ((float) limiterSlider.getValue());
-            const double sr = currentSampleRate > 0 ? currentSampleRate : 48000.0;
-            const float attack = std::exp (-1.0f / (0.005f * (float) sr));
-            const float release = std::exp (-1.0f / (0.150f * (float) sr));
-            for (int i = 0; i < bufferToFill.numSamples; ++i)
-            {
-                float x[2] = { 0.0f, 0.0f };
-                for (int ch = 0; ch < 2 && ch < buffer.getNumChannels(); ++ch)
-                    x[ch] = buffer.getSample (ch, bufferToFill.startSample + i);
-                const float level = juce::jmax (std::abs (x[0]), std::abs (x[1]));
-                compEnv = level > compEnv ? attack * compEnv + (1.0f - attack) * level
-                                          : release * compEnv + (1.0f - release) * level;
-                float gr = 1.0f;
-                if (compEnv > thresh && ratio > 1.0f)
-                    gr = std::pow (thresh / compEnv, 1.0f - 1.0f / ratio);
-                for (int ch = 0; ch < 2 && ch < buffer.getNumChannels(); ++ch)
-                    buffer.setSample (ch, bufferToFill.startSample + i,
-                                      juce::jlimit (-ceiling, ceiling, x[ch] * gr));
-            }
-            if (buffer.getNumChannels() > 0)
-                spectrum.pushSamples (buffer.getReadPointer (0, bufferToFill.startSample),
-                                      bufferToFill.numSamples);
-        }
+        if (buffer.getNumChannels() > 0)
+            spectrum.pushSamples (buffer.getReadPointer (0, bufferToFill.startSample),
+                                  bufferToFill.numSamples);
         for (int out = 0; out < maxOut; ++out)
             if (activeOut[out])
                 buffer.applyGain (out, bufferToFill.startSample, bufferToFill.numSamples, gain);
@@ -345,7 +398,8 @@ public:
     {
         const juce::ScopedLock lock (chainLock);
         for (auto& slot : chain)
-            slot->plugin->releaseResources();
+            if (slot->plugin != nullptr)
+                slot->plugin->releaseResources();
     }
 
     void resized() override
@@ -368,7 +422,6 @@ public:
         {
             auto r = area.removeFromTop (30);
             inGainLabel.setBounds (r.removeFromLeft (110));
-            fxButton.setBounds (r.removeFromRight (90));
             inGainSlider.setBounds (r);
         }
         chainList.setBounds (area.removeFromTop (140));
@@ -381,16 +434,35 @@ public:
     {
         if (row < 0 || row >= (int) chain.size())
             return;
-        if (selected)
-            g.fillAll (juce::Colours::darkblue);
-        g.setColour (juce::Colours::white);
         auto& slot = chain[(size_t) row];
+        g.fillAll (selected ? juce::Colour (0xff2a4a7a) : juce::Colour (0xff1c2735));
+        g.setColour (juce::Colour (0xff35c4e8));
+        g.fillRect (0, 0, 4, height);
+        g.setColour (juce::Colours::white);
+        g.setFont (15.0f);
         const double sr = currentSampleRate > 0 ? currentSampleRate : 48000.0;
-        const double ms = slot->plugin->getLatencySamples() * 1000.0 / sr;
-        juce::String text = juce::String (row + 1) + ". " + slot->plugin->getName()
-            + "  " + juce::String (ms, 2) + "ms"
-            + (slot->bypassed.load() ? juce::String::fromUTF8 ("  [M バイパス中]") : juce::String());
-        g.drawText (text, 8, 0, width - 16, height, juce::Justification::centredLeft);
+        const double ms = slot->latencySamples() * 1000.0 / sr;
+        g.drawText (juce::String (row + 1) + ". " + slot->displayName()
+                        + "   " + juce::String (ms, 2) + "ms",
+                    14, 0, width - 90, height, juce::Justification::centredLeft);
+        // Mボタン (右端)
+        auto mRect = juce::Rectangle<int> (width - 52, 6, 40, height - 12);
+        g.setColour (slot->bypassed.load() ? juce::Colours::red : juce::Colour (0xff33465e));
+        g.fillRoundedRectangle (mRect.toFloat(), 6.0f);
+        g.setColour (juce::Colours::white);
+        g.drawText ("M", mRect, juce::Justification::centred);
+    }
+
+    void listBoxItemClicked (int row, const juce::MouseEvent& e) override
+    {
+        if (row < 0 || row >= (int) chain.size())
+            return;
+        if (e.x >= chainList.getWidth() - 60)
+        {
+            auto& slot = chain[(size_t) row];
+            slot->bypassed.store (! slot->bypassed.load());
+            chainList.repaint();
+        }
     }
 
     void listBoxItemDoubleClicked (int, const juce::MouseEvent&) override { openEditor(); }
@@ -430,9 +502,16 @@ private:
                 default: return true;
             }
         };
-        for (int i = 0; i < descriptions.size(); ++i)
-            if (! descriptions[i].isInstrument && matches (descriptions[i]))
-                pluginBox.addItem (descriptions[i].name + " (" + descriptions[i].manufacturerName + ")", i + 1);
+        if (cat == 1 || cat == 6)
+        {
+            const char* names[5] = { "標準: ゲイン", "標準: ゲート", "標準: EQ", "標準: コンプ", "標準: リミッター" };
+            for (int i = 0; i < 5; ++i)
+                pluginBox.addItem (juce::String::fromUTF8 (names[i]), 10001 + i);
+        }
+        if (cat != 6)
+            for (int i = 0; i < descriptions.size(); ++i)
+                if (! descriptions[i].isInstrument && matches (descriptions[i]))
+                    pluginBox.addItem (descriptions[i].name + " (" + descriptions[i].manufacturerName + ")", i + 1);
     }
 
     void loadPluginCache()
@@ -482,6 +561,29 @@ private:
     void addSelected()
     {
         const int id = pluginBox.getSelectedId();
+        if (id >= 10001 && id <= 10005)
+        {
+            auto slot = std::make_unique<PluginSlot>();
+            const SlotKind kinds[5] = { SlotKind::gain, SlotKind::gate, SlotKind::eq, SlotKind::comp, SlotKind::limiter };
+            const char* names[5] = { "標準: ゲイン", "標準: ゲート", "標準: EQ", "標準: コンプ", "標準: リミッター" };
+            slot->kind = kinds[id - 10001];
+            slot->builtinName = juce::String::fromUTF8 (names[id - 10001]);
+            for (auto& prm : slot->params) prm.store (0.0f);
+            if (slot->kind == SlotKind::gate) slot->params[0].store (-50.0f);
+            if (slot->kind == SlotKind::comp) { slot->params[0].store (-18.0f); slot->params[1].store (3.0f); }
+            if (slot->kind == SlotKind::limiter) slot->params[0].store (-1.0f);
+            if (slot->kind == SlotKind::eq) { slot->params[0].store (80.0f); slot->params[9].store (16000.0f); }
+            {
+                const juce::ScopedLock lock (chainLock);
+                chain.push_back (std::move (slot));
+            }
+            chainList.updateContent();
+            chainList.selectRow ((int) chain.size() - 1);
+            statusLabel.setText (juce::String::fromUTF8 (names[id - 10001])
+                                     + juce::String::fromUTF8 (" を追加（開くで調整）"),
+                                 juce::dontSendNotification);
+            return;
+        }
         if (id <= 0 || id > descriptions.size())
             return;
         const double sr = currentSampleRate > 0 ? currentSampleRate : 48000.0;
@@ -530,8 +632,75 @@ private:
 
     void openEditor()
     {
-        if (auto* slot = selectedSlot())
+        auto* slot = selectedSlot();
+        if (slot == nullptr) return;
+        if (slot->kind == SlotKind::vst)
+        {
             slot->editor = std::make_unique<PluginEditorWindow> (*slot->plugin);
+            return;
+        }
+        struct Content : public juce::Component
+        {
+            PluginSlot& slot;
+            std::vector<std::unique_ptr<juce::Slider>> sliders;
+            std::vector<std::unique_ptr<juce::Label>> labels;
+            explicit Content (PluginSlot& sl) : slot (sl)
+            {
+                auto add = [this] (int idx, const char* name, double lo, double hi, const char* suffix)
+                {
+                    auto lb = std::make_unique<juce::Label>();
+                    lb->setText (juce::String::fromUTF8 (name), juce::dontSendNotification);
+                    addAndMakeVisible (*lb); labels.push_back (std::move (lb));
+                    auto sld = std::make_unique<juce::Slider>();
+                    sld->setRange (lo, hi, 0.1);
+                    sld->setValue (slot.params[(size_t) idx].load(), juce::dontSendNotification);
+                    sld->setTextValueSuffix (suffix);
+                    sld->onValueChange = [this, idx, s = sld.get()]
+                    { slot.params[(size_t) idx].store ((float) s->getValue()); };
+                    addAndMakeVisible (*sld); sliders.push_back (std::move (sld));
+                };
+                switch (slot.kind)
+                {
+                    case SlotKind::gain: add (0, "ゲイン", -24, 24, " dB"); break;
+                    case SlotKind::gate: add (0, "閾値", -60, 0, " dB"); break;
+                    case SlotKind::comp: add (0, "閾値", -40, 0, " dB"); add (1, "比率", 1, 10, " :1"); break;
+                    case SlotKind::limiter: add (0, "上限", -12, 0, " dB"); break;
+                    case SlotKind::eq:
+                    {
+                        add (0, "ローカット", 20, 300, " Hz");
+                        const char* n[8] = { "62","125","250","500","1k","2k","4k","8k" };
+                        for (int i = 0; i < 8; ++i) add (i + 1, n[i], -15, 15, " dB");
+                        add (9, "ハイカット", 4000, 20000, " Hz");
+                        break;
+                    }
+                    default: break;
+                }
+                setSize (520, 60 + (int) sliders.size() * 34);
+            }
+            void resized() override
+            {
+                auto area = getLocalBounds().reduced (12);
+                for (size_t i = 0; i < sliders.size(); ++i)
+                {
+                    auto r = area.removeFromTop (32);
+                    labels[i]->setBounds (r.removeFromLeft (110));
+                    sliders[i]->setBounds (r);
+                }
+            }
+        };
+        struct Win : public juce::DocumentWindow
+        {
+            explicit Win (PluginSlot& sl)
+                : DocumentWindow (sl.displayName(), juce::Colours::darkgrey, DocumentWindow::closeButton)
+            {
+                setUsingNativeTitleBar (true);
+                setContentOwned (new Content (sl), true);
+                centreWithSize (getWidth(), getHeight());
+                setVisible (true);
+            }
+            void closeButtonPressed() override { setVisible (false); }
+        };
+        slot->builtinEditor = std::make_unique<Win> (*slot);
     }
 
     void toggleBypass()
@@ -646,7 +815,7 @@ private:
             const juce::ScopedLock lock (chainLock);
             for (auto& slot : chain)
                 if (! slot->bypassed.load())
-                    plugLat += slot->plugin->getLatencySamples();
+                    plugLat += slot->latencySamples();
         }
         const double inMs  = sr > 0 ? inLat  * 1000.0 / sr : 0.0;
         const double outMs = sr > 0 ? outLat * 1000.0 / sr : 0.0;
@@ -734,7 +903,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.4.1"; }
+    const juce::String getApplicationVersion() override { return "0.5.0"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
