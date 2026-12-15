@@ -473,13 +473,20 @@ public:
                 const float dryL = view.getSample (0, i);
                 const float dryR = view.getSample (1, i);
                 const float inMono = (dryL + dryR) * 0.5f;
+                slot.lfoPhase += 0.35f / (float) sr;
+                if (slot.lfoPhase > 1.0f) slot.lfoPhase -= 1.0f;
                 float lineOut[8];
                 for (int c = 0; c < 8; ++c)
                 {
                     auto& buf = slot.combBuf[0][c];
                     const int len = lineLen[c];
-                    const int pos = slot.combPos[0][c] % len;
-                    lineOut[c] = buf[(size_t) pos];
+                    const float mod = std::sin ((slot.lfoPhase + (float) c * 0.125f)
+                        * 2.0f * juce::MathConstants<float>::pi) * 0.0006f * (float) sr;
+                    const float readF = (float) (slot.combPos[0][c] % len) + mod;
+                    const int r0 = ((int) std::floor (readF) % len + len) % len;
+                    const int r1 = (r0 + 1) % len;
+                    const float frac = readF - std::floor (readF);
+                    lineOut[c] = buf[(size_t) r0] * (1.0f - frac) + buf[(size_t) r1] * frac;
                 }
                 // Hadamard行列で混ぜ合わせ (1/sqrt(8) 正規化)
                 float mixed[8];
@@ -1557,7 +1564,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.11.2"; }
+    const juce::String getApplicationVersion() override { return "0.11.3"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
