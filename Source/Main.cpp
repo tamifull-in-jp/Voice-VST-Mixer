@@ -660,9 +660,16 @@ public:
             // フォルマント(v0.15): ピーキング強調は明るさしか変わらなかったため、
             // フォルマント分だけ余分にピッチシフトした信号を混ぜる方式へ変更。
             // +で小さく明るい声(女性っぽい方向)、-で大きく暗い声の方向。
-            // 0では混ぜ量0で従来通り。混ぜ量は最大0.75で爆音回避に0.9倍補正。
+            // 0では混ぜ量0で従来通り。
+            // 混ぜ量は最大0.4(v0.15.1): 0.75だと余分側が支配的になり、
+            // 例えばpitch-6+フォルマント+6で原音ピッチに戻ってしまうため、
+            // 主ピッチ側が常に勝つ範囲に抑える。レベルは非相関混合で
+            // RMSが落ちる分を補正(上限1.15倍、0→±1での音量段差なし)。
             const float formantRatio = std::pow (2.0f, (semis + formant) / 12.0f);
-            const float formantBlend = juce::jlimit (0.0f, 0.75f, std::abs (formant) / 8.0f);
+            const float formantBlend = juce::jlimit (0.0f, 0.4f, std::abs (formant) / 15.0f);
+            const float formantGain = juce::jmin (1.15f,
+                1.0f / std::sqrt ((1.0f - formantBlend) * (1.0f - formantBlend)
+                                  + formantBlend * formantBlend));
             const int window = 2048;
             const int bufLen = 4096;
             for (int ch = 0; ch < 2; ++ch)
@@ -705,7 +712,7 @@ public:
                                             + slot.delayBuf[ch][(size_t) r1] * frac);
                     }
                     for (int ch = 0; ch < 2; ++ch)
-                        wet[ch] = (wet[ch] * (1.0f - formantBlend) + wetF[ch] * formantBlend) * 0.9f;
+                        wet[ch] = (wet[ch] * (1.0f - formantBlend) + wetF[ch] * formantBlend) * formantGain;
                 }
                 view.setSample (0, i, dryL * (1.0f - mix) + wet[0] * mix);
                 view.setSample (1, i, dryR * (1.0f - mix) + wet[1] * mix);
@@ -774,7 +781,8 @@ public:
         {
             // モノ化・位相: 配線トラブル救済用。処理順は入替→位相反転→モノ化。
             // 位相反転は右chの符号反転のみで左右入替とは別物。
-            // モノ化は左右平均を両chへ(片側だけの音でも両耳センター、-3dB補正)。
+            // モノ化は(L+R)*0.7071を両chへ(片側だけなら-3dBで両耳センター、
+            // 左右同一信号では+3dBになる点に注意)。
             // 注意: PANはFXチェーンの後段なので、PANで寄せた音はモノ化では戻らない。
             // params[0]=モノ化(0/1) [1]=左右入替(0/1) [2]=右ch位相反転(0/1)
             const bool mono = p (0) > 0.5f;
@@ -1927,7 +1935,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.15.0"; }
+    const juce::String getApplicationVersion() override { return "0.15.1"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
