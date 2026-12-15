@@ -506,7 +506,7 @@ public:
                         wet += out;
                     }
                     wet *= 0.125f;
-                    for (int a = 0; a < 4; ++a)
+                    for (int a = 2; a < 4; ++a)
                     {
                         auto& buf = slot.apBuf[ch][a];
                         const int len = apLen[ch][a];
@@ -525,7 +525,7 @@ public:
                     // ウェットは高音を落として丸くする（刺すほど丸くなる）
                     const float lpCoeff = 0.55f + damp * 0.35f;
                     slot.wetLp[ch] = wetRaw * (1.0f - lpCoeff) + slot.wetLp[ch] * lpCoeff;
-                    view.setSample (ch, i, dryCh[ch] * (1.0f - mix * 0.5f) + slot.wetLp[ch] * mix * 1.6f);
+                    view.setSample (ch, i, dryCh[ch] * (1.0f - mix * 0.5f) + std::tanh (slot.wetLp[ch] * 1.6f) * mix);
                 }
             }
             return;
@@ -1570,7 +1570,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.10.3"; }
+    const juce::String getApplicationVersion() override { return "0.10.4"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));

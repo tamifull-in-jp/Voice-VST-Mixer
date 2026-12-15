@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LatencyProbe VERSION 0.10.3)
+project(LatencyProbe VERSION 0.10.4)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
