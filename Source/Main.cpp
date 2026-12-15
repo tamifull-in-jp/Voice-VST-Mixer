@@ -480,11 +480,15 @@ public:
                 {
                     auto& buf = slot.combBuf[0][c];
                     const int len = lineLen[c];
+                    const int bufLen = (int) buf.size();
                     const float mod = std::sin ((slot.lfoPhase + (float) c * 0.125f)
                         * 2.0f * juce::MathConstants<float>::pi) * 0.0006f * (float) sr;
-                    const float readF = (float) (slot.combPos[0][c] % len) + mod;
-                    const int r0 = ((int) std::floor (readF) % len + len) % len;
-                    const int r1 = (r0 + 1) % len;
+                    // 書き込み位置から len サンプル前を読む。len で割った余りの位置を
+                    // 前後にずらすと、負側で直前に書いた音を読んでしまうため、
+                    // バッファ全体をリングとして使う。
+                    const float readF = (float) slot.combPos[0][c] - (float) len + mod;
+                    const int r0 = ((int) std::floor (readF) % bufLen + bufLen) % bufLen;
+                    const int r1 = (r0 + 1) % bufLen;
                     const float frac = readF - std::floor (readF);
                     lineOut[c] = buf[(size_t) r0] * (1.0f - frac) + buf[(size_t) r1] * frac;
                 }
@@ -505,12 +509,13 @@ public:
                 {
                     auto& buf = slot.combBuf[0][c];
                     const int len = lineLen[c];
-                    const int pos = slot.combPos[0][c] % len;
+                    const int bufLen = (int) buf.size();
+                    const int pos = slot.combPos[0][c] % bufLen;
                     const float g = std::pow (10.0f, -3.0f * (float) len / ((float) sr * rt60));
                     slot.combLp[0][c] = mixed[c] * (1.0f - dampEff * 0.85f)
                                       + slot.combLp[0][c] * dampEff * 0.85f;
                     buf[(size_t) pos] = inMono * 0.35f + slot.combLp[0][c] * g;
-                    slot.combPos[0][c] = (pos + 1) % len;
+                    slot.combPos[0][c] = (pos + 1) % bufLen;
                     if (c % 2 == 0) wetL += lineOut[c]; else wetR += lineOut[c];
                 }
                 wetL *= 0.25f; wetR *= 0.25f;
@@ -1564,7 +1569,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.11.3"; }
+    const juce::String getApplicationVersion() override { return "0.11.4"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
