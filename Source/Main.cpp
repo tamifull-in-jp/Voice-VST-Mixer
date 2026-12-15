@@ -460,8 +460,9 @@ public:
             int lineLen[8];
             for (int c = 0; c < 8; ++c)
             {
-                lineLen[c] = juce::jmax (128, (int) (lineMs[c] * 0.001f * size * typeSize[rtype] * (float) sr));
-                const int maxLen = juce::jmax (128, (int) (lineMs[c] * 0.001f * 2.0f * 1.5f * (float) sr) + 64);
+                const float rate = juce::jlimit (0.2f, 3.0f, (p (7) > 0 ? p (7) : 100.0f) / 100.0f);
+                lineLen[c] = juce::jmax (128, (int) (lineMs[c] * 0.001f * size * typeSize[rtype] / rate * (float) sr));
+                const int maxLen = juce::jmax (128, (int) (lineMs[c] * 0.001f * 2.0f * 1.5f / 0.2f * (float) sr) + 64);
                 if ((int) slot.combBuf[0][c].size() < maxLen)
                     slot.combBuf[0][c].assign ((size_t) maxLen, 0.0f);
             }
@@ -499,8 +500,8 @@ public:
                     const int len = lineLen[c];
                     const int pos = slot.combPos[0][c] % len;
                     const float g = std::pow (10.0f, -3.0f * (float) len / ((float) sr * rt60));
-                    slot.combLp[0][c] = mixed[c] * (1.0f - dampEff * 0.6f)
-                                      + slot.combLp[0][c] * dampEff * 0.6f;
+                    slot.combLp[0][c] = mixed[c] * (1.0f - dampEff * 0.85f)
+                                      + slot.combLp[0][c] * dampEff * 0.85f;
                     buf[(size_t) pos] = inMono * 0.35f + slot.combLp[0][c] * g;
                     slot.combPos[0][c] = (pos + 1) % len;
                     if (c % 2 == 0) wetL += lineOut[c]; else wetR += lineOut[c];
@@ -509,8 +510,8 @@ public:
                 const float mid = (wetL + wetR) * 0.5f;
                 const float side = (wetL - wetR) * 0.5f * width;
                 const float outL = mid + side, outR = mid - side;
-                slot.wetLp[0] = outL * 0.45f + slot.wetLp[0] * 0.55f;
-                slot.wetLp[1] = outR * 0.45f + slot.wetLp[1] * 0.55f;
+                slot.wetLp[0] = outL * 0.22f + slot.wetLp[0] * 0.78f;
+                slot.wetLp[1] = outR * 0.22f + slot.wetLp[1] * 0.78f;
                 view.setSample (0, i, dryL * (1.0f - mix * 0.4f) + std::tanh (slot.wetLp[0] * 1.8f) * mix);
                 view.setSample (1, i, dryR * (1.0f - mix * 0.4f) + std::tanh (slot.wetLp[1] * 1.8f) * mix);
             }
@@ -1231,7 +1232,7 @@ private:
                     case SlotKind::deesser: add (0, "強さ", 0, 100, " %"); add (1, "周波数", 3000, 12000, " Hz"); break;
                     case SlotKind::reverb:
                         add (0, "ミックス", 0, 100, " %"); add (1, "残響の長さ", 10, 92, " %");
-                        add (3, "部屋の広さ", 30, 200, " %"); add (4, "高音の減衰", 0, 100, " %");
+                        add (3, "部屋の広さ", 30, 200, " %"); add (4, "高音の減衰", 0, 100, " %"); add (7, "Rate (反射の速さ)", 20, 300, " %");
                         add (5, "広がり", 0, 100, " %");
                         break;
                     case SlotKind::delay:
@@ -1556,7 +1557,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.11.0"; }
+    const juce::String getApplicationVersion() override { return "0.11.2"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
