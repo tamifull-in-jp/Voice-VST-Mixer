@@ -164,7 +164,15 @@ private:
 
 struct BiquadCoeffs { float b0=1,b1=0,b2=0,a1=0,a2=0; };
 // クイックボタン定義: 名前自由・対象スロット複数可（グループON/OFF）
-struct QuickButtonDef { juce::String name; std::vector<int> targetIds; };
+// colourArgb=0 は初期色（青）。それ以外はプリセット色のARGB
+struct QuickButtonDef { juce::String name; std::vector<int> targetIds; juce::uint32 colourArgb = 0; };
+// クイックボタンのプリセット色（編集窓の選択肢。先頭は初期色に戻す）
+struct QuickColourPreset { const char* name; juce::uint32 argb; };
+static const QuickColourPreset quickColourPresets[] = {
+    { "初期色（青）", 0 },          { "赤", 0xffd64545 },     { "オレンジ", 0xffe07b2a },
+    { "黄", 0xffd9b62a },           { "緑", 0xff3fae5a },     { "水色", 0xff2ab7ca },
+    { "紫", 0xff8b5cf6 },           { "ピンク", 0xffd65a9e }, { "グレー", 0xff8a94a6 },
+};
 class MainComponent : public juce::AudioAppComponent,
                       private juce::Timer,
                       private juce::ListBoxModel
@@ -1994,7 +2002,14 @@ private:
                 if (! momentaryOnly || slot->momentary.load())
                     slot->bypassed.store (! on);
     }
-    int quickColumns (bool pad) const { return pad ? juce::jlimit (1, 6, padColumns) : 3; }
+    int quickColumns (bool pad) const { return pad ? juce::jlimit (1, 8, padColumns) : 3; }
+    // PADの縦マス数。ボタンがマス数より多い時は縦を自動で増やして全部入れる
+    int padEffectiveRows() const
+    {
+        const int cols = quickColumns (true);
+        const int need = ((int) quickButtons.size() + cols - 1) / cols;
+        return juce::jmax (juce::jlimit (1, 8, padRows), need);
+    }
     juce::Rectangle<int> quickGridBounds (juce::Rectangle<int> bounds, bool pad) const
     { return pad ? bounds : bounds.withTrimmedTop (30); } // 表は見出し分を除く
     juce::Rectangle<int> quickButtonRect (juce::Rectangle<int> bounds, int index, bool pad) const
@@ -2002,7 +2017,7 @@ private:
         const auto grid = quickGridBounds (bounds, pad);
         const int cols = quickColumns (pad);
         const int n = juce::jmax (1, (int) quickButtons.size());
-        const int rows = (n + cols - 1) / cols;
+        const int rows = pad ? padEffectiveRows() : (n + cols - 1) / cols;
         const int gap = 8;
         const int cw = juce::jmax (10, (grid.getWidth() - gap * (cols + 1)) / cols);
         int ch = juce::jmax (10, (grid.getHeight() - gap * (rows + 1)) / rows);
@@ -2028,6 +2043,18 @@ private:
                         bounds.withHeight (26), juce::Justification::centredLeft);
         }
         const auto grid = quickGridBounds (bounds, pad);
+        if (pad) // 空きマスを薄く描いて縦横のマス目が見えるようにする
+        {
+            const int cells = quickColumns (true) * padEffectiveRows();
+            for (int i = (int) quickButtons.size(); i < cells; ++i)
+            {
+                const auto r = quickButtonRect (bounds, i, true);
+                g.setColour (juce::Colour (0xff1b2838));
+                g.fillRoundedRectangle (r.toFloat(), 8.0f);
+                g.setColour (juce::Colour (0xff33475e));
+                g.drawRoundedRectangle (r.toFloat().reduced (1.0f), 8.0f, 1.0f);
+            }
+        }
         if (quickButtons.empty())
         {
             g.setColour (juce::Colours::grey);
@@ -2042,8 +2069,11 @@ private:
             const auto r = quickButtonRect (bounds, i, pad);
             int total = 0, onCount = 0;
             quickCounts (def, total, onCount);
-            const auto lit = juce::Colour (0xff1f8ac2);   // 点灯=ON（青）
-            const auto dark = juce::Colour (0xff26364a);  // 消灯=OFF
+            // 点灯色はボタンごとの色（0=初期の青）。消灯は同じ色を暗くして見分けを付ける
+            const auto lit = def.colourArgb != 0 ? juce::Colour (def.colourArgb)
+                                                 : juce::Colour (0xff1f8ac2);
+            const auto dark = def.colourArgb != 0 ? lit.withMultipliedBrightness (0.32f)
+                                                  : juce::Colour (0xff26364a);
             g.setColour (total == 0 ? juce::Colour (0xff3a3a3a) : dark);
             g.fillRoundedRectangle (r.toFloat(), 8.0f);
             if (total > 0 && onCount == total)
@@ -2057,7 +2087,7 @@ private:
                 g.restoreState();
             }
             g.setColour (i == pressedQuickIndex ? juce::Colours::yellow
-                                                 : juce::Colours::white.withAlpha (0.35f));
+                                                 : lit.withAlpha (0.75f));
             g.drawRoundedRectangle (r.toFloat().reduced (1.0f), 8.0f,
                                     i == pressedQuickIndex ? 3.0f : 1.0f);
             const float nameSize = pad ? juce::jlimit (14.0f, 30.0f, r.getHeight() / 3.0f) : 15.0f;
@@ -2081,7 +2111,7 @@ private:
     {
         const int index = quickIndexAt (pos, bounds, pad);
         if (index < 0) return;
-        if (popup) { showQuickMenu (index, screenPos); return; }
+        if (popup) { showQuickMenu (index, screenPos, pad); return; }
         if (pad && padEditMode) { dragQuickIndex = index; return; } // 配置編集: ドラッグで並び替え
         const auto& def = quickButtons[(size_t) index];
         int total = 0, onCount = 0;
@@ -2116,17 +2146,25 @@ private:
         dragQuickIndex = -1;
         refreshQuick();
     }
-    void showQuickMenu (int index, juce::Point<int> screenPos)
+    void showQuickMenu (int index, juce::Point<int> screenPos, bool pad = false)
     {
         juce::PopupMenu menu;
-        menu.addItem (1, juce::String::fromUTF8 ("編集（名前・対象）"));
+        menu.addItem (1, juce::String::fromUTF8 ("編集（名前・対象・色）"));
         menu.addItem (2, juce::String::fromUTF8 ("削除"));
+        if (pad)
+            menu.addItem (3, juce::String::fromUTF8 ("位置変更（ドラッグで並び替え）"), true, padEditMode);
         menu.showMenuAsync (juce::PopupMenu::Options()
                                 .withTargetScreenArea ({ screenPos.x, screenPos.y, 1, 1 }),
                             [this, index] (int result)
                             {
                                 if (index < 0 || index >= (int) quickButtons.size()) return;
                                 if (result == 1) openQuickEdit (index);
+                                else if (result == 3)
+                                {
+                                    padEditMode = ! padEditMode; // 再度クリックでロック
+                                    dragQuickIndex = -1;
+                                    refreshQuick();
+                                }
                                 else if (result == 2)
                                 {
                                     quickButtons.erase (quickButtons.begin() + index);
@@ -2163,8 +2201,9 @@ private:
         {
             MainComponent& owner;
             int index;
-            juce::Label nameLabel, hintLabel;
+            juce::Label nameLabel, hintLabel, colourLabel;
             juce::TextEditor nameEditor;
+            juce::ComboBox colourBox;
             std::vector<std::unique_ptr<juce::ToggleButton>> toggles;
             std::vector<int> ids;
             juce::TextButton saveButton { juce::String::fromUTF8 ("保存") };
@@ -2175,6 +2214,19 @@ private:
                 addAndMakeVisible (nameLabel);
                 nameEditor.setText (owner.quickButtons[(size_t) index].name, false);
                 addAndMakeVisible (nameEditor);
+                colourLabel.setText (juce::String::fromUTF8 ("ボタン色"), juce::dontSendNotification);
+                addAndMakeVisible (colourLabel);
+                {
+                    int selectedId = 1;
+                    const auto cur = owner.quickButtons[(size_t) index].colourArgb;
+                    for (int i = 0; i < (int) (sizeof (quickColourPresets) / sizeof (quickColourPresets[0])); ++i)
+                    {
+                        colourBox.addItem (juce::String::fromUTF8 (quickColourPresets[i].name), i + 1);
+                        if (quickColourPresets[i].argb == cur) selectedId = i + 1;
+                    }
+                    colourBox.setSelectedId (selectedId, juce::dontSendNotification);
+                }
+                addAndMakeVisible (colourBox);
                 hintLabel.setText (juce::String::fromUTF8 ("対象FX（複数選ぶとグループON/OFF）"),
                                    juce::dontSendNotification);
                 addAndMakeVisible (hintLabel);
@@ -2205,6 +2257,12 @@ private:
                     const auto name = nameEditor.getText().trim();
                     if (name.isNotEmpty()) owner.quickButtons[(size_t) index].name = name;
                     owner.quickButtons[(size_t) index].targetIds = chosen;
+                    {
+                        const int cid = juce::jlimit (1, (int) (sizeof (quickColourPresets)
+                                                                 / sizeof (quickColourPresets[0])),
+                                                      colourBox.getSelectedId());
+                        owner.quickButtons[(size_t) index].colourArgb = quickColourPresets[cid - 1].argb;
+                    }
                     owner.refreshQuick();
                     owner.closeQuickEdit();
                 };
@@ -2213,7 +2271,7 @@ private:
                 addAndMakeVisible (cancelButton);
                 const int rows = toggles.size() > 8
                     ? (int) ((toggles.size() + 1) / 2) : (int) toggles.size();
-                setSize (460, 150 + juce::jmax (1, rows) * 30);
+                setSize (460, 190 + juce::jmax (1, rows) * 30);
             }
             void resized() override
             {
@@ -2221,6 +2279,9 @@ private:
                 auto r = area.removeFromTop (32);
                 nameLabel.setBounds (r.removeFromLeft (60));
                 nameEditor.setBounds (r);
+                auto cr = area.removeFromTop (32);
+                colourLabel.setBounds (cr.removeFromLeft (60));
+                colourBox.setBounds (cr.removeFromLeft (180));
                 hintLabel.setBounds (area.removeFromTop (26));
                 const bool twoCol = toggles.size() > 8;
                 const int colW = twoCol ? area.getWidth() / 2 : area.getWidth();
@@ -2258,49 +2319,71 @@ private:
     }
     void openPadWindow()
     {
+        padEditMode = false; // 開いた時はロック状態（押下でON/OFFできる）
         if (padWindow != nullptr) // 開いているPAD窓は作り直さず前に出す（位置・大きさを保持）
         { padWindow->setVisible (true); padWindow->toFront (true); return; }
         struct PadContent : public juce::Component
         {
             MainComponent& owner;
-            juce::Label colLabel;
-            juce::ComboBox colBox;
+            juce::Label colLabel, rowLabel;
+            juce::ComboBox colBox, rowBox;
             juce::ToggleButton topToggle { juce::String::fromUTF8 ("常に手前") };
-            juce::ToggleButton editToggle { juce::String::fromUTF8 ("配置編集（ドラッグで並び替え）") };
+            juce::Label editLabel;
             juce::Rectangle<int> grid;
             explicit PadContent (MainComponent& o) : owner (o)
             {
-                colLabel.setText (juce::String::fromUTF8 ("列数"), juce::dontSendNotification);
+                colLabel.setText (juce::String::fromUTF8 ("横"), juce::dontSendNotification);
                 addAndMakeVisible (colLabel);
-                for (int i = 1; i <= 6; ++i) colBox.addItem (juce::String (i), i);
+                for (int i = 1; i <= 8; ++i) colBox.addItem (juce::String (i) + juce::String::fromUTF8 ("マス"), i);
                 colBox.setSelectedId (owner.padColumns, juce::dontSendNotification);
                 colBox.onChange = [this]
                 {
-                    owner.padColumns = colBox.getSelectedId();
+                    owner.padColumns = juce::jlimit (1, 8, colBox.getSelectedId());
                     repaint();
                 };
                 addAndMakeVisible (colBox);
+                rowLabel.setText (juce::String::fromUTF8 ("縦"), juce::dontSendNotification);
+                addAndMakeVisible (rowLabel);
+                for (int i = 1; i <= 8; ++i) rowBox.addItem (juce::String (i) + juce::String::fromUTF8 ("マス"), i);
+                rowBox.setSelectedId (owner.padRows, juce::dontSendNotification);
+                rowBox.onChange = [this]
+                {
+                    owner.padRows = juce::jlimit (1, 8, rowBox.getSelectedId());
+                    repaint();
+                };
+                addAndMakeVisible (rowBox);
                 topToggle.setToggleState (owner.padAlwaysOnTop, juce::dontSendNotification);
                 topToggle.onClick = [this] { owner.setPadAlwaysOnTop (topToggle.getToggleState()); };
                 addAndMakeVisible (topToggle);
-                editToggle.setToggleState (owner.padEditMode, juce::dontSendNotification);
-                editToggle.onClick = [this] { owner.padEditMode = editToggle.getToggleState(); };
-                addAndMakeVisible (editToggle);
+                editLabel.setText (juce::String::fromUTF8 ("右クリック→位置変更で並び替え"), juce::dontSendNotification);
+                addAndMakeVisible (editLabel);
+                setInterceptsMouseClicks (true, true);
                 setSize (560, 460);
             }
             void resized() override
             {
                 auto area = getLocalBounds().reduced (8);
                 auto header = area.removeFromTop (36);
-                colLabel.setBounds (header.removeFromLeft (44));
-                colBox.setBounds (header.removeFromLeft (64));
-                topToggle.setBounds (header.removeFromLeft (110));
-                editToggle.setBounds (header);
+                colLabel.setBounds (header.removeFromLeft (28));
+                colBox.setBounds (header.removeFromLeft (76));
+                rowLabel.setBounds (header.removeFromLeft (28));
+                rowBox.setBounds (header.removeFromLeft (76));
+                topToggle.setBounds (header.removeFromLeft (100));
+                editLabel.setBounds (header);
                 grid = area;
             }
             void paint (juce::Graphics& g) override
             {
                 g.fillAll (juce::Colour (0xff141e2c));
+                const bool overflow = owner.padEffectiveRows() > juce::jlimit (1, 8, owner.padRows);
+                editLabel.setText (overflow
+                    ? juce::String::fromUTF8 ("ボタンが多いので縦を自動で")
+                          + juce::String (owner.padEffectiveRows())
+                          + juce::String::fromUTF8 ("マスに拡張中")
+                    : owner.padEditMode
+                        ? juce::String::fromUTF8 ("位置変更中（右クリック→位置変更でロック）")
+                        : juce::String::fromUTF8 ("ロック中（右クリック→位置変更で並び替え）"),
+                    juce::dontSendNotification);
                 owner.paintQuickButtons (g, grid, true);
             }
             void mouseDown (const juce::MouseEvent& e) override
@@ -2439,6 +2522,7 @@ private:
     int nextSlotId = 1;
     juce::Rectangle<int> mainQuickBounds;
     int padColumns = 3;
+    int padRows = 2;
     bool padAlwaysOnTop = false;
     bool padEditMode = false;
     int pressedQuickIndex = -1; // アンラッチで押しているクイックボタン
@@ -2462,7 +2546,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.20.1"; }
+    const juce::String getApplicationVersion() override { return "0.23.0"; }
     void initialise (const juce::String&) override
     {
         // タイトルにバージョンを出す（古いexeを起動していないか一目で分かるように）
