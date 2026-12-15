@@ -217,7 +217,7 @@ public:
             addAndMakeVisible (lb); addAndMakeVisible (sl);
         };
         stripSlider (streamSlider, streamLabel, "配信へ", 0, 1.5, 1.0, "");
-        stripSlider (talkbackSlider, talkbackLabel, "トークバック", 0, 1.5, 0.0, "");
+        stripSlider (talkbackSlider, talkbackLabel, "トークバック", 0, 1.5, 1.0, "");
         stripSlider (panSlider, panLabel, "PAN", -50, 50, 0, "");
         panSlider.setDoubleClickReturnValue (true, 0.0);
         muteButton.setClickingTogglesState (true);
@@ -364,8 +364,9 @@ public:
         const auto activeOut = device->getActiveOutputChannels();
         const auto maxIn  = activeIn.getHighestBit() + 1;
         const auto maxOut = activeOut.getHighestBit() + 1;
+        // 今聞こえているのは耳返し側。配信へは出力分け（2チャンネル化）まで見た目だけ。
         const float gain = muteButton.getToggleState() ? 0.0f
-            : (float) streamSlider.getValue();
+            : (float) talkbackSlider.getValue();
         auto& buffer = *bufferToFill.buffer;
 
         for (int out = 0; out < maxOut; ++out)
@@ -1211,7 +1212,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.7.1"; }
+    const juce::String getApplicationVersion() override { return "0.7.3"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
