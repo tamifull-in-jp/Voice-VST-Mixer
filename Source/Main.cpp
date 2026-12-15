@@ -31,6 +31,7 @@ struct PluginSlot
     // 標準FXパラメータ (kindごとに意味が変わる)
     std::array<std::atomic<float>, 40> params {};
     float env = 0.0f;
+    float smoothedGain = 1.0f;
     struct BQState { float x1=0,x2=0,y1=0,y2=0; };
     std::array<std::array<BQState, 30>, 2> bqState {};
     juce::String displayName() const
@@ -113,7 +114,7 @@ private:
                 float mag = 0.0f;
                 for (int i = i0; i < juce::jmin (i1, fftSize / 2); ++i)
                     mag = juce::jmax (mag, fftData[(size_t) i]);
-                const float db = juce::Decibels::gainToDecibels (mag / (fftSize * 0.25f), -60.0f);
+                const float db = juce::Decibels::gainToDecibels (mag / (fftSize * 0.125f), -60.0f);
                 bandDb[(size_t) b] = juce::jlimit (-60.0f, 5.0f, db);
                 if (bandDb[(size_t) b] >= peakDb[(size_t) b])
                 { peakDb[(size_t) b] = bandDb[(size_t) b]; peakHold[(size_t) b] = 60; }
@@ -229,6 +230,7 @@ public:
         channelNameLabel.setFont (juce::FontOptions (20.0f, juce::Font::bold));
         chainList.setModel (this);
         chainList.setRowHeight (38);
+        chainList.addMouseListener (this, true);
         addAndMakeVisible (chainList);
 
         loadPluginCache();
@@ -330,8 +332,11 @@ public:
             float g = 1.0f;
             if (slot.kind == SlotKind::gate)
             {
-                const float th = juce::Decibels::decibelsToGain (p (0));
-                g = slot.env >= th ? 1.0f : slot.env / juce::jmax (th, 1.0e-6f) * 0.1f;
+                const float thDb = p (0);
+                const float envDb = juce::Decibels::gainToDecibels (slot.env, -80.0f);
+                const float knee = 6.0f;
+                const float t = juce::jlimit (0.0f, 1.0f, (envDb - (thDb - knee)) / (2.0f * knee));
+                g = 0.05f + 0.95f * t * t * (3.0f - 2.0f * t);
             }
             else if (slot.kind == SlotKind::comp)
             {
@@ -339,13 +344,20 @@ public:
                 const float ratio = juce::jmax (1.0f, p (1));
                 if (slot.env > th) g = std::pow (th / slot.env, 1.0f - 1.0f / ratio);
             }
+            {
+                const float coeff = g < slot.smoothedGain
+                    ? std::exp (-1.0f / (0.003f * (float) sr))
+                    : std::exp (-1.0f / (0.050f * (float) sr));
+                slot.smoothedGain = coeff * slot.smoothedGain + (1.0f - coeff) * g;
+                g = slot.smoothedGain;
+            }
             for (int ch = 0; ch < 2; ++ch)
             {
                 float y = x[ch] * g;
                 if (slot.kind == SlotKind::limiter)
                 {
                     const float ceil = juce::Decibels::decibelsToGain (p (0));
-                    y = juce::jlimit (-ceil, ceil, y);
+                    y = ceil * std::tanh (y / juce::jmax (ceil, 1.0e-6f));
                 }
                 view.setSample (ch, i, y);
             }
@@ -393,7 +405,9 @@ public:
         {
             const float inGain = juce::Decibels::decibelsToGain ((float) inGainSlider.getValue());
             for (int ch = 0; ch < juce::jmin (2, buffer.getNumChannels()); ++ch)
-                buffer.applyGain (ch, bufferToFill.startSample, bufferToFill.numSamples, inGain);
+                buffer.applyGainRamp (ch, bufferToFill.startSample, bufferToFill.numSamples,
+                                      lastInGain, inGain);
+            lastInGain = inGain;
         }
         {
             const juce::ScopedTryLock tryLock (chainLock);
@@ -422,22 +436,23 @@ public:
         }
 
 
-        if (buffer.getNumChannels() > 0)
-            spectrum.pushSamples (buffer.getReadPointer (0, bufferToFill.startSample),
-                                  bufferToFill.numSamples);
         {
             const float pan = (float) panSlider.getValue() / 50.0f; // -1..1
             const float lGain = gain * std::sqrt (juce::jlimit (0.0f, 1.0f, 1.0f - pan));
             const float rGain = gain * std::sqrt (juce::jlimit (0.0f, 1.0f, 1.0f + pan));
             if (maxOut > 0 && activeOut[0])
-                buffer.applyGain (0, bufferToFill.startSample, bufferToFill.numSamples, lGain);
+                buffer.applyGainRamp (0, bufferToFill.startSample, bufferToFill.numSamples, lastLGain, lGain);
             if (maxOut > 1 && activeOut[1])
-                buffer.applyGain (1, bufferToFill.startSample, bufferToFill.numSamples, rGain);
+                buffer.applyGainRamp (1, bufferToFill.startSample, bufferToFill.numSamples, lastRGain, rGain);
+            lastLGain = lGain; lastRGain = rGain;
             float peak = 0.0f;
             for (int ch = 0; ch < juce::jmin (2, buffer.getNumChannels()); ++ch)
                 peak = juce::jmax (peak, buffer.getMagnitude (ch, bufferToFill.startSample,
                                                                bufferToFill.numSamples));
             meterPeak.store (peak);
+            if (buffer.getNumChannels() > 0)
+                spectrum.pushSamples (buffer.getReadPointer (0, bufferToFill.startSample),
+                                      bufferToFill.numSamples);
         }
     }
 
@@ -553,6 +568,34 @@ public:
     }
 
     void listBoxItemDoubleClicked (int, const juce::MouseEvent&) override { openEditor(); }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (e.eventComponent == &chainList || chainList.isParentOf (e.eventComponent))
+        {
+            const auto pos = chainList.getLocalPoint (e.eventComponent, e.getPosition());
+            dragRow = (pos.x < chainList.getWidth() - 160)
+                ? chainList.getRowContainingPosition (pos.x, pos.y) : -1;
+        }
+    }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (dragRow < 0) return;
+        const auto pos = chainList.getLocalPoint (e.eventComponent, e.getPosition());
+        const int target = juce::jlimit (0, (int) chain.size() - 1,
+                                         chainList.getRowContainingPosition (pos.x, pos.y));
+        if (target >= 0 && target != dragRow)
+        {
+            const juce::ScopedLock lock (chainLock);
+            auto item = std::move (chain[(size_t) dragRow]);
+            chain.erase (chain.begin() + dragRow);
+            chain.insert (chain.begin() + target, std::move (item));
+            dragRow = target;
+            chainList.updateContent();
+            chainList.selectRow (target);
+        }
+    }
+    void mouseUp (const juce::MouseEvent&) override { dragRow = -1; }
 
 private:
     juce::File cacheFile() const
@@ -1203,6 +1246,8 @@ private:
     std::array<Biquad, 10> coeffs;
     std::array<std::array<BiquadState, 10>, 2> biquadState;
     float env = 0.0f, compEnv = 0.0f;
+    float lastInGain = 1.0f, lastLGain = 1.0f, lastRGain = 1.0f;
+    int dragRow = -1;
     juce::ListBox chainList;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
@@ -1212,7 +1257,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.7.3"; }
+    const juce::String getApplicationVersion() override { return "0.8.0"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
