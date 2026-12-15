@@ -37,9 +37,12 @@ struct PluginSlot
     float noiseFloor = 0.001f;
     std::vector<float> delayBuf[2];
     int delayPos = 0;
-    std::vector<float> combBuf[2][4];
-    int combPos[2][4] = {};
-    float combLp[2][4] = {};
+    std::vector<float> combBuf[2][8];
+    int combPos[2][8] = {};
+    float combLp[2][8] = {};
+    std::vector<float> apBuf[2][4];
+    int apPos[2][4] = {};
+    float lfoPhase = 0.0f;
     juce::String displayName() const
     { return kind == SlotKind::vst && plugin != nullptr ? plugin->getName() : builtinName; }
     int latencySamples() const
@@ -383,7 +386,7 @@ public:
                 slot.env = level > slot.env ? ac * slot.env + (1-ac) * level
                                             : rc * slot.env + (1-rc) * level;
                 const float reduction = juce::jlimit (0.0f, 0.9f,
-                    amount * juce::jmax (0.0f, slot.env - 0.05f) * 4.0f);
+                    amount * juce::jmax (0.0f, slot.env - 0.008f) * 18.0f);
                 for (int ch = 0; ch < 2; ++ch)
                     view.setSample (ch, i, view.getSample (ch, i) - band[ch] * reduction);
             }
@@ -403,24 +406,36 @@ public:
             const float damp = juce::jlimit (0.0f, 1.0f, p (3) / 100.0f);
             const bool pingpong = p (4) > 0.5f;
             const float width = juce::jlimit (0.0f, 1.0f, p (5) / 100.0f);
+            const int dtype = juce::jlimit (0, 2, (int) std::round (p (8))); // 0デジタル 1アナログ 2モジュレーション
+            const float intensity = juce::jlimit (0.0f, 1.0f, p (9) / 100.0f);
             for (int i = 0; i < num; ++i)
             {
+                slot.lfoPhase += 0.8f / (float) sr;
+                if (slot.lfoPhase > 1.0f) slot.lfoPhase -= 1.0f;
+                const float lfo = std::sin (slot.lfoPhase * 2.0f * juce::MathConstants<float>::pi);
                 float wetCh[2], dryCh[2];
                 for (int ch = 0; ch < 2; ++ch)
                 {
                     auto& buf = slot.delayBuf[ch];
-                    const int read = (slot.delayPos - d + maxDelay) % maxDelay;
-                    wetCh[ch] = buf[(size_t) read];
+                    const float modSamples = dtype == 2 ? lfo * intensity * 0.004f * (float) sr : 0.0f;
+                    const float readF = (float) slot.delayPos - (float) d + modSamples;
+                    const int r0 = ((int) std::floor (readF) % maxDelay + maxDelay) % maxDelay;
+                    const int r1 = (r0 + 1) % maxDelay;
+                    const float frac = readF - std::floor (readF);
+                    wetCh[ch] = buf[(size_t) r0] * (1.0f - frac) + buf[(size_t) r1] * frac;
                     dryCh[ch] = view.getSample (ch, i);
                 }
                 for (int ch = 0; ch < 2; ++ch)
                 {
                     const float fbIn = pingpong ? wetCh[1 - ch] : wetCh[ch];
-                    slot.combLp[ch][0] = fbIn * (1.0f - damp * 0.7f)
-                                       + slot.combLp[ch][0] * damp * 0.7f;
-                    slot.delayBuf[ch][(size_t) slot.delayPos] = dryCh[ch] + slot.combLp[ch][0] * fb;
+                    const float dampEff = dtype == 1 ? juce::jlimit (0.0f, 1.0f, damp + intensity * 0.6f) : damp;
+                    slot.combLp[ch][0] = fbIn * (1.0f - dampEff * 0.85f)
+                                       + slot.combLp[ch][0] * dampEff * 0.85f;
+                    float fbSig = slot.combLp[ch][0] * fb;
+                    if (dtype == 1) fbSig = std::tanh (fbSig * (1.0f + intensity * 1.5f)) / (1.0f + intensity * 0.5f);
+                    slot.delayBuf[ch][(size_t) slot.delayPos] = dryCh[ch] + fbSig;
                     const float wetOut = wetCh[ch] * width + wetCh[1 - ch] * (1.0f - width) * 0.5f;
-                    view.setSample (ch, i, dryCh[ch] * (1.0f - mix * 0.5f) + wetOut * mix);
+                    view.setSample (ch, i, dryCh[ch] + wetOut * mix);
                 }
                 slot.delayPos = (slot.delayPos + 1) % maxDelay;
             }
@@ -434,40 +449,66 @@ public:
             const float damp = juce::jlimit (0.0f, 1.0f, p (4) / 100.0f);
             const float width = juce::jlimit (0.0f, 1.0f, (p (5) > 0 ? p (5) : 100.0f) / 100.0f);
             const int rtype = juce::jlimit (0, 3, (int) std::round (p (6)));
-            const float typeSize[4] = { 0.7f, 1.0f, 1.6f, 0.45f };   // ルーム/プレート/ホール/スプリング
+            const float typeSize[4] = { 0.7f, 1.0f, 1.6f, 0.45f };
             const float typeDecay[4] = { 0.85f, 1.0f, 1.08f, 0.9f };
-            const int base[4] = { 1557, 1617, 1491, 1422 };
-            // 部屋の広さスライダーで毎回バッファを再確保すると音声スレッドで
-            // バチバチ・落ちる原因になる。最大サイズを一度だけ確保し、
-            // 有効長だけを変える。縮めた時に位置が範囲外にならないよう
-            // アクセス前に必ず有効長で丸める。
-            int combLen[2][4];
+            const float typeDamp[4] = { 0.5f, 0.25f, 0.4f, 0.65f };
+            const int base[8] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
+            const int apBase[4] = { 556, 441, 341, 225 };
+            int combLen[2][8], apLen[2][4];
             for (int ch = 0; ch < 2; ++ch)
-                for (int c = 0; c < 4; ++c)
+            {
+                for (int c = 0; c < 8; ++c)
                 {
-                    combLen[ch][c] = juce::jmax (64, (int) (base[c] * size * sr / 44100.0) + ch * 23);
-                    const int maxLen = juce::jmax (64, (int) (base[c] * 2.0 * sr / 44100.0) + ch * 23);
+                    combLen[ch][c] = juce::jmax (64, (int) (base[c] * size * typeSize[rtype] * sr / 44100.0) + ch * 23);
+                    const int maxLen = juce::jmax (64, (int) (base[c] * 2.0 * 1.6 * sr / 44100.0) + ch * 23);
                     if ((int) slot.combBuf[ch][c].size() < maxLen)
                         slot.combBuf[ch][c].assign ((size_t) maxLen, 0.0f);
                 }
+                for (int a = 0; a < 4; ++a)
+                {
+                    apLen[ch][a] = juce::jmax (32, (int) (apBase[a] * sr / 44100.0) + ch * 17);
+                    if ((int) slot.apBuf[ch][a].size() < apLen[ch][a])
+                        slot.apBuf[ch][a].assign ((size_t) apLen[ch][a], 0.0f);
+                }
+            }
+            const float dampEff = juce::jlimit (0.0f, 1.0f, damp * 0.7f + typeDamp[rtype] * 0.3f);
             for (int i = 0; i < num; ++i)
             {
+                float wetCh[2], dryCh[2];
                 for (int ch = 0; ch < 2; ++ch)
                 {
-                    const float x = view.getSample (ch, i);
+                    dryCh[ch] = view.getSample (ch, i);
                     float wet = 0.0f;
-                    for (int c = 0; c < 4; ++c)
+                    for (int c = 0; c < 8; ++c)
                     {
                         auto& buf = slot.combBuf[ch][c];
                         const int len = combLen[ch][c];
                         const int pos = slot.combPos[ch][c] % len;
                         const float out = buf[(size_t) pos];
-                        slot.combLp[ch][c] = out * (1.0f - damp * 0.8f) + slot.combLp[ch][c] * damp * 0.8f;
-                        buf[(size_t) pos] = x + slot.combLp[ch][c] * juce::jlimit (0.05f, 0.95f, decay * typeDecay[rtype]);
+                        slot.combLp[ch][c] = out * (1.0f - dampEff * 0.75f) + slot.combLp[ch][c] * dampEff * 0.75f;
+                        buf[(size_t) pos] = dryCh[ch] + slot.combLp[ch][c]
+                            * juce::jlimit (0.05f, 0.95f, decay * typeDecay[rtype]);
                         slot.combPos[ch][c] = (pos + 1) % len;
                         wet += out;
                     }
-                    view.setSample (ch, i, x * (1.0f - mix * 0.5f) + wet * 0.25f * mix * (0.5f + width * 0.5f));
+                    wet *= 0.125f;
+                    for (int a = 0; a < 4; ++a)
+                    {
+                        auto& buf = slot.apBuf[ch][a];
+                        const int len = apLen[ch][a];
+                        const int pos = slot.apPos[ch][a] % len;
+                        const float bufOut = buf[(size_t) pos];
+                        const float y = -wet + bufOut;
+                        buf[(size_t) pos] = wet + bufOut * 0.5f;
+                        slot.apPos[ch][a] = (pos + 1) % len;
+                        wet = y;
+                    }
+                    wetCh[ch] = wet;
+                }
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const float wetOut = wetCh[ch] * width + wetCh[1 - ch] * (1.0f - width) * 0.5f;
+                    view.setSample (ch, i, dryCh[ch] * (1.0f - mix * 0.4f) + wetOut * mix * 1.4f);
                 }
             }
             return;
@@ -1188,12 +1229,13 @@ private:
                         add (0, "ミックス", 0, 100, " %"); add (1, "残響の長さ", 10, 92, " %");
                         add (3, "部屋の広さ", 30, 200, " %"); add (4, "高音の減衰", 0, 100, " %");
                         add (5, "広がり", 0, 100, " %");
-                        add (6, "種類 0ルーム 1プレート 2ホール 3スプリング", 0, 3, ""); break;
+                        break;
                     case SlotKind::delay:
                         add (0, "時間", 10, 2000, " ms"); add (1, "フィードバック", 0, 85, " %");
                         add (2, "ミックス", 0, 100, " %"); add (3, "高音の減衰", 0, 100, " %");
                         add (4, "ピンポン (0/1)", 0, 1, ""); add (5, "広がり", 0, 100, " %");
-                        add (7, "BPM (TAPで計測)", 40, 240, ""); break;
+                        add (7, "BPM (TAPで計測)", 40, 240, "");
+                        add (9, "種類の強度", 0, 100, " %"); break;
                     case SlotKind::eq:
                     {
                         add (0, "ローカット", 20, 300, " Hz");
@@ -1227,6 +1269,25 @@ private:
                     divisionBox.onChange = [this] { applyDivision(); };
                     addAndMakeVisible (divisionBox);
                 }
+                if (slot.kind == SlotKind::reverb)
+                {
+                    typeBox.addItem (juce::String::fromUTF8 ("ルーム"), 1);
+                    typeBox.addItem (juce::String::fromUTF8 ("プレート"), 2);
+                    typeBox.addItem (juce::String::fromUTF8 ("ホール"), 3);
+                    typeBox.addItem (juce::String::fromUTF8 ("スプリング"), 4);
+                    typeBox.setSelectedId ((int) slot.params[6].load() + 1, juce::dontSendNotification);
+                    typeBox.onChange = [this] { slot.params[6].store ((float) (typeBox.getSelectedId() - 1)); };
+                    addAndMakeVisible (typeBox);
+                }
+                if (slot.kind == SlotKind::delay)
+                {
+                    typeBox.addItem (juce::String::fromUTF8 ("デジタル"), 1);
+                    typeBox.addItem (juce::String::fromUTF8 ("アナログ感"), 2);
+                    typeBox.addItem (juce::String::fromUTF8 ("モジュレーション"), 3);
+                    typeBox.setSelectedId ((int) slot.params[8].load() + 1, juce::dontSendNotification);
+                    typeBox.onChange = [this] { slot.params[8].store ((float) (typeBox.getSelectedId() - 1)); };
+                    addAndMakeVisible (typeBox);
+                }
                 if (slot.kind == SlotKind::reverb || slot.kind == SlotKind::delay)
                 {
                     simpleButton.setButtonText (juce::String::fromUTF8 ("簡易プリセット: 歌・配信向け"));
@@ -1253,7 +1314,7 @@ private:
                 if (! sliders.empty()) sliders[0]->setValue (slot.params[0].load(), juce::dontSendNotification);
             }
             juce::TextButton tapButton, simpleButton;
-            juce::ComboBox divisionBox;
+            juce::ComboBox divisionBox, typeBox;
             double lastTap = 0;
             void resized() override
             {
@@ -1267,6 +1328,7 @@ private:
                 auto r = area.removeFromTop (36);
                 tapButton.setBounds (r.removeFromLeft (100));
                 divisionBox.setBounds (r.removeFromLeft (140));
+                typeBox.setBounds (r.removeFromLeft (180));
                 simpleButton.setBounds (area.removeFromTop (36));
             }
         };
@@ -1482,7 +1544,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.9.2"; }
+    const juce::String getApplicationVersion() override { return "0.10.0"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
