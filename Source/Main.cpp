@@ -24,6 +24,7 @@ enum class SlotKind { vst, gain, gate, eq, comp, limiter, noise, deesser, reverb
                       chorus, robot, tremolo };
 struct PluginSlot
 {
+    int id = 0; // クイックボタンの対象特定用（並び替え・削除に影響されない）
     SlotKind kind = SlotKind::vst;
     juce::String builtinName;
     std::unique_ptr<juce::AudioPluginInstance> plugin;
@@ -162,6 +163,8 @@ private:
 };
 
 struct BiquadCoeffs { float b0=1,b1=0,b2=0,a1=0,a2=0; };
+// クイックボタン定義: 名前自由・対象スロット複数可（グループON/OFF）
+struct QuickButtonDef { juce::String name; std::vector<int> targetIds; };
 class MainComponent : public juce::AudioAppComponent,
                       private juce::Timer,
                       private juce::ListBoxModel
@@ -193,6 +196,8 @@ public:
         addAndMakeVisible (categoryBox);
         addButton.onClick = [this] { addSelected(); };
         addAndMakeVisible (addButton);
+        quickAddButton.onClick = [this] { addQuickFromSelected(); };
+        addAndMakeVisible (quickAddButton);
         editorButton.onClick = [this] { openEditor(); };
         addAndMakeVisible (editorButton);
         bypassButton.onClick = [this] { toggleBypass(); };
@@ -235,6 +240,8 @@ public:
             setupSlider (eqSliders[(size_t) i], eqLabels[(size_t) i], eqNames[i], -15, 15, 0, " dB");
         fxButton.onClick = [this] { openFxWindow(); };
         addAndMakeVisible (fxButton);
+        padButton.onClick = [this] { openPadWindow(); };
+        addAndMakeVisible (padButton);
         auto stripSlider = [this] (juce::Slider& sl, juce::Label& lb, const char* name,
                                    double lo, double hi, double def, const char* suffix)
         {
@@ -1055,8 +1062,9 @@ public:
         auto area = getLocalBounds().reduced (12);
         infoLabel.setBounds (area.removeFromTop (54));
         // チャンネルストリップ (声マイク)
-        auto strip = area.removeFromTop (300);
-        strip = strip.removeFromLeft (360);
+        auto topArea = area.removeFromTop (300);
+        auto strip = topArea.removeFromLeft (360);
+        mainQuickBounds = topArea; // 表のクイックボタン置き場（ストリップ右側）
         channelNameLabel.setBounds (strip.removeFromTop (32));
         auto row = [&strip] (juce::Label& lb, juce::Slider& sl)
         {
@@ -1069,15 +1077,16 @@ public:
         row (panLabel, panSlider);
         {
             auto r = strip.removeFromTop (40);
-            muteButton.setBounds (r.removeFromLeft (80));
-            soloButton.setBounds (r.removeFromLeft (90));
-            fxButton.setBounds (r.removeFromLeft (90));
+            muteButton.setBounds (r.removeFromLeft (70));
+            soloButton.setBounds (r.removeFromLeft (80));
+            fxButton.setBounds (r.removeFromLeft (80));
+            padButton.setBounds (r.removeFromLeft (90));
         }
         meterBounds = strip.removeFromTop (28);
         // FX+窓へ移す部品は表では隠す
         for (auto* c : std::initializer_list<juce::Component*> {
                 &scanButton, &categoryBox, &pluginBox, &addButton, &editorButton,
-                &bypassButton, &upButton, &downButton, &removeButton, &statusLabel,
+                &bypassButton, &upButton, &downButton, &removeButton, &statusLabel, &quickAddButton,
                 &chainList, &spectrum, &gainSlider })
             if (c->getParentComponent() == this)
                 c->setBounds ({});
@@ -1100,6 +1109,7 @@ public:
         g.setColour (juce::Colours::white);
         g.setFont (12.0f);
         g.drawText (juce::String (db, 1) + " dB", meterBounds, juce::Justification::centredRight);
+        paintQuickButtons (g, mainQuickBounds, false);
     }
 
     int getNumRows() override { return (int) chain.size(); }
@@ -1161,6 +1171,12 @@ public:
 
     void mouseDown (const juce::MouseEvent& e) override
     {
+        if (e.eventComponent == this && mainQuickBounds.contains (e.getPosition()))
+        {
+            quickMouseDown (e.getPosition(), mainQuickBounds, false,
+                            e.mods.isPopupMenu(), e.getScreenPosition());
+            return;
+        }
         if (e.eventComponent == &chainList || chainList.isParentOf (e.eventComponent))
         {
             const auto pos = chainList.getLocalPoint (e.eventComponent, e.getPosition());
@@ -1207,6 +1223,8 @@ public:
             chainList.repaint();
         }
         momentaryRow = -1;
+        if (pressedQuickIndex >= 0)
+            quickMouseUp(); // アンラッチのクイックボタンを離したらOFFへ戻す
     }
 
 private:
@@ -1359,6 +1377,7 @@ private:
                 slot->params[31].store (0.0f); // ハイカット同上
                 slot->params[32].store (1.0f); // 傾斜 0=12 1=24 2=48 dB/oct
             }
+            slot->id = nextSlotId++;
             {
                 const juce::ScopedLock lock (chainLock);
                 chain.push_back (std::move (slot));
@@ -1397,6 +1416,7 @@ private:
         const juce::String name = instance->getName();
         const int lat = instance->getLatencySamples();
         slot->plugin = std::move (instance);
+        slot->id = nextSlotId++;
         {
             const juce::ScopedLock lock (chainLock);
             chain.push_back (std::move (slot));
@@ -1873,11 +1893,16 @@ private:
         const int row = chainList.getSelectedRow();
         if (row < 0 || row >= (int) chain.size())
             return;
+        const int removedId = chain[(size_t) row]->id;
         {
             const juce::ScopedLock lock (chainLock);
             chain.erase (chain.begin() + row);
         }
+        for (auto& def : quickButtons) // 消えたFXはクイックボタンの対象から外す
+            def.targetIds.erase (std::remove (def.targetIds.begin(), def.targetIds.end(), removedId),
+                                 def.targetIds.end());
         chainList.updateContent();
+        refreshQuick();
     }
 
     void openFxWindow()
@@ -1890,7 +1915,8 @@ private:
                 for (auto* c : std::initializer_list<juce::Component*> {
                         &owner.scanButton, &owner.categoryBox, &owner.pluginBox, &owner.addButton,
                         &owner.editorButton, &owner.bypassButton, &owner.upButton, &owner.downButton,
-                        &owner.removeButton, &owner.statusLabel, &owner.chainList, &owner.spectrum })
+                        &owner.removeButton, &owner.statusLabel, &owner.quickAddButton,
+                        &owner.chainList, &owner.spectrum })
                     addAndMakeVisible (c);
                 setSize (780, 640);
             }
@@ -1907,7 +1933,11 @@ private:
                 owner.upButton.setBounds (row.removeFromLeft (36));
                 owner.downButton.setBounds (row.removeFromLeft (36));
                 owner.removeButton.setBounds (row);
-                owner.statusLabel.setBounds (area.removeFromTop (28));
+                {
+                    auto srow = area.removeFromTop (32);
+                    owner.quickAddButton.setBounds (srow.removeFromRight (150));
+                    owner.statusLabel.setBounds (srow);
+                }
                 owner.spectrum.setBounds (area.removeFromTop (200));
                 owner.chainList.setBounds (area);
             }
@@ -1928,8 +1958,385 @@ private:
         fxWindow = std::make_unique<FxWindow> (*this);
     }
 
+    // ===== クイックボタン / PAD窓 =====
+    PluginSlot* slotById (int id)
+    {
+        for (auto& slot : chain)
+            if (slot->id == id) return slot.get();
+        return nullptr;
+    }
+    void refreshQuick()
+    {
+        repaint (mainQuickBounds);
+        if (padWindow != nullptr && padWindow->isVisible())
+            if (auto* c = padWindow->getContentComponent()) c->repaint();
+        chainList.repaint();
+    }
+    // 対象のうち存在する数とONの数を数える（半点灯判定用）
+    void quickCounts (const QuickButtonDef& def, int& total, int& onCount)
+    {
+        total = 0; onCount = 0;
+        for (int id : def.targetIds)
+            if (auto* slot = slotById (id))
+            { ++total; if (! slot->bypassed.load()) ++onCount; }
+    }
+    bool quickIsMomentary (const QuickButtonDef& def)
+    {
+        for (int id : def.targetIds)
+            if (auto* slot = slotById (id); slot != nullptr && slot->momentary.load())
+                return true;
+        return false;
+    }
+    void setQuickTargets (const QuickButtonDef& def, bool on, bool momentaryOnly = false)
+    {
+        for (int id : def.targetIds)
+            if (auto* slot = slotById (id))
+                if (! momentaryOnly || slot->momentary.load())
+                    slot->bypassed.store (! on);
+    }
+    int quickColumns (bool pad) const { return pad ? juce::jlimit (1, 6, padColumns) : 3; }
+    juce::Rectangle<int> quickGridBounds (juce::Rectangle<int> bounds, bool pad) const
+    { return pad ? bounds : bounds.withTrimmedTop (30); } // 表は見出し分を除く
+    juce::Rectangle<int> quickButtonRect (juce::Rectangle<int> bounds, int index, bool pad) const
+    {
+        const auto grid = quickGridBounds (bounds, pad);
+        const int cols = quickColumns (pad);
+        const int n = juce::jmax (1, (int) quickButtons.size());
+        const int rows = (n + cols - 1) / cols;
+        const int gap = 8;
+        const int cw = juce::jmax (10, (grid.getWidth() - gap * (cols + 1)) / cols);
+        int ch = juce::jmax (10, (grid.getHeight() - gap * (rows + 1)) / rows);
+        if (! pad) ch = juce::jmin (ch, 64);
+        const int col = index % cols, row = index / cols;
+        return { grid.getX() + gap + col * (cw + gap),
+                 grid.getY() + gap + row * (ch + gap), cw, ch };
+    }
+    int quickIndexAt (juce::Point<int> pos, juce::Rectangle<int> bounds, bool pad) const
+    {
+        for (int i = 0; i < (int) quickButtons.size(); ++i)
+            if (quickButtonRect (bounds, i, pad).contains (pos)) return i;
+        return -1;
+    }
+    void paintQuickButtons (juce::Graphics& g, juce::Rectangle<int> bounds, bool pad)
+    {
+        if (bounds.isEmpty()) return;
+        if (! pad)
+        {
+            g.setColour (juce::Colours::white);
+            g.setFont (juce::FontOptions (16.0f, juce::Font::bold));
+            g.drawText (juce::String::fromUTF8 ("クイックボタン"),
+                        bounds.withHeight (26), juce::Justification::centredLeft);
+        }
+        const auto grid = quickGridBounds (bounds, pad);
+        if (quickButtons.empty())
+        {
+            g.setColour (juce::Colours::grey);
+            g.setFont (13.0f);
+            g.drawText (juce::String::fromUTF8 ("FX+で項目を選んで「選択を表へ」を押すと、ここにボタンが出ます"),
+                        grid.reduced (8), juce::Justification::centred);
+            return;
+        }
+        for (int i = 0; i < (int) quickButtons.size(); ++i)
+        {
+            const auto& def = quickButtons[(size_t) i];
+            const auto r = quickButtonRect (bounds, i, pad);
+            int total = 0, onCount = 0;
+            quickCounts (def, total, onCount);
+            const auto lit = juce::Colour (0xff1f8ac2);   // 点灯=ON（青）
+            const auto dark = juce::Colour (0xff26364a);  // 消灯=OFF
+            g.setColour (total == 0 ? juce::Colour (0xff3a3a3a) : dark);
+            g.fillRoundedRectangle (r.toFloat(), 8.0f);
+            if (total > 0 && onCount == total)
+            { g.setColour (lit); g.fillRoundedRectangle (r.toFloat(), 8.0f); }
+            else if (total > 0 && onCount > 0) // グループの一部だけON=半点灯
+            {
+                g.saveState();
+                g.reduceClipRegion (r.withWidth (r.getWidth() / 2));
+                g.setColour (lit);
+                g.fillRoundedRectangle (r.toFloat(), 8.0f);
+                g.restoreState();
+            }
+            g.setColour (i == pressedQuickIndex ? juce::Colours::yellow
+                                                 : juce::Colours::white.withAlpha (0.35f));
+            g.drawRoundedRectangle (r.toFloat().reduced (1.0f), 8.0f,
+                                    i == pressedQuickIndex ? 3.0f : 1.0f);
+            const float nameSize = pad ? juce::jlimit (14.0f, 30.0f, r.getHeight() / 3.0f) : 15.0f;
+            g.setColour (juce::Colours::white);
+            g.setFont (juce::FontOptions (nameSize, juce::Font::bold));
+            g.drawText (def.name, r.withTrimmedBottom (18), juce::Justification::centred);
+            juce::String sub;
+            if (total == 0) sub = juce::String::fromUTF8 ("対象なし（右クリックで編集）");
+            else if (quickIsMomentary (def)) sub = juce::String::fromUTF8 ("押している間だけON");
+            else if (total > 1) sub = juce::String::fromUTF8 ("グループ ×") + juce::String (total)
+                                    + (onCount > 0 && onCount < total
+                                           ? juce::String::fromUTF8 ("（一部ON）") : juce::String());
+            else sub = onCount > 0 ? "ON" : "OFF";
+            g.setFont (11.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.85f));
+            g.drawText (sub, r.withTrimmedTop (r.getHeight() - 20), juce::Justification::centred);
+        }
+    }
+    void quickMouseDown (juce::Point<int> pos, juce::Rectangle<int> bounds, bool pad,
+                         bool popup, juce::Point<int> screenPos)
+    {
+        const int index = quickIndexAt (pos, bounds, pad);
+        if (index < 0) return;
+        if (popup) { showQuickMenu (index, screenPos); return; }
+        if (pad && padEditMode) { dragQuickIndex = index; return; } // 配置編集: ドラッグで並び替え
+        const auto& def = quickButtons[(size_t) index];
+        int total = 0, onCount = 0;
+        quickCounts (def, total, onCount);
+        if (total == 0) return;
+        if (quickIsMomentary (def))
+        {   // アンラッチ対象だけ押している間ON。通常FXは元の状態のまま
+            setQuickTargets (def, true, true);
+            pressedQuickIndex = index;
+        }
+        else
+            setQuickTargets (def, ! (onCount == total)); // 全部ONならOFF、それ以外は全部ON
+        refreshQuick();
+    }
+    void quickMouseDrag (juce::Point<int> pos, juce::Rectangle<int> bounds, bool pad)
+    {
+        if (dragQuickIndex < 0) return;
+        const int target = quickIndexAt (pos, bounds, pad);
+        if (target >= 0 && target != dragQuickIndex
+            && dragQuickIndex < (int) quickButtons.size())
+        {
+            std::swap (quickButtons[(size_t) dragQuickIndex], quickButtons[(size_t) target]);
+            dragQuickIndex = target;
+            refreshQuick();
+        }
+    }
+    void quickMouseUp()
+    {
+        if (pressedQuickIndex >= 0 && pressedQuickIndex < (int) quickButtons.size())
+            setQuickTargets (quickButtons[(size_t) pressedQuickIndex], false, true);
+        pressedQuickIndex = -1;
+        dragQuickIndex = -1;
+        refreshQuick();
+    }
+    void showQuickMenu (int index, juce::Point<int> screenPos)
+    {
+        juce::PopupMenu menu;
+        menu.addItem (1, juce::String::fromUTF8 ("編集（名前・対象）"));
+        menu.addItem (2, juce::String::fromUTF8 ("削除"));
+        menu.showMenuAsync (juce::PopupMenu::Options()
+                                .withTargetScreenArea ({ screenPos.x, screenPos.y, 1, 1 }),
+                            [this, index] (int result)
+                            {
+                                if (index < 0 || index >= (int) quickButtons.size()) return;
+                                if (result == 1) openQuickEdit (index);
+                                else if (result == 2)
+                                {
+                                    quickButtons.erase (quickButtons.begin() + index);
+                                    refreshQuick();
+                                }
+                            });
+    }
+    void addQuickFromSelected()
+    {
+        auto* slot = selectedSlot();
+        if (slot == nullptr)
+        {
+            statusLabel.setText (juce::String::fromUTF8 ("表へ出すFXを一覧で選んでください"),
+                                 juce::dontSendNotification);
+            return;
+        }
+        juce::String name = slot->displayName();
+        const juce::String prefix = juce::String::fromUTF8 ("標準: ");
+        if (name.startsWith (prefix)) name = name.substring (prefix.length());
+        quickButtons.push_back ({ name, { slot->id } });
+        statusLabel.setText (juce::String::fromUTF8 ("クイックボタン「") + name
+                                 + juce::String::fromUTF8 ("」を表へ出しました（右クリックで編集・削除）"),
+                             juce::dontSendNotification);
+        refreshQuick();
+    }
+    void closeQuickEdit()
+    {
+        if (quickEditWindow != nullptr) quickEditWindow->setVisible (false);
+    }
+    void openQuickEdit (int index)
+    {
+        if (index < 0 || index >= (int) quickButtons.size()) return;
+        struct Content : public juce::Component
+        {
+            MainComponent& owner;
+            int index;
+            juce::Label nameLabel, hintLabel;
+            juce::TextEditor nameEditor;
+            std::vector<std::unique_ptr<juce::ToggleButton>> toggles;
+            std::vector<int> ids;
+            juce::TextButton saveButton { juce::String::fromUTF8 ("保存") };
+            juce::TextButton cancelButton { juce::String::fromUTF8 ("キャンセル") };
+            Content (MainComponent& o, int idx) : owner (o), index (idx)
+            {
+                nameLabel.setText (juce::String::fromUTF8 ("名前"), juce::dontSendNotification);
+                addAndMakeVisible (nameLabel);
+                nameEditor.setText (owner.quickButtons[(size_t) index].name, false);
+                addAndMakeVisible (nameEditor);
+                hintLabel.setText (juce::String::fromUTF8 ("対象FX（複数選ぶとグループON/OFF）"),
+                                   juce::dontSendNotification);
+                addAndMakeVisible (hintLabel);
+                for (auto& slot : owner.chain)
+                {
+                    auto t = std::make_unique<juce::ToggleButton> (slot->displayName());
+                    const auto& targets = owner.quickButtons[(size_t) index].targetIds;
+                    t->setToggleState (std::find (targets.begin(), targets.end(), slot->id)
+                                           != targets.end(),
+                                       juce::dontSendNotification);
+                    addAndMakeVisible (*t);
+                    toggles.push_back (std::move (t));
+                    ids.push_back (slot->id);
+                }
+                saveButton.onClick = [this]
+                {
+                    if (index < 0 || index >= (int) owner.quickButtons.size())
+                    { owner.closeQuickEdit(); return; }
+                    std::vector<int> chosen;
+                    for (size_t i = 0; i < toggles.size(); ++i)
+                        if (toggles[i]->getToggleState()) chosen.push_back (ids[i]);
+                    if (chosen.empty())
+                    {
+                        hintLabel.setText (juce::String::fromUTF8 ("対象を1つ以上選んでください"),
+                                           juce::dontSendNotification);
+                        return;
+                    }
+                    const auto name = nameEditor.getText().trim();
+                    if (name.isNotEmpty()) owner.quickButtons[(size_t) index].name = name;
+                    owner.quickButtons[(size_t) index].targetIds = chosen;
+                    owner.refreshQuick();
+                    owner.closeQuickEdit();
+                };
+                cancelButton.onClick = [this] { owner.closeQuickEdit(); };
+                addAndMakeVisible (saveButton);
+                addAndMakeVisible (cancelButton);
+                const int rows = toggles.size() > 8
+                    ? (int) ((toggles.size() + 1) / 2) : (int) toggles.size();
+                setSize (460, 150 + juce::jmax (1, rows) * 30);
+            }
+            void resized() override
+            {
+                auto area = getLocalBounds().reduced (12);
+                auto r = area.removeFromTop (32);
+                nameLabel.setBounds (r.removeFromLeft (60));
+                nameEditor.setBounds (r);
+                hintLabel.setBounds (area.removeFromTop (26));
+                const bool twoCol = toggles.size() > 8;
+                const int colW = twoCol ? area.getWidth() / 2 : area.getWidth();
+                for (size_t i = 0; i < toggles.size(); ++i)
+                {
+                    const int col = twoCol ? (int) (i % 2) : 0;
+                    const int row = twoCol ? (int) (i / 2) : (int) i;
+                    toggles[i]->setBounds (area.getX() + col * colW, area.getY() + row * 30,
+                                           colW, 28);
+                }
+                auto br = area.removeFromBottom (36);
+                saveButton.setBounds (br.removeFromLeft (120));
+                cancelButton.setBounds (br.removeFromLeft (120));
+            }
+        };
+        struct Win : public juce::DocumentWindow
+        {
+            Win (MainComponent& o, int idx)
+                : DocumentWindow (juce::String::fromUTF8 ("クイックボタン編集"),
+                                  juce::Colours::darkgrey, DocumentWindow::closeButton)
+            {
+                setUsingNativeTitleBar (true);
+                setContentOwned (new Content (o, idx), true);
+                centreWithSize (getWidth(), getHeight());
+                setVisible (true);
+            }
+            void closeButtonPressed() override { setVisible (false); }
+        };
+        quickEditWindow = std::make_unique<Win> (*this, index);
+    }
+    void setPadAlwaysOnTop (bool on)
+    {
+        padAlwaysOnTop = on;
+        if (padWindow != nullptr) padWindow->setAlwaysOnTop (on);
+    }
+    void openPadWindow()
+    {
+        if (padWindow != nullptr) // 開いているPAD窓は作り直さず前に出す（位置・大きさを保持）
+        { padWindow->setVisible (true); padWindow->toFront (true); return; }
+        struct PadContent : public juce::Component
+        {
+            MainComponent& owner;
+            juce::Label colLabel;
+            juce::ComboBox colBox;
+            juce::ToggleButton topToggle { juce::String::fromUTF8 ("常に手前") };
+            juce::ToggleButton editToggle { juce::String::fromUTF8 ("配置編集（ドラッグで並び替え）") };
+            juce::Rectangle<int> grid;
+            explicit PadContent (MainComponent& o) : owner (o)
+            {
+                colLabel.setText (juce::String::fromUTF8 ("列数"), juce::dontSendNotification);
+                addAndMakeVisible (colLabel);
+                for (int i = 1; i <= 6; ++i) colBox.addItem (juce::String (i), i);
+                colBox.setSelectedId (owner.padColumns, juce::dontSendNotification);
+                colBox.onChange = [this]
+                {
+                    owner.padColumns = colBox.getSelectedId();
+                    repaint();
+                };
+                addAndMakeVisible (colBox);
+                topToggle.setToggleState (owner.padAlwaysOnTop, juce::dontSendNotification);
+                topToggle.onClick = [this] { owner.setPadAlwaysOnTop (topToggle.getToggleState()); };
+                addAndMakeVisible (topToggle);
+                editToggle.setToggleState (owner.padEditMode, juce::dontSendNotification);
+                editToggle.onClick = [this] { owner.padEditMode = editToggle.getToggleState(); };
+                addAndMakeVisible (editToggle);
+                setSize (560, 460);
+            }
+            void resized() override
+            {
+                auto area = getLocalBounds().reduced (8);
+                auto header = area.removeFromTop (36);
+                colLabel.setBounds (header.removeFromLeft (44));
+                colBox.setBounds (header.removeFromLeft (64));
+                topToggle.setBounds (header.removeFromLeft (110));
+                editToggle.setBounds (header);
+                grid = area;
+            }
+            void paint (juce::Graphics& g) override
+            {
+                g.fillAll (juce::Colour (0xff141e2c));
+                owner.paintQuickButtons (g, grid, true);
+            }
+            void mouseDown (const juce::MouseEvent& e) override
+            {
+                owner.quickMouseDown (e.getPosition(), grid, true,
+                                      e.mods.isPopupMenu(), e.getScreenPosition());
+            }
+            void mouseDrag (const juce::MouseEvent& e) override
+            { owner.quickMouseDrag (e.getPosition(), grid, true); }
+            void mouseUp (const juce::MouseEvent&) override { owner.quickMouseUp(); }
+        };
+        struct PadWindow : public juce::DocumentWindow
+        {
+            explicit PadWindow (MainComponent& o)
+                : DocumentWindow (juce::String::fromUTF8 ("PAD v")
+                                      + juce::JUCEApplication::getInstance()->getApplicationVersion(),
+                                  juce::Colours::darkgrey, DocumentWindow::closeButton)
+            {
+                setUsingNativeTitleBar (true);
+                setContentOwned (new PadContent (o), true);
+                setResizable (true, false); // 角を引っ張るとボタンごと伸縮
+                setResizeLimits (320, 260, 1600, 1200);
+                centreWithSize (getWidth(), getHeight());
+                setVisible (true);
+            }
+            void closeButtonPressed() override { setVisible (false); }
+        };
+        padWindow = std::make_unique<PadWindow> (*this);
+        padWindow->setAlwaysOnTop (padAlwaysOnTop);
+    }
+
     void timerCallback() override
     {
+        repaint (mainQuickBounds);
+        if (padWindow != nullptr && padWindow->isVisible())
+            if (auto* c = padWindow->getContentComponent()) c->repaint();
         auto* device = deviceManager.getCurrentAudioDevice();
         if (device == nullptr)
         {
@@ -2016,6 +2423,8 @@ private:
     juce::Label statusLabel;
     SpectrumComponent spectrum;
     juce::TextButton fxButton { "FX+" };
+    juce::TextButton padButton { juce::String::fromUTF8 ("PAD窓") };
+    juce::TextButton quickAddButton { juce::String::fromUTF8 ("選択を表へ") };
     juce::Label channelNameLabel;
     juce::Slider streamSlider, talkbackSlider, panSlider;
     juce::Label streamLabel, talkbackLabel, panLabel;
@@ -2024,6 +2433,16 @@ private:
     juce::Rectangle<int> meterBounds;
     std::atomic<float> meterPeak { 0.0f };
     std::unique_ptr<juce::DocumentWindow> fxWindow;
+    std::unique_ptr<juce::DocumentWindow> padWindow;
+    std::unique_ptr<juce::DocumentWindow> quickEditWindow;
+    std::vector<QuickButtonDef> quickButtons;
+    int nextSlotId = 1;
+    juce::Rectangle<int> mainQuickBounds;
+    int padColumns = 3;
+    bool padAlwaysOnTop = false;
+    bool padEditMode = false;
+    int pressedQuickIndex = -1; // アンラッチで押しているクイックボタン
+    int dragQuickIndex = -1;    // PAD配置編集中に掴んでいるボタン
     juce::Slider inGainSlider, gateSlider, compSlider, ratioSlider, limiterSlider, lcSlider, hcSlider;
     juce::Label inGainLabel, gateLabel, compLabel, ratioLabel, limiterLabel, lcLabel, hcLabel;
     std::array<juce::Slider, 8> eqSliders;
@@ -2043,7 +2462,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.19.0"; }
+    const juce::String getApplicationVersion() override { return "0.20.1"; }
     void initialise (const juce::String&) override
     {
         // タイトルにバージョンを出す（古いexeを起動していないか一目で分かるように）
