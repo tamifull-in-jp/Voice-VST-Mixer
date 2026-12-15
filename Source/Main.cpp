@@ -445,91 +445,74 @@ public:
         }
         if (slot.kind == SlotKind::reverb)
         {
+            // FDNリバーブ: 長めの遅延線8本をフィードバック行列で混ぜ合わせる
             const float mix = juce::jlimit (0.0f, 1.0f, p (0) / 100.0f);
             const float decay = juce::jlimit (0.1f, 0.92f, p (1) / 100.0f);
             const float size = juce::jlimit (0.3f, 2.0f, (p (3) > 0 ? p (3) : 100.0f) / 100.0f);
             const float damp = juce::jlimit (0.0f, 1.0f, p (4) / 100.0f);
             const float width = juce::jlimit (0.0f, 1.0f, (p (5) > 0 ? p (5) : 100.0f) / 100.0f);
             const int rtype = juce::jlimit (0, 3, (int) std::round (p (6)));
-            const float typeSize[4] = { 0.7f, 1.0f, 1.6f, 0.45f };
-            const float typeDecay[4] = { 0.85f, 1.0f, 1.08f, 0.9f };
-            const float typeDamp[4] = { 0.5f, 0.25f, 0.4f, 0.65f };
-            const int base[8] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
-            const int apBase[4] = { 149, 113, 341, 225 }; // 入口の拡散は短く（長いと二重感・ロボット感の元）
-            int combLen[2][8], apLen[2][4];
-            for (int ch = 0; ch < 2; ++ch)
+            const float typeSize[4] = { 0.55f, 0.85f, 1.5f, 0.35f };   // ルーム/プレート/ホール/スプリング
+            const float typeDecay[4] = { 0.8f, 1.0f, 1.15f, 0.75f };
+            const float typeDamp[4] = { 0.55f, 0.3f, 0.45f, 0.7f };
+            // 遅延線の長さ(ms) 互いに素っぽい値
+            const float lineMs[8] = { 29.7f, 37.1f, 41.3f, 43.7f, 53.9f, 59.3f, 67.1f, 73.9f };
+            int lineLen[8];
+            for (int c = 0; c < 8; ++c)
             {
-                for (int c = 0; c < 8; ++c)
-                {
-                    combLen[ch][c] = juce::jmax (64, (int) (base[c] * size * typeSize[rtype] * sr / 44100.0) + ch * 23);
-                    const int maxLen = juce::jmax (64, (int) (base[c] * 2.0 * 1.6 * sr / 44100.0) + ch * 23);
-                    if ((int) slot.combBuf[ch][c].size() < maxLen)
-                        slot.combBuf[ch][c].assign ((size_t) maxLen, 0.0f);
-                }
-                for (int a = 0; a < 4; ++a)
-                {
-                    apLen[ch][a] = juce::jmax (32, (int) (apBase[a] * sr / 44100.0) + ch * 17);
-                    if ((int) slot.apBuf[ch][a].size() < apLen[ch][a])
-                        slot.apBuf[ch][a].assign ((size_t) apLen[ch][a], 0.0f);
-                }
+                lineLen[c] = juce::jmax (128, (int) (lineMs[c] * 0.001f * size * typeSize[rtype] * (float) sr));
+                const int maxLen = juce::jmax (128, (int) (lineMs[c] * 0.001f * 2.0f * 1.5f * (float) sr) + 64);
+                if ((int) slot.combBuf[0][c].size() < maxLen)
+                    slot.combBuf[0][c].assign ((size_t) maxLen, 0.0f);
             }
-            const float dampEff = juce::jlimit (0.0f, 1.0f, 0.72f + damp * 0.25f + typeDamp[rtype] * 0.05f);
-            // 残響の長さ: 最大でプレート約1.7秒／ホール約3.2秒まで届く写像。
-            // 長くするほどウェットが膨らむ分は wetScale で相殺し、音量はほぼ一定に保つ。
-            const float fb = juce::jlimit (0.05f, 0.90f, (0.35f + decay * 0.58f) * typeDecay[rtype]);
-            const float wetScale = std::sqrt (juce::jmax (0.05f, 1.0f - fb * fb) / (1.0f - 0.574f * 0.574f));
+            const float rt60 = 0.4f + decay * decay * 3.2f * typeDecay[rtype]; // 秒
+            const float dampEff = juce::jlimit (0.0f, 1.0f, 0.45f + damp * 0.45f + typeDamp[rtype] * 0.15f);
             for (int i = 0; i < num; ++i)
             {
-                float wetCh[2], dryCh[2];
-                for (int ch = 0; ch < 2; ++ch)
+                const float dryL = view.getSample (0, i);
+                const float dryR = view.getSample (1, i);
+                const float inMono = (dryL + dryR) * 0.5f;
+                float lineOut[8];
+                for (int c = 0; c < 8; ++c)
                 {
-                    dryCh[ch] = view.getSample (ch, i);
-                    float inDiff = dryCh[ch];
-                    for (int a = 0; a < 2; ++a)
-                    {
-                        auto& buf = slot.apBuf[ch][a];
-                        const int len = apLen[ch][a];
-                        const int pos = slot.apPos[ch][a] % len;
-                        const float bufOut = buf[(size_t) pos];
-                        const float y = -inDiff * 0.5f + bufOut;
-                        buf[(size_t) pos] = inDiff + bufOut * 0.5f;
-                        slot.apPos[ch][a] = (pos + 1) % len;
-                        inDiff = y;
-                    }
-                    float wet = 0.0f;
-                    for (int c = 0; c < 8; ++c)
-                    {
-                        auto& buf = slot.combBuf[ch][c];
-                        const int len = combLen[ch][c];
-                        const int pos = slot.combPos[ch][c] % len;
-                        const float out = buf[(size_t) pos];
-                        slot.combLp[ch][c] = out * (1.0f - dampEff * 0.75f) + slot.combLp[ch][c] * dampEff * 0.75f;
-                        buf[(size_t) pos] = inDiff * 0.7f + slot.combLp[ch][c] * fb;
-                        slot.combPos[ch][c] = (pos + 1) % len;
-                        wet += out;
-                    }
-                    wet *= 0.125f * wetScale;
-                    for (int a = 2; a < 4; ++a)
-                    {
-                        auto& buf = slot.apBuf[ch][a];
-                        const int len = apLen[ch][a];
-                        const int pos = slot.apPos[ch][a] % len;
-                        const float bufOut = buf[(size_t) pos];
-                        const float y = -0.5f * wet + bufOut;
-                        buf[(size_t) pos] = wet + bufOut * 0.5f;
-                        slot.apPos[ch][a] = (pos + 1) % len;
-                        wet = y;
-                    }
-                    wetCh[ch] = wet;
+                    auto& buf = slot.combBuf[0][c];
+                    const int len = lineLen[c];
+                    const int pos = slot.combPos[0][c] % len;
+                    lineOut[c] = buf[(size_t) pos];
                 }
-                for (int ch = 0; ch < 2; ++ch)
+                // Hadamard行列で混ぜ合わせ (1/sqrt(8) 正規化)
+                float mixed[8];
+                for (int c = 0; c < 8; ++c)
                 {
-                    const float wetRaw = wetCh[ch] * width + wetCh[1 - ch] * (1.0f - width) * 0.5f;
-                    // ウェットは高音を落として丸くする（刺すほど丸くなる）
-                    const float lpCoeff = 0.55f + damp * 0.35f;
-                    slot.wetLp[ch] = wetRaw * (1.0f - lpCoeff) + slot.wetLp[ch] * lpCoeff;
-                    view.setSample (ch, i, dryCh[ch] * (1.0f - mix * 0.5f) + std::tanh (slot.wetLp[ch] * 1.6f) * mix);
+                    float sum = 0.0f;
+                    for (int k = 0; k < 8; ++k)
+                    {
+                        int bits = 0; for (int b = 0; b < 3; ++b) if ((c & k) & (1 << b)) ++bits;
+                        sum += (bits % 2 == 0 ? lineOut[k] : -lineOut[k]);
+                    }
+                    mixed[c] = sum * 0.35355f;
                 }
+                float wetL = 0.0f, wetR = 0.0f;
+                for (int c = 0; c < 8; ++c)
+                {
+                    auto& buf = slot.combBuf[0][c];
+                    const int len = lineLen[c];
+                    const int pos = slot.combPos[0][c] % len;
+                    const float g = std::pow (10.0f, -3.0f * (float) len / ((float) sr * rt60));
+                    slot.combLp[0][c] = mixed[c] * (1.0f - dampEff * 0.6f)
+                                      + slot.combLp[0][c] * dampEff * 0.6f;
+                    buf[(size_t) pos] = inMono * 0.35f + slot.combLp[0][c] * g;
+                    slot.combPos[0][c] = (pos + 1) % len;
+                    if (c % 2 == 0) wetL += lineOut[c]; else wetR += lineOut[c];
+                }
+                wetL *= 0.25f; wetR *= 0.25f;
+                const float mid = (wetL + wetR) * 0.5f;
+                const float side = (wetL - wetR) * 0.5f * width;
+                const float outL = mid + side, outR = mid - side;
+                slot.wetLp[0] = outL * 0.45f + slot.wetLp[0] * 0.55f;
+                slot.wetLp[1] = outR * 0.45f + slot.wetLp[1] * 0.55f;
+                view.setSample (0, i, dryL * (1.0f - mix * 0.4f) + std::tanh (slot.wetLp[0] * 1.8f) * mix);
+                view.setSample (1, i, dryR * (1.0f - mix * 0.4f) + std::tanh (slot.wetLp[1] * 1.8f) * mix);
             }
             return;
         }
@@ -1573,7 +1556,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.10.5"; }
+    const juce::String getApplicationVersion() override { return "0.11.0"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
