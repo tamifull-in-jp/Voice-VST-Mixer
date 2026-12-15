@@ -419,7 +419,7 @@ public:
                 for (int ch = 0; ch < 2; ++ch)
                 {
                     auto& buf = slot.delayBuf[ch];
-                    const float modSamples = dtype == 2 ? lfo * (0.002f + intensity * 0.012f) * (float) sr : 0.0f;
+                    const float modSamples = dtype == 2 ? lfo * (0.001f + intensity * 0.007f) * (float) sr : 0.0f;
                     const float readF = (float) slot.delayPos - (float) d + modSamples;
                     const int r0 = ((int) std::floor (readF) % maxDelay + maxDelay) % maxDelay;
                     const int r1 = (r0 + 1) % maxDelay;
@@ -473,13 +473,25 @@ public:
                         slot.apBuf[ch][a].assign ((size_t) apLen[ch][a], 0.0f);
                 }
             }
-            const float dampEff = juce::jlimit (0.0f, 1.0f, 0.35f + damp * 0.55f + typeDamp[rtype] * 0.2f);
+            const float dampEff = juce::jlimit (0.0f, 1.0f, 0.72f + damp * 0.25f + typeDamp[rtype] * 0.05f);
             for (int i = 0; i < num; ++i)
             {
                 float wetCh[2], dryCh[2];
                 for (int ch = 0; ch < 2; ++ch)
                 {
                     dryCh[ch] = view.getSample (ch, i);
+                    float inDiff = dryCh[ch];
+                    for (int a = 0; a < 2; ++a)
+                    {
+                        auto& buf = slot.apBuf[ch][a];
+                        const int len = apLen[ch][a];
+                        const int pos = slot.apPos[ch][a] % len;
+                        const float bufOut = buf[(size_t) pos];
+                        const float y = -inDiff * 0.5f + bufOut;
+                        buf[(size_t) pos] = inDiff + bufOut * 0.5f;
+                        slot.apPos[ch][a] = (pos + 1) % len;
+                        inDiff = y;
+                    }
                     float wet = 0.0f;
                     for (int c = 0; c < 8; ++c)
                     {
@@ -488,8 +500,8 @@ public:
                         const int pos = slot.combPos[ch][c] % len;
                         const float out = buf[(size_t) pos];
                         slot.combLp[ch][c] = out * (1.0f - dampEff * 0.75f) + slot.combLp[ch][c] * dampEff * 0.75f;
-                        buf[(size_t) pos] = dryCh[ch] + slot.combLp[ch][c]
-                            * juce::jlimit (0.05f, 0.95f, decay * typeDecay[rtype]);
+                        buf[(size_t) pos] = inDiff * 0.7f + slot.combLp[ch][c]
+                            * juce::jlimit (0.05f, 0.88f, decay * 0.82f * typeDecay[rtype]);
                         slot.combPos[ch][c] = (pos + 1) % len;
                         wet += out;
                     }
@@ -511,7 +523,7 @@ public:
                 {
                     const float wetRaw = wetCh[ch] * width + wetCh[1 - ch] * (1.0f - width) * 0.5f;
                     // ウェットは高音を落として丸くする（刺すほど丸くなる）
-                    const float lpCoeff = 0.25f + damp * 0.45f;
+                    const float lpCoeff = 0.55f + damp * 0.35f;
                     slot.wetLp[ch] = wetRaw * (1.0f - lpCoeff) + slot.wetLp[ch] * lpCoeff;
                     view.setSample (ch, i, dryCh[ch] * (1.0f - mix * 0.5f) + slot.wetLp[ch] * mix * 1.6f);
                 }
@@ -1558,7 +1570,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.10.2"; }
+    const juce::String getApplicationVersion() override { return "0.10.3"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
