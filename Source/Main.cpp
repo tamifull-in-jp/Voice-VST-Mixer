@@ -47,6 +47,7 @@ struct PluginSlot
     float lfoPhase = 0.0f;
     float wetLp[2] = {};
     float pitchPhase = 0.0f; // pitch変更のタップ位置 0..1
+    float formantPhase = 0.0f; // フォルマント側タップ位置 0..1
     float popLp[2] = {}; float midLp[2] = {}; // 破裂音・息の抑制の帯域分割用
     float auxEnv = 0.0f; float auxGain = 1.0f; float auxGain2 = 1.0f;
     juce::String displayName() const
@@ -382,7 +383,7 @@ public:
             const float amount = juce::jlimit (0.0f, 1.0f, p (0) / 100.0f);
             const float freq = juce::jlimit (3000.0f, 12000.0f, p (1) > 0 ? p (1) : 6500.0f);
             const float w = 2.0f * juce::MathConstants<float>::pi * freq / (float) sr;
-            const float alpha = std::sin (w) / (2.0f * 1.2f);
+            const float alpha = std::sin (w) / (2.0f * 0.8f); // 広めの帯域でサ行を拾う
             const float cw = std::cos (w);
             const float b0 = alpha, a0 = 1.0f + alpha, a1 = -2.0f * cw, a2 = 1.0f - alpha;
             for (int i = 0; i < num; ++i)
@@ -400,8 +401,9 @@ public:
                 const float rc = std::exp (-1.0f / (0.060f * (float) sr));
                 slot.env = level > slot.env ? ac * slot.env + (1-ac) * level
                                             : rc * slot.env + (1-rc) * level;
-                const float reduction = juce::jlimit (0.0f, 0.9f,
-                    amount * juce::jmax (0.0f, slot.env - 0.008f) * 18.0f);
+                // 閾値を下げ抑制量を強めた(v0.15)。帯域env0.02・強さ70%で約0.48抑制
+                const float reduction = juce::jlimit (0.0f, 0.95f,
+                    amount * juce::jmax (0.0f, slot.env - 0.003f) * 40.0f);
                 for (int ch = 0; ch < 2; ++ch)
                     view.setSample (ch, i, view.getSample (ch, i) - band[ch] * reduction);
             }
@@ -655,28 +657,12 @@ public:
             const float mix = juce::jlimit (0.0f, 1.0f, (p (1) > 0 ? p (1) : 100.0f) / 100.0f);
             const float formant = juce::jlimit (-12.0f, 12.0f, p (2)); // params[2]=フォルマント半音相当
             const float ratio = std::pow (2.0f, semis / 12.0f);
-            // フォルマント簡易調整: 声の共鳴帯域(600/1800/3000Hz付近)を
-            // フォルマント分だけずらした位置で強調/抑制する。0では素通りで従来通り。
-            // +で明るく小さな声(女性っぽい方向)、-で暗く大きな声の方向。
-            BiquadCoeffs formantCf[3];
-            const float formantGainDb = juce::jlimit (-6.0f, 6.0f, formant * 0.5f);
-            const float formantShift = std::pow (2.0f, formant / 12.0f);
-            const double formantBase[3] = { 600.0, 1800.0, 3000.0 };
-            for (int b = 0; b < 3; ++b)
-            {
-                const double freq = juce::jlimit (80.0, sr * 0.42, formantBase[b] * (double) formantShift);
-                const double w = 2.0 * juce::MathConstants<double>::pi * freq / sr;
-                const double alpha = std::sin (w) / (2.0 * 0.9);
-                const double cw = std::cos (w);
-                const double A = std::pow (10.0, (double) formantGainDb / 40.0);
-                const double a0 = 1.0 + alpha / A;
-                formantCf[b] = BiquadCoeffs { (float) ((1.0 + alpha * A) / a0),
-                                              (float) (-2.0 * cw / a0),
-                                              (float) ((1.0 - alpha * A) / a0),
-                                              (float) (-2.0 * cw / a0),
-                                              (float) ((1.0 - alpha / A) / a0) };
-            }
-            const float formantMakeup = std::abs (formant) > 0.01f ? 0.9f : 1.0f;
+            // フォルマント(v0.15): ピーキング強調は明るさしか変わらなかったため、
+            // フォルマント分だけ余分にピッチシフトした信号を混ぜる方式へ変更。
+            // +で小さく明るい声(女性っぽい方向)、-で大きく暗い声の方向。
+            // 0では混ぜ量0で従来通り。混ぜ量は最大0.75で爆音回避に0.9倍補正。
+            const float formantRatio = std::pow (2.0f, (semis + formant) / 12.0f);
+            const float formantBlend = juce::jlimit (0.0f, 0.75f, std::abs (formant) / 8.0f);
             const int window = 2048;
             const int bufLen = 4096;
             for (int ch = 0; ch < 2; ++ch)
@@ -689,6 +675,7 @@ public:
                 slot.delayBuf[0][(size_t) slot.delayPos] = dryL;
                 slot.delayBuf[1][(size_t) slot.delayPos] = dryR;
                 float wet[2] = { 0.0f, 0.0f };
+                float wetF[2] = { 0.0f, 0.0f };
                 for (int tap = 0; tap < 2; ++tap)
                 {
                     float ph = slot.pitchPhase + (tap == 0 ? 0.0f : 0.5f);
@@ -702,26 +689,33 @@ public:
                         wet[ch] += w * (slot.delayBuf[ch][(size_t) r0] * (1.0f - frac)
                                       + slot.delayBuf[ch][(size_t) r1] * frac);
                 }
-                if (std::abs (formant) > 0.01f)
-                    for (int ch = 0; ch < 2; ++ch)
+                if (formantBlend > 0.001f)
+                {
+                    for (int tap = 0; tap < 2; ++tap)
                     {
-                        float y = wet[ch];
-                        for (int b = 0; b < 3; ++b)
-                        {
-                            auto& st = slot.bqState[(size_t) ch][(size_t) b];
-                            const auto& c = formantCf[b];
-                            const float out = c.b0 * y + c.b1 * st.x1 + c.b2 * st.x2
-                                            - c.a1 * st.y1 - c.a2 * st.y2;
-                            st.x2 = st.x1; st.x1 = y; st.y2 = st.y1; st.y1 = out; y = out;
-                        }
-                        wet[ch] = y * formantMakeup;
+                        float ph = slot.formantPhase + (tap == 0 ? 0.0f : 0.5f);
+                        if (ph >= 1.0f) ph -= 1.0f;
+                        const float w = 0.5f - 0.5f * std::cos (ph * 2.0f * juce::MathConstants<float>::pi);
+                        const float readF = (float) slot.delayPos - ph * (float) window;
+                        const int r0 = ((int) std::floor (readF) % bufLen + bufLen) % bufLen;
+                        const int r1 = (r0 + 1) % bufLen;
+                        const float frac = readF - std::floor (readF);
+                        for (int ch = 0; ch < 2; ++ch)
+                            wetF[ch] += w * (slot.delayBuf[ch][(size_t) r0] * (1.0f - frac)
+                                            + slot.delayBuf[ch][(size_t) r1] * frac);
                     }
+                    for (int ch = 0; ch < 2; ++ch)
+                        wet[ch] = (wet[ch] * (1.0f - formantBlend) + wetF[ch] * formantBlend) * 0.9f;
+                }
                 view.setSample (0, i, dryL * (1.0f - mix) + wet[0] * mix);
                 view.setSample (1, i, dryR * (1.0f - mix) + wet[1] * mix);
                 slot.delayPos = (slot.delayPos + 1) % bufLen;
                 slot.pitchPhase += (1.0f - ratio) / (float) window;
                 if (slot.pitchPhase >= 1.0f) slot.pitchPhase -= 1.0f;
                 if (slot.pitchPhase < 0.0f) slot.pitchPhase += 1.0f;
+                slot.formantPhase += (1.0f - formantRatio) / (float) window;
+                if (slot.formantPhase >= 1.0f) slot.formantPhase -= 1.0f;
+                if (slot.formantPhase < 0.0f) slot.formantPhase += 1.0f;
             }
             return;
         }
@@ -778,7 +772,10 @@ public:
         }
         if (slot.kind == SlotKind::monoPhase)
         {
-            // モノ化・位相: 配線トラブル救済用。
+            // モノ化・位相: 配線トラブル救済用。処理順は入替→位相反転→モノ化。
+            // 位相反転は右chの符号反転のみで左右入替とは別物。
+            // モノ化は左右平均を両chへ(片側だけの音でも両耳センター、-3dB補正)。
+            // 注意: PANはFXチェーンの後段なので、PANで寄せた音はモノ化では戻らない。
             // params[0]=モノ化(0/1) [1]=左右入替(0/1) [2]=右ch位相反転(0/1)
             const bool mono = p (0) > 0.5f;
             const bool swap = p (1) > 0.5f;
@@ -789,7 +786,7 @@ public:
                 float r = view.getSample (1, i);
                 if (swap) std::swap (l, r);
                 if (invertR) r = -r;
-                if (mono) { const float m = (l + r) * 0.5f; l = m; r = m; }
+                if (mono) { const float m = (l + r) * 0.7071f; l = m; r = m; }
                 view.setSample (0, i, l);
                 view.setSample (1, i, r);
             }
@@ -1226,7 +1223,7 @@ private:
             if (slot->kind == SlotKind::comp) { slot->params[0].store (-18.0f); slot->params[1].store (3.0f); }
             if (slot->kind == SlotKind::limiter) slot->params[0].store (-1.0f);
             if (slot->kind == SlotKind::noise) slot->params[0].store (60.0f);
-            if (slot->kind == SlotKind::deesser) { slot->params[0].store (50.0f); slot->params[1].store (6500.0f); }
+            if (slot->kind == SlotKind::deesser) { slot->params[0].store (70.0f); slot->params[1].store (6500.0f); }
             if (slot->kind == SlotKind::reverb) { slot->params[0].store (25.0f); slot->params[1].store (70.0f); slot->params[3].store (100.0f); slot->params[4].store (40.0f); slot->params[5].store (100.0f); }
             if (slot->kind == SlotKind::delay) { slot->params[0].store (375.0f); slot->params[1].store (35.0f); slot->params[2].store (25.0f); slot->params[3].store (30.0f); slot->params[5].store (100.0f); slot->params[9].store (50.0f); }
             if (slot->kind == SlotKind::saturation) { slot->params[0].store (35.0f); slot->params[1].store (70.0f); slot->params[2].store (30.0f); }
@@ -1930,7 +1927,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.14.0"; }
+    const juce::String getApplicationVersion() override { return "0.15.0"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
