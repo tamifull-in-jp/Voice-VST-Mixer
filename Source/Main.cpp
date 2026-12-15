@@ -380,12 +380,21 @@ public:
         }
         if (slot.kind == SlotKind::deesser)
         {
+            // params[0]=強さ% [1]=ターゲット周波数(歯擦音中心,初期4.5kHz)
+            // [2]=保護周波数(これより下は落とさない音痩せ対策,初期3kHz)
             const float amount = juce::jlimit (0.0f, 1.0f, p (0) / 100.0f);
-            const float freq = juce::jlimit (3000.0f, 12000.0f, p (1) > 0 ? p (1) : 6500.0f);
+            const float freq = juce::jlimit (2000.0f, 10000.0f, p (1) > 0 ? p (1) : 4500.0f);
+            const float protect = juce::jlimit (500.0f, 8000.0f, p (2) > 0 ? p (2) : 3000.0f);
             const float w = 2.0f * juce::MathConstants<float>::pi * freq / (float) sr;
             const float alpha = std::sin (w) / (2.0f * 0.8f); // 広めの帯域でサ行を拾う
             const float cw = std::cos (w);
             const float b0 = alpha, a0 = 1.0f + alpha, a1 = -2.0f * cw, a2 = 1.0f - alpha;
+            // 保護用ハイパス(引き算信号にだけかける)
+            const float wp = 2.0f * juce::MathConstants<float>::pi * protect / (float) sr;
+            const float alphap = std::sin (wp) / (2.0f * 0.7071f);
+            const float cwp = std::cos (wp);
+            const float hpB0 = (1.0f + cwp) * 0.5f, hpB1 = -(1.0f + cwp), hpB2 = (1.0f + cwp) * 0.5f;
+            const float hpA0 = 1.0f + alphap, hpA1 = -2.0f * cwp, hpA2 = 1.0f - alphap;
             for (int i = 0; i < num; ++i)
             {
                 float band[2];
@@ -401,11 +410,18 @@ public:
                 const float rc = std::exp (-1.0f / (0.060f * (float) sr));
                 slot.env = level > slot.env ? ac * slot.env + (1-ac) * level
                                             : rc * slot.env + (1-rc) * level;
-                // 閾値を下げ抑制量を強めた(v0.15)。帯域env0.02・強さ70%で約0.48抑制
-                const float reduction = juce::jlimit (0.0f, 0.97f,
-                    amount * juce::jmax (0.0f, slot.env - 0.002f) * 80.0f);
+                // v0.17: さらに強く(音痩せは保護周波数で対策)
+                const float reduction = juce::jlimit (0.0f, 0.98f,
+                    amount * juce::jmax (0.0f, slot.env - 0.0015f) * 140.0f);
                 for (int ch = 0; ch < 2; ++ch)
-                    view.setSample (ch, i, view.getSample (ch, i) - band[ch] * reduction);
+                {
+                    auto& hs = slot.bqState[(size_t) ch][1];
+                    const float sub = band[ch] * reduction;
+                    const float hpOut = (hpB0 * sub + hpB1 * hs.x1 + hpB2 * hs.x2
+                                         - hpA1 * hs.y1 - hpA2 * hs.y2) / hpA0;
+                    hs.x2 = hs.x1; hs.x1 = sub; hs.y2 = hs.y1; hs.y1 = hpOut;
+                    view.setSample (ch, i, view.getSample (ch, i) - hpOut);
+                }
             }
             return;
         }
@@ -666,8 +682,8 @@ public:
             // 主ピッチ側が常に勝つ範囲に抑える。レベルは非相関混合で
             // RMSが落ちる分を補正(上限1.15倍、0→±1での音量段差なし)。
             const float formantRatio = std::pow (2.0f, (semis + formant) / 12.0f);
-            const float formantBlend = juce::jlimit (0.0f, 0.4f, std::abs (formant) / 15.0f);
-            const float formantGain = juce::jmin (1.15f,
+            const float formantBlend = juce::jlimit (0.0f, 0.65f, std::abs (formant) / 10.0f); // v0.17: 効果的に勝ってよい
+            const float formantGain = juce::jmin (1.25f,
                 1.0f / std::sqrt ((1.0f - formantBlend) * (1.0f - formantBlend)
                                   + formantBlend * formantBlend));
             const int window = 2048;
@@ -1233,7 +1249,7 @@ private:
             if (slot->kind == SlotKind::comp) { slot->params[0].store (-18.0f); slot->params[1].store (3.0f); }
             if (slot->kind == SlotKind::limiter) slot->params[0].store (-1.0f);
             if (slot->kind == SlotKind::noise) slot->params[0].store (60.0f);
-            if (slot->kind == SlotKind::deesser) { slot->params[0].store (50.0f); slot->params[1].store (6500.0f); }
+            if (slot->kind == SlotKind::deesser) { slot->params[0].store (60.0f); slot->params[1].store (4500.0f); slot->params[2].store (3000.0f); }
             if (slot->kind == SlotKind::reverb) { slot->params[0].store (25.0f); slot->params[1].store (70.0f); slot->params[3].store (100.0f); slot->params[4].store (40.0f); slot->params[5].store (100.0f); }
             if (slot->kind == SlotKind::delay) { slot->params[0].store (375.0f); slot->params[1].store (35.0f); slot->params[2].store (25.0f); slot->params[3].store (30.0f); slot->params[5].store (100.0f); slot->params[9].store (50.0f); }
             if (slot->kind == SlotKind::saturation) { slot->params[0].store (35.0f); slot->params[1].store (70.0f); slot->params[2].store (30.0f); }
@@ -1569,7 +1585,7 @@ private:
                     case SlotKind::comp: add (0, "閾値", -40, 0, " dB"); add (1, "比率", 1, 10, " :1"); break;
                     case SlotKind::limiter: add (0, "上限", -12, 0, " dB"); break;
                     case SlotKind::noise: add (0, "強さ", 0, 100, " %"); break;
-                    case SlotKind::deesser: add (0, "強さ", 0, 100, " %"); add (1, "周波数", 3000, 12000, " Hz"); break;
+                    case SlotKind::deesser: add (0, "強さ", 0, 100, " %"); add (1, "ターゲット周波数", 2000, 10000, " Hz"); add (2, "保護周波数(下を落とさない)", 500, 8000, " Hz"); break;
                     case SlotKind::reverb:
                         add (0, "ミックス", 0, 100, " %"); add (1, "残響の長さ", 10, 92, " %");
                         add (3, "部屋の広さ", 30, 200, " %"); add (4, "高音の減衰", 0, 100, " %"); add (7, "Rate (反射の速さ)", 20, 300, " %");
@@ -1937,7 +1953,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.16.0"; }
+    const juce::String getApplicationVersion() override { return "0.17.0"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
