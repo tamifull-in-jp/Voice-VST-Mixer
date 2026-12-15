@@ -381,7 +381,7 @@ public:
         if (slot.kind == SlotKind::deesser)
         {
             // params[0]=強さ% [1]=ターゲット周波数(歯擦音中心,初期4.5kHz)
-            // [2]=保護周波数(これより下は落とさない音痩せ対策,初期3kHz)
+            // [2]=保護周波数(これより下は落とさない音痩せ対策,初期3kHz) [3]=閾値dB(初期-48)
             const float amount = juce::jlimit (0.0f, 1.0f, p (0) / 100.0f);
             const float freq = juce::jlimit (2000.0f, 10000.0f, p (1) > 0 ? p (1) : 4500.0f);
             const float protect = juce::jlimit (500.0f, 8000.0f, p (2) > 0 ? p (2) : 3000.0f);
@@ -410,9 +410,11 @@ public:
                 const float rc = std::exp (-1.0f / (0.060f * (float) sr));
                 slot.env = level > slot.env ? ac * slot.env + (1-ac) * level
                                             : rc * slot.env + (1-rc) * level;
-                // v0.17: さらに強く(音痩せは保護周波数で対策)
+                // v0.18: 閾値スライダー追加+さらに強く(音痩せは保護周波数で対策)
+                const float thDb = juce::jlimit (-60.0f, -10.0f, p (3) != 0.0f ? p (3) : -48.0f);
+                const float thLin = juce::Decibels::decibelsToGain (thDb);
                 const float reduction = juce::jlimit (0.0f, 0.98f,
-                    amount * juce::jmax (0.0f, slot.env - 0.0015f) * 140.0f);
+                    amount * juce::jmax (0.0f, slot.env - thLin) * 260.0f);
                 for (int ch = 0; ch < 2; ++ch)
                 {
                     auto& hs = slot.bqState[(size_t) ch][1];
@@ -1249,7 +1251,7 @@ private:
             if (slot->kind == SlotKind::comp) { slot->params[0].store (-18.0f); slot->params[1].store (3.0f); }
             if (slot->kind == SlotKind::limiter) slot->params[0].store (-1.0f);
             if (slot->kind == SlotKind::noise) slot->params[0].store (60.0f);
-            if (slot->kind == SlotKind::deesser) { slot->params[0].store (60.0f); slot->params[1].store (4500.0f); slot->params[2].store (3000.0f); }
+            if (slot->kind == SlotKind::deesser) { slot->params[0].store (60.0f); slot->params[1].store (4500.0f); slot->params[2].store (3000.0f); slot->params[3].store (-48.0f); }
             if (slot->kind == SlotKind::reverb) { slot->params[0].store (25.0f); slot->params[1].store (70.0f); slot->params[3].store (100.0f); slot->params[4].store (40.0f); slot->params[5].store (100.0f); }
             if (slot->kind == SlotKind::delay) { slot->params[0].store (375.0f); slot->params[1].store (35.0f); slot->params[2].store (25.0f); slot->params[3].store (30.0f); slot->params[5].store (100.0f); slot->params[9].store (50.0f); }
             if (slot->kind == SlotKind::saturation) { slot->params[0].store (35.0f); slot->params[1].store (70.0f); slot->params[2].store (30.0f); }
@@ -1585,7 +1587,7 @@ private:
                     case SlotKind::comp: add (0, "閾値", -40, 0, " dB"); add (1, "比率", 1, 10, " :1"); break;
                     case SlotKind::limiter: add (0, "上限", -12, 0, " dB"); break;
                     case SlotKind::noise: add (0, "強さ", 0, 100, " %"); break;
-                    case SlotKind::deesser: add (0, "強さ", 0, 100, " %"); add (1, "ターゲット周波数", 2000, 10000, " Hz"); add (2, "保護周波数(下を落とさない)", 500, 8000, " Hz"); break;
+                    case SlotKind::deesser: add (0, "強さ", 0, 100, " %"); add (1, "ターゲット周波数", 2000, 10000, " Hz"); add (2, "保護周波数(下を落とさない)", 500, 8000, " Hz"); add (3, "閾値(下げるほど反応)", -60, -10, " dB"); break;
                     case SlotKind::reverb:
                         add (0, "ミックス", 0, 100, " %"); add (1, "残響の長さ", 10, 92, " %");
                         add (3, "部屋の広さ", 30, 200, " %"); add (4, "高音の減衰", 0, 100, " %"); add (7, "Rate (反射の速さ)", 20, 300, " %");
@@ -1727,7 +1729,7 @@ private:
                 for (size_t i = 0; i < sliders.size(); ++i)
                 {
                     auto r = area.removeFromTop (32);
-                    labels[i]->setBounds (r.removeFromLeft (110));
+                    labels[i]->setBounds (r.removeFromLeft (190));
                     sliders[i]->setBounds (r);
                 }
                 auto r = area.removeFromTop (36);
@@ -1953,7 +1955,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.17.0"; }
+    const juce::String getApplicationVersion() override { return "0.18.0"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
