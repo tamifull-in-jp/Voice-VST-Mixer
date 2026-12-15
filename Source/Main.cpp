@@ -20,7 +20,7 @@ public:
 };
 
 enum class SlotKind { vst, gain, gate, eq, comp, limiter, noise, deesser, reverb, delay,
-                      saturation, telephone, expander, beep, pitch };
+                      saturation, telephone, expander, beep, pitch, popguard, monoPhase };
 struct PluginSlot
 {
     SlotKind kind = SlotKind::vst;
@@ -47,6 +47,8 @@ struct PluginSlot
     float lfoPhase = 0.0f;
     float wetLp[2] = {};
     float pitchPhase = 0.0f; // pitch変更のタップ位置 0..1
+    float popLp[2] = {}; float midLp[2] = {}; // 破裂音・息の抑制の帯域分割用
+    float auxEnv = 0.0f; float auxGain = 1.0f; float auxGain2 = 1.0f;
     juce::String displayName() const
     { return kind == SlotKind::vst && plugin != nullptr ? plugin->getName() : builtinName; }
     int latencySamples() const
@@ -651,7 +653,30 @@ public:
             // 平均1024サンプル（48kHzで約21ms）遅れる。
             const float semis = juce::jlimit (-12.0f, 12.0f, p (0));
             const float mix = juce::jlimit (0.0f, 1.0f, (p (1) > 0 ? p (1) : 100.0f) / 100.0f);
+            const float formant = juce::jlimit (-12.0f, 12.0f, p (2)); // params[2]=フォルマント半音相当
             const float ratio = std::pow (2.0f, semis / 12.0f);
+            // フォルマント簡易調整: 声の共鳴帯域(600/1800/3000Hz付近)を
+            // フォルマント分だけずらした位置で強調/抑制する。0では素通りで従来通り。
+            // +で明るく小さな声(女性っぽい方向)、-で暗く大きな声の方向。
+            BiquadCoeffs formantCf[3];
+            const float formantGainDb = juce::jlimit (-6.0f, 6.0f, formant * 0.5f);
+            const float formantShift = std::pow (2.0f, formant / 12.0f);
+            const double formantBase[3] = { 600.0, 1800.0, 3000.0 };
+            for (int b = 0; b < 3; ++b)
+            {
+                const double freq = juce::jlimit (80.0, sr * 0.42, formantBase[b] * (double) formantShift);
+                const double w = 2.0 * juce::MathConstants<double>::pi * freq / sr;
+                const double alpha = std::sin (w) / (2.0 * 0.9);
+                const double cw = std::cos (w);
+                const double A = std::pow (10.0, (double) formantGainDb / 40.0);
+                const double a0 = 1.0 + alpha / A;
+                formantCf[b] = BiquadCoeffs { (float) ((1.0 + alpha * A) / a0),
+                                              (float) (-2.0 * cw / a0),
+                                              (float) ((1.0 - alpha * A) / a0),
+                                              (float) (-2.0 * cw / a0),
+                                              (float) ((1.0 - alpha / A) / a0) };
+            }
+            const float formantMakeup = std::abs (formant) > 0.01f ? 0.9f : 1.0f;
             const int window = 2048;
             const int bufLen = 4096;
             for (int ch = 0; ch < 2; ++ch)
@@ -677,12 +702,96 @@ public:
                         wet[ch] += w * (slot.delayBuf[ch][(size_t) r0] * (1.0f - frac)
                                       + slot.delayBuf[ch][(size_t) r1] * frac);
                 }
+                if (std::abs (formant) > 0.01f)
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        float y = wet[ch];
+                        for (int b = 0; b < 3; ++b)
+                        {
+                            auto& st = slot.bqState[(size_t) ch][(size_t) b];
+                            const auto& c = formantCf[b];
+                            const float out = c.b0 * y + c.b1 * st.x1 + c.b2 * st.x2
+                                            - c.a1 * st.y1 - c.a2 * st.y2;
+                            st.x2 = st.x1; st.x1 = y; st.y2 = st.y1; st.y1 = out; y = out;
+                        }
+                        wet[ch] = y * formantMakeup;
+                    }
                 view.setSample (0, i, dryL * (1.0f - mix) + wet[0] * mix);
                 view.setSample (1, i, dryR * (1.0f - mix) + wet[1] * mix);
                 slot.delayPos = (slot.delayPos + 1) % bufLen;
                 slot.pitchPhase += (1.0f - ratio) / (float) window;
                 if (slot.pitchPhase >= 1.0f) slot.pitchPhase -= 1.0f;
                 if (slot.pitchPhase < 0.0f) slot.pitchPhase += 1.0f;
+            }
+            return;
+        }
+        if (slot.kind == SlotKind::popguard)
+        {
+            // 破裂音・息の抑制: 低域(150Hz以下)の急な膨らみと高域(6kHz以上)の
+            // 息ノイズだけを、強さに応じて下げる。声の芯(中域)は触らない。
+            // params[0]=強さ% (初期70で効きが分かる)
+            const float amount = juce::jlimit (0.0f, 1.0f, p (0) / 100.0f);
+            const float lowCoeff = 1.0f - std::exp (-2.0f * juce::MathConstants<float>::pi * 150.0f / (float) sr);
+            const float midCoeff = 1.0f - std::exp (-2.0f * juce::MathConstants<float>::pi * 6000.0f / (float) sr);
+            const float fastAtk = std::exp (-1.0f / (0.001f * (float) sr));
+            const float slowRel = std::exp (-1.0f / (0.080f * (float) sr));
+            for (int i = 0; i < num; ++i)
+            {
+                float low[2], mid[2], high[2];
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const float x = view.getSample (ch, i);
+                    slot.popLp[ch] += lowCoeff * (x - slot.popLp[ch]);
+                    slot.midLp[ch] += midCoeff * (x - slot.midLp[ch]);
+                    low[ch] = slot.popLp[ch];
+                    mid[ch] = slot.midLp[ch] - low[ch];
+                    high[ch] = x - slot.midLp[ch];
+                }
+                const float lowLevel = juce::jmax (std::abs (low[0]), std::abs (low[1]));
+                slot.env = lowLevel > slot.env ? fastAtk * slot.env + (1.0f - fastAtk) * lowLevel
+                                               : slowRel * slot.env + (1.0f - slowRel) * lowLevel;
+                // 低域が閾値を超えた分だけ圧縮する（ポップの膨らみ対策）
+                const float lowThresh = 0.06f;
+                float lowTarget = 1.0f;
+                if (slot.env > lowThresh)
+                    lowTarget = juce::jlimit (0.15f, 1.0f,
+                        std::pow (lowThresh / slot.env, 0.8f));
+                lowTarget = 1.0f - amount * (1.0f - lowTarget);
+                const float gCoeff = lowTarget < slot.auxGain ? fastAtk : slowRel;
+                slot.auxGain = gCoeff * slot.auxGain + (1.0f - gCoeff) * lowTarget;
+                const float highLevel = juce::jmax (std::abs (high[0]), std::abs (high[1]));
+                const float breathAtk = std::exp (-1.0f / (0.002f * (float) sr));
+                const float breathRel = std::exp (-1.0f / (0.060f * (float) sr));
+                slot.auxEnv = highLevel > slot.auxEnv
+                    ? breathAtk * slot.auxEnv + (1.0f - breathAtk) * highLevel
+                    : breathRel * slot.auxEnv + (1.0f - breathRel) * highLevel;
+                const float breathAmount = juce::jlimit (0.0f, 1.0f,
+                    (slot.auxEnv - 0.008f) * 25.0f);
+                const float highTarget = 1.0f - amount * 0.75f * breathAmount;
+                const float hCoeff = highTarget < slot.auxGain2 ? breathAtk : breathRel;
+                slot.auxGain2 = hCoeff * slot.auxGain2 + (1.0f - hCoeff) * highTarget;
+                for (int ch = 0; ch < 2; ++ch)
+                    view.setSample (ch, i, low[ch] * slot.auxGain + mid[ch]
+                                          + high[ch] * slot.auxGain2);
+            }
+            return;
+        }
+        if (slot.kind == SlotKind::monoPhase)
+        {
+            // モノ化・位相: 配線トラブル救済用。
+            // params[0]=モノ化(0/1) [1]=左右入替(0/1) [2]=右ch位相反転(0/1)
+            const bool mono = p (0) > 0.5f;
+            const bool swap = p (1) > 0.5f;
+            const bool invertR = p (2) > 0.5f;
+            for (int i = 0; i < num; ++i)
+            {
+                float l = view.getSample (0, i);
+                float r = view.getSample (1, i);
+                if (swap) std::swap (l, r);
+                if (invertR) r = -r;
+                if (mono) { const float m = (l + r) * 0.5f; l = m; r = m; }
+                view.setSample (0, i, l);
+                view.setSample (1, i, r);
             }
             return;
         }
@@ -1037,11 +1146,12 @@ private:
         };
         if (cat == 1 || cat == 6)
         {
-            const char* names[14] = { "標準: ゲイン", "標準: ゲート", "標準: EQ", "標準: コンプ", "標準: リミッター",
+            const char* names[16] = { "標準: ゲイン", "標準: ゲート", "標準: EQ", "標準: コンプ", "標準: リミッター",
                                      "標準: ノイズ抑制", "標準: ディエッサー", "標準: リバーブ", "標準: ディレイ",
                                      "標準: サチュレーション", "標準: 電話ボイス", "標準: エキスパンダー",
-                                     "標準: BEEP音", "標準: pitch変更" };
-            for (int i = 0; i < 14; ++i)
+                                     "標準: BEEP音", "標準: pitch変更",
+                                     "標準: 破裂音・息の抑制", "標準: モノ化・位相" };
+            for (int i = 0; i < 16; ++i)
                 pluginBox.addItem (juce::String::fromUTF8 (names[i]), 10001 + i);
         }
         if (cat != 6)
@@ -1097,17 +1207,18 @@ private:
     void addSelected()
     {
         const int id = pluginBox.getSelectedId();
-        if (id >= 10001 && id <= 10014)
+        if (id >= 10001 && id <= 10016)
         {
             auto slot = std::make_unique<PluginSlot>();
-            const SlotKind kinds[14] = { SlotKind::gain, SlotKind::gate, SlotKind::eq, SlotKind::comp, SlotKind::limiter,
+            const SlotKind kinds[16] = { SlotKind::gain, SlotKind::gate, SlotKind::eq, SlotKind::comp, SlotKind::limiter,
                                         SlotKind::noise, SlotKind::deesser, SlotKind::reverb, SlotKind::delay,
                                         SlotKind::saturation, SlotKind::telephone, SlotKind::expander,
-                                        SlotKind::beep, SlotKind::pitch };
-            const char* names[14] = { "標準: ゲイン", "標準: ゲート", "標準: EQ", "標準: コンプ", "標準: リミッター",
+                                        SlotKind::beep, SlotKind::pitch, SlotKind::popguard, SlotKind::monoPhase };
+            const char* names[16] = { "標準: ゲイン", "標準: ゲート", "標準: EQ", "標準: コンプ", "標準: リミッター",
                                      "標準: ノイズ抑制", "標準: ディエッサー", "標準: リバーブ", "標準: ディレイ",
                                      "標準: サチュレーション", "標準: 電話ボイス", "標準: エキスパンダー",
-                                     "標準: BEEP音", "標準: pitch変更" };
+                                     "標準: BEEP音", "標準: pitch変更",
+                                     "標準: 破裂音・息の抑制", "標準: モノ化・位相" };
             slot->kind = kinds[id - 10001];
             slot->builtinName = juce::String::fromUTF8 (names[id - 10001]);
             for (auto& prm : slot->params) prm.store (0.0f);
@@ -1126,7 +1237,9 @@ private:
                 slot->params[0].store (1000.0f); slot->params[1].store (-12.0f);
                 slot->bypassed.store (true); slot->momentary.store (true); slot->smoothedGain = 0.0f;
             }
-            if (slot->kind == SlotKind::pitch) { slot->params[0].store (-6.0f); slot->params[1].store (100.0f); }
+            if (slot->kind == SlotKind::pitch) { slot->params[0].store (-6.0f); slot->params[1].store (100.0f); slot->params[2].store (0.0f); }
+            if (slot->kind == SlotKind::popguard) { slot->params[0].store (70.0f); }
+            if (slot->kind == SlotKind::monoPhase) { slot->params[0].store (1.0f); slot->params[1].store (0.0f); slot->params[2].store (0.0f); }
             if (slot->kind == SlotKind::eq)
             {
                 const float f[10] = { 80,62,125,250,500,1000,2000,4000,8000,16000 };
@@ -1474,7 +1587,14 @@ private:
                     case SlotKind::beep:
                         add (0, "周波数", 200, 3000, " Hz"); add (1, "音量", -40, 0, " dB"); break;
                     case SlotKind::pitch:
-                        add (0, "半音", -12, 12, "", 1.0); add (1, "ミックス", 0, 100, " %"); break;
+                        add (0, "半音", -12, 12, "", 1.0); add (1, "ミックス", 0, 100, " %");
+                        add (2, "フォルマント", -12, 12, "", 1.0); break;
+                    case SlotKind::popguard:
+                        add (0, "強さ", 0, 100, " %"); break;
+                    case SlotKind::monoPhase:
+                        add (0, "モノ化 (0/1)", 0, 1, "", 1.0);
+                        add (1, "左右入替 (0/1)", 0, 1, "", 1.0);
+                        add (2, "右ch位相反転 (0/1)", 0, 1, "", 1.0); break;
                     case SlotKind::eq:
                     {
                         add (0, "ローカット", 20, 300, " Hz");
@@ -1810,7 +1930,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.13.0"; }
+    const juce::String getApplicationVersion() override { return "0.14.0"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
