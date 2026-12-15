@@ -402,8 +402,8 @@ public:
                 slot.env = level > slot.env ? ac * slot.env + (1-ac) * level
                                             : rc * slot.env + (1-rc) * level;
                 // 閾値を下げ抑制量を強めた(v0.15)。帯域env0.02・強さ70%で約0.48抑制
-                const float reduction = juce::jlimit (0.0f, 0.95f,
-                    amount * juce::jmax (0.0f, slot.env - 0.003f) * 40.0f);
+                const float reduction = juce::jlimit (0.0f, 0.97f,
+                    amount * juce::jmax (0.0f, slot.env - 0.002f) * 80.0f);
                 for (int ch = 0; ch < 2; ++ch)
                     view.setSample (ch, i, view.getSample (ch, i) - band[ch] * reduction);
             }
@@ -654,7 +654,7 @@ public:
             // フィードバックは無いので発振しない。窓2048サンプルで
             // 平均1024サンプル（48kHzで約21ms）遅れる。
             const float semis = juce::jlimit (-12.0f, 12.0f, p (0));
-            const float mix = juce::jlimit (0.0f, 1.0f, (p (1) > 0 ? p (1) : 100.0f) / 100.0f);
+            const float mix = juce::jlimit (0.0f, 1.0f, p (1) / 100.0f); // 0%=原音のみ 100%=pitch側のみ
             const float formant = juce::jlimit (-12.0f, 12.0f, p (2)); // params[2]=フォルマント半音相当
             const float ratio = std::pow (2.0f, semis / 12.0f);
             // フォルマント(v0.15): ピーキング強調は明るさしか変わらなかったため、
@@ -714,8 +714,10 @@ public:
                     for (int ch = 0; ch < 2; ++ch)
                         wet[ch] = (wet[ch] * (1.0f - formantBlend) + wetF[ch] * formantBlend) * formantGain;
                 }
-                view.setSample (0, i, dryL * (1.0f - mix) + wet[0] * mix);
-                view.setSample (1, i, dryR * (1.0f - mix) + wet[1] * mix);
+                // 2タップ窓混合でRMSが約0.65倍に落ちる分を補正し、100%で原音に負けない
+                const float wetGain = 1.35f;
+                view.setSample (0, i, dryL * (1.0f - mix) + wet[0] * wetGain * mix);
+                view.setSample (1, i, dryR * (1.0f - mix) + wet[1] * wetGain * mix);
                 slot.delayPos = (slot.delayPos + 1) % bufLen;
                 slot.pitchPhase += (1.0f - ratio) / (float) window;
                 if (slot.pitchPhase >= 1.0f) slot.pitchPhase -= 1.0f;
@@ -731,7 +733,7 @@ public:
             // 破裂音・息の抑制: 低域(150Hz以下)の急な膨らみと高域(6kHz以上)の
             // 息ノイズだけを、強さに応じて下げる。声の芯(中域)は触らない。
             // params[0]=強さ% (初期70で効きが分かる)
-            const float amount = juce::jlimit (0.0f, 1.0f, p (0) / 100.0f);
+            const float amount = std::sqrt (juce::jlimit (0.0f, 1.0f, p (0) / 100.0f));
             const float lowCoeff = 1.0f - std::exp (-2.0f * juce::MathConstants<float>::pi * 150.0f / (float) sr);
             const float midCoeff = 1.0f - std::exp (-2.0f * juce::MathConstants<float>::pi * 6000.0f / (float) sr);
             const float fastAtk = std::exp (-1.0f / (0.001f * (float) sr));
@@ -752,11 +754,11 @@ public:
                 slot.env = lowLevel > slot.env ? fastAtk * slot.env + (1.0f - fastAtk) * lowLevel
                                                : slowRel * slot.env + (1.0f - slowRel) * lowLevel;
                 // 低域が閾値を超えた分だけ圧縮する（ポップの膨らみ対策）
-                const float lowThresh = 0.06f;
+                const float lowThresh = 0.03f;
                 float lowTarget = 1.0f;
                 if (slot.env > lowThresh)
-                    lowTarget = juce::jlimit (0.15f, 1.0f,
-                        std::pow (lowThresh / slot.env, 0.8f));
+                    lowTarget = juce::jlimit (0.08f, 1.0f,
+                        std::pow (lowThresh / slot.env, 1.0f));
                 lowTarget = 1.0f - amount * (1.0f - lowTarget);
                 const float gCoeff = lowTarget < slot.auxGain ? fastAtk : slowRel;
                 slot.auxGain = gCoeff * slot.auxGain + (1.0f - gCoeff) * lowTarget;
@@ -767,7 +769,7 @@ public:
                     ? breathAtk * slot.auxEnv + (1.0f - breathAtk) * highLevel
                     : breathRel * slot.auxEnv + (1.0f - breathRel) * highLevel;
                 const float breathAmount = juce::jlimit (0.0f, 1.0f,
-                    (slot.auxEnv - 0.008f) * 25.0f);
+                    (slot.auxEnv - 0.005f) * 40.0f);
                 const float highTarget = 1.0f - amount * 0.75f * breathAmount;
                 const float hCoeff = highTarget < slot.auxGain2 ? breathAtk : breathRel;
                 slot.auxGain2 = hCoeff * slot.auxGain2 + (1.0f - hCoeff) * highTarget;
@@ -1231,7 +1233,7 @@ private:
             if (slot->kind == SlotKind::comp) { slot->params[0].store (-18.0f); slot->params[1].store (3.0f); }
             if (slot->kind == SlotKind::limiter) slot->params[0].store (-1.0f);
             if (slot->kind == SlotKind::noise) slot->params[0].store (60.0f);
-            if (slot->kind == SlotKind::deesser) { slot->params[0].store (70.0f); slot->params[1].store (6500.0f); }
+            if (slot->kind == SlotKind::deesser) { slot->params[0].store (50.0f); slot->params[1].store (6500.0f); }
             if (slot->kind == SlotKind::reverb) { slot->params[0].store (25.0f); slot->params[1].store (70.0f); slot->params[3].store (100.0f); slot->params[4].store (40.0f); slot->params[5].store (100.0f); }
             if (slot->kind == SlotKind::delay) { slot->params[0].store (375.0f); slot->params[1].store (35.0f); slot->params[2].store (25.0f); slot->params[3].store (30.0f); slot->params[5].store (100.0f); slot->params[9].store (50.0f); }
             if (slot->kind == SlotKind::saturation) { slot->params[0].store (35.0f); slot->params[1].store (70.0f); slot->params[2].store (30.0f); }
@@ -1935,7 +1937,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.15.1"; }
+    const juce::String getApplicationVersion() override { return "0.16.0"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
