@@ -455,7 +455,7 @@ public:
             const float typeDecay[4] = { 0.85f, 1.0f, 1.08f, 0.9f };
             const float typeDamp[4] = { 0.5f, 0.25f, 0.4f, 0.65f };
             const int base[8] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
-            const int apBase[4] = { 556, 441, 341, 225 };
+            const int apBase[4] = { 149, 113, 341, 225 }; // 入口の拡散は短く（長いと二重感・ロボット感の元）
             int combLen[2][8], apLen[2][4];
             for (int ch = 0; ch < 2; ++ch)
             {
@@ -474,6 +474,10 @@ public:
                 }
             }
             const float dampEff = juce::jlimit (0.0f, 1.0f, 0.72f + damp * 0.25f + typeDamp[rtype] * 0.05f);
+            // 残響の長さ: 最大でプレート約1.7秒／ホール約3.2秒まで届く写像。
+            // 長くするほどウェットが膨らむ分は wetScale で相殺し、音量はほぼ一定に保つ。
+            const float fb = juce::jlimit (0.05f, 0.90f, (0.35f + decay * 0.58f) * typeDecay[rtype]);
+            const float wetScale = std::sqrt (juce::jmax (0.05f, 1.0f - fb * fb) / (1.0f - 0.574f * 0.574f));
             for (int i = 0; i < num; ++i)
             {
                 float wetCh[2], dryCh[2];
@@ -500,12 +504,11 @@ public:
                         const int pos = slot.combPos[ch][c] % len;
                         const float out = buf[(size_t) pos];
                         slot.combLp[ch][c] = out * (1.0f - dampEff * 0.75f) + slot.combLp[ch][c] * dampEff * 0.75f;
-                        buf[(size_t) pos] = inDiff * 0.7f + slot.combLp[ch][c]
-                            * juce::jlimit (0.05f, 0.88f, decay * 0.82f * typeDecay[rtype]);
+                        buf[(size_t) pos] = inDiff * 0.7f + slot.combLp[ch][c] * fb;
                         slot.combPos[ch][c] = (pos + 1) % len;
                         wet += out;
                     }
-                    wet *= 0.125f;
+                    wet *= 0.125f * wetScale;
                     for (int a = 2; a < 4; ++a)
                     {
                         auto& buf = slot.apBuf[ch][a];
@@ -1570,7 +1573,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.10.4"; }
+    const juce::String getApplicationVersion() override { return "0.10.5"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
