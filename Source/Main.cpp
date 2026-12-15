@@ -1547,7 +1547,7 @@ private:
             struct EqWin : public juce::DocumentWindow
             {
                 explicit EqWin (PluginSlot& sl)
-                    : DocumentWindow (sl.displayName(), juce::Colours::darkgrey, DocumentWindow::closeButton)
+                    : DocumentWindow (sl.displayName() + " v" + juce::JUCEApplication::getInstance()->getApplicationVersion(), juce::Colours::darkgrey, DocumentWindow::closeButton)
                 {
                     setUsingNativeTitleBar (true);
                     setContentOwned (new EqContent (sl), true);
@@ -1745,7 +1745,7 @@ private:
         struct Win : public juce::DocumentWindow
         {
             explicit Win (PluginSlot& sl)
-                : DocumentWindow (sl.displayName(), juce::Colours::darkgrey, DocumentWindow::closeButton)
+                : DocumentWindow (sl.displayName() + " v" + juce::JUCEApplication::getInstance()->getApplicationVersion(), juce::Colours::darkgrey, DocumentWindow::closeButton)
             {
                 setUsingNativeTitleBar (true);
                 setContentOwned (new Content (sl), true);
@@ -1955,10 +1955,11 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.18.0"; }
+    const juce::String getApplicationVersion() override { return "0.18.1"; }
     void initialise (const juce::String&) override
     {
-        mainWindow.reset (new MainWindow (getApplicationName()));
+        // タイトルにバージョンを出す（古いexeを起動していないか一目で分かるように）
+        mainWindow.reset (new MainWindow (getApplicationName() + " v" + getApplicationVersion()));
     }
     void shutdown() override { mainWindow = nullptr; }
 
