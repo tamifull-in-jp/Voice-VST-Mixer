@@ -43,6 +43,7 @@ struct PluginSlot
     std::vector<float> apBuf[2][4];
     int apPos[2][4] = {};
     float lfoPhase = 0.0f;
+    float wetLp[2] = {};
     juce::String displayName() const
     { return kind == SlotKind::vst && plugin != nullptr ? plugin->getName() : builtinName; }
     int latencySamples() const
@@ -407,17 +408,18 @@ public:
             const bool pingpong = p (4) > 0.5f;
             const float width = juce::jlimit (0.0f, 1.0f, p (5) / 100.0f);
             const int dtype = juce::jlimit (0, 2, (int) std::round (p (8))); // 0デジタル 1アナログ 2モジュレーション
-            const float intensity = juce::jlimit (0.0f, 1.0f, p (9) / 100.0f);
+            const float intensityRaw = juce::jlimit (0.0f, 1.0f, p (9) / 100.0f);
+            const float intensity = std::sqrt (intensityRaw);
             for (int i = 0; i < num; ++i)
             {
-                slot.lfoPhase += 0.8f / (float) sr;
+                slot.lfoPhase += (0.6f + intensity * 1.4f) / (float) sr;
                 if (slot.lfoPhase > 1.0f) slot.lfoPhase -= 1.0f;
                 const float lfo = std::sin (slot.lfoPhase * 2.0f * juce::MathConstants<float>::pi);
                 float wetCh[2], dryCh[2];
                 for (int ch = 0; ch < 2; ++ch)
                 {
                     auto& buf = slot.delayBuf[ch];
-                    const float modSamples = dtype == 2 ? lfo * intensity * 0.004f * (float) sr : 0.0f;
+                    const float modSamples = dtype == 2 ? lfo * (0.002f + intensity * 0.012f) * (float) sr : 0.0f;
                     const float readF = (float) slot.delayPos - (float) d + modSamples;
                     const int r0 = ((int) std::floor (readF) % maxDelay + maxDelay) % maxDelay;
                     const int r1 = (r0 + 1) % maxDelay;
@@ -471,7 +473,7 @@ public:
                         slot.apBuf[ch][a].assign ((size_t) apLen[ch][a], 0.0f);
                 }
             }
-            const float dampEff = juce::jlimit (0.0f, 1.0f, damp * 0.7f + typeDamp[rtype] * 0.3f);
+            const float dampEff = juce::jlimit (0.0f, 1.0f, 0.35f + damp * 0.55f + typeDamp[rtype] * 0.2f);
             for (int i = 0; i < num; ++i)
             {
                 float wetCh[2], dryCh[2];
@@ -498,7 +500,7 @@ public:
                         const int len = apLen[ch][a];
                         const int pos = slot.apPos[ch][a] % len;
                         const float bufOut = buf[(size_t) pos];
-                        const float y = -wet + bufOut;
+                        const float y = -0.5f * wet + bufOut;
                         buf[(size_t) pos] = wet + bufOut * 0.5f;
                         slot.apPos[ch][a] = (pos + 1) % len;
                         wet = y;
@@ -507,8 +509,11 @@ public:
                 }
                 for (int ch = 0; ch < 2; ++ch)
                 {
-                    const float wetOut = wetCh[ch] * width + wetCh[1 - ch] * (1.0f - width) * 0.5f;
-                    view.setSample (ch, i, dryCh[ch] * (1.0f - mix * 0.4f) + wetOut * mix * 1.4f);
+                    const float wetRaw = wetCh[ch] * width + wetCh[1 - ch] * (1.0f - width) * 0.5f;
+                    // ウェットは高音を落として丸くする（刺すほど丸くなる）
+                    const float lpCoeff = 0.25f + damp * 0.45f;
+                    slot.wetLp[ch] = wetRaw * (1.0f - lpCoeff) + slot.wetLp[ch] * lpCoeff;
+                    view.setSample (ch, i, dryCh[ch] * (1.0f - mix * 0.5f) + slot.wetLp[ch] * mix * 1.6f);
                 }
             }
             return;
@@ -902,7 +907,7 @@ private:
             if (slot->kind == SlotKind::noise) slot->params[0].store (60.0f);
             if (slot->kind == SlotKind::deesser) { slot->params[0].store (50.0f); slot->params[1].store (6500.0f); }
             if (slot->kind == SlotKind::reverb) { slot->params[0].store (25.0f); slot->params[1].store (70.0f); slot->params[3].store (100.0f); slot->params[4].store (40.0f); slot->params[5].store (100.0f); }
-            if (slot->kind == SlotKind::delay) { slot->params[0].store (375.0f); slot->params[1].store (35.0f); slot->params[2].store (25.0f); slot->params[3].store (30.0f); slot->params[5].store (100.0f); }
+            if (slot->kind == SlotKind::delay) { slot->params[0].store (375.0f); slot->params[1].store (35.0f); slot->params[2].store (25.0f); slot->params[3].store (30.0f); slot->params[5].store (100.0f); slot->params[9].store (50.0f); }
             if (slot->kind == SlotKind::eq)
             {
                 const float f[10] = { 80,62,125,250,500,1000,2000,4000,8000,16000 };
@@ -1202,6 +1207,7 @@ private:
             PluginSlot& slot;
             std::vector<std::unique_ptr<juce::Slider>> sliders;
             std::vector<std::unique_ptr<juce::Label>> labels;
+            std::vector<int> sliderParams;
             explicit Content (PluginSlot& sl) : slot (sl)
             {
                 auto add = [this] (int idx, const char* name, double lo, double hi, const char* suffix)
@@ -1215,7 +1221,7 @@ private:
                     sld->setTextValueSuffix (suffix);
                     sld->onValueChange = [this, idx, s = sld.get()]
                     { slot.params[(size_t) idx].store ((float) s->getValue()); };
-                    addAndMakeVisible (*sld); sliders.push_back (std::move (sld));
+                    addAndMakeVisible (*sld); sliders.push_back (std::move (sld)); sliderParams.push_back (idx);
                 };
                 switch (slot.kind)
                 {
@@ -1298,11 +1304,19 @@ private:
                           slot.params[4].store (45); slot.params[5].store (100); slot.params[6].store (1); }
                         else
                         { slot.params[0].store (375); slot.params[1].store (30); slot.params[2].store (22);
-                          slot.params[3].store (40); slot.params[4].store (1); slot.params[5].store (100); }
+                          slot.params[3].store (40); slot.params[4].store (1); slot.params[5].store (100); slot.params[9].store (50); }
+                        syncSliders();
                     };
                     addAndMakeVisible (simpleButton);
                 }
                 setSize (520, 120 + (int) sliders.size() * 34);
+            }
+            void syncSliders()
+            {
+                for (size_t i = 0; i < sliders.size() && i < sliderParams.size(); ++i)
+                    sliders[i]->setValue (slot.params[(size_t) sliderParams[i]].load(), juce::dontSendNotification);
+                if (slot.kind == SlotKind::reverb) typeBox.setSelectedId ((int) slot.params[6].load() + 1, juce::dontSendNotification);
+                if (slot.kind == SlotKind::delay) typeBox.setSelectedId ((int) slot.params[8].load() + 1, juce::dontSendNotification);
             }
             void applyDivision()
             {
@@ -1311,7 +1325,7 @@ private:
                 const float mult[5] = { 1, 1.0f, 0.75f, 0.5f, 0.25f };
                 const int id = juce::jlimit (1, 4, divisionBox.getSelectedId());
                 slot.params[0].store (beat * mult[id]);
-                if (! sliders.empty()) sliders[0]->setValue (slot.params[0].load(), juce::dontSendNotification);
+                syncSliders();
             }
             juce::TextButton tapButton, simpleButton;
             juce::ComboBox divisionBox, typeBox;
@@ -1544,7 +1558,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.10.0"; }
+    const juce::String getApplicationVersion() override { return "0.10.2"; }
     void initialise (const juce::String&) override
     {
         mainWindow.reset (new MainWindow (getApplicationName()));
