@@ -194,6 +194,19 @@ static const QuickColourPreset quickColourPresets[] = {
     { "黄", 0xffd9b62a },           { "緑", 0xff3fae5a },     { "水色", 0xff2ab7ca },
     { "紫", 0xff8b5cf6 },           { "ピンク", 0xffd65a9e }, { "グレー", 0xff8a94a6 },
 };
+// 標準FX一覧（追加メニュー・保存復元の共通定義）
+static const char* builtinFxNames[19] = {
+    "標準: ゲイン", "標準: ゲート", "標準: EQ", "標準: コンプ", "標準: リミッター",
+    "標準: ノイズ抑制", "標準: ディエッサー", "標準: リバーブ", "標準: ディレイ",
+    "標準: サチュレーション", "標準: 電話ボイス", "標準: エキスパンダー",
+    "標準: BEEP音", "標準: pitch変更", "標準: 破裂音・息の抑制", "標準: モノ化・位相",
+    "標準: コーラス", "標準: ロボットボイス", "標準: トレモロ" };
+static const SlotKind builtinFxKinds[19] = {
+    SlotKind::gain, SlotKind::gate, SlotKind::eq, SlotKind::comp, SlotKind::limiter,
+    SlotKind::noise, SlotKind::deesser, SlotKind::reverb, SlotKind::delay,
+    SlotKind::saturation, SlotKind::telephone, SlotKind::expander,
+    SlotKind::beep, SlotKind::pitch, SlotKind::popguard, SlotKind::monoPhase,
+    SlotKind::chorus, SlotKind::robot, SlotKind::tremolo };
 // 2チャンネル化(v0.24): チャンネルごとのFXチェーンとストリップ部品。
 // 音声スレッドはatomicの値だけを読む（スライダー等UI部品には触らない）。
 // 別デバイス入力(v0.26): 入力専用デバイスのコールバックでリングバッファへ書き、
@@ -333,6 +346,10 @@ struct ChannelStrip
     juce::TextEditor nameEditor;
     juce::ComboBox deviceBox;
     juce::Label deviceLabel;
+    juce::ComboBox typeBox;   // audio type（WASAPI/ASIO等）。デバイス一覧と分ける(v0.27)
+    juce::Label typeLabel;
+    juce::TextButton gearButton { juce::String::fromUTF8 ("⚙ 設定") };
+    juce::String desiredType, desiredName; // 選択意図（保存復元・再列挙で使う。desiredName空=メインと同じ）
     juce::TextButton deviceRefreshButton { juce::String::fromUTF8 ("更新") };
     juce::ComboBox inputBox;
     juce::Slider inGainSlider, streamSlider, talkbackSlider, panSlider;
@@ -440,6 +457,42 @@ public:
         soloStatusLabel.setJustificationType (juce::Justification::centredLeft);
         soloStatusLabel.setFont (juce::FontOptions (14.0f, juce::Font::bold));
         addAndMakeVisible (soloStatusLabel);
+        // プロファイル(v0.27): 名前付き保存・切替・削除
+        profileLabel.setText (juce::String::fromUTF8 ("プロファイル"), juce::dontSendNotification);
+        addAndMakeVisible (profileLabel);
+        profileBox.setTextWhenNothingSelected (juce::String::fromUTF8 ("（未選択）"));
+        profileBox.onChange = [this]
+        { profileNameEditor.setText (profileBox.getText(), false); };
+        addAndMakeVisible (profileBox);
+        profileNameEditor.setTextToShowWhenEmpty (juce::String::fromUTF8 ("名前を入力"),
+                                                  juce::Colours::grey);
+        addAndMakeVisible (profileNameEditor);
+        profileSaveButton.onClick = [this] { saveProfile(); };
+        addAndMakeVisible (profileSaveButton);
+        profileLoadButton.onClick = [this] { loadSelectedProfile(); };
+        addAndMakeVisible (profileLoadButton);
+        profileDeleteButton.onClick = [this] { deleteSelectedProfile(); };
+        addAndMakeVisible (profileDeleteButton);
+        // ダッキング(v0.27): ch1の声が入ったらch2を自動で下げる
+        duckToggle.setToggleState (false, juce::dontSendNotification);
+        duckToggle.onClick = [this]
+        { duckEnabled.store (duckToggle.getToggleState()); };
+        addAndMakeVisible (duckToggle);
+        duckAmountLabel.setText (juce::String::fromUTF8 ("下げる量"), juce::dontSendNotification);
+        addAndMakeVisible (duckAmountLabel);
+        duckAmountSlider.setRange (0.0, 24.0, 0.5);
+        duckAmountSlider.setValue (12.0, juce::dontSendNotification);
+        duckAmountSlider.setTextValueSuffix (" dB");
+        duckAmountSlider.onValueChange = [this]
+        { duckAmountDb.store ((float) duckAmountSlider.getValue()); };
+        addAndMakeVisible (duckAmountSlider);
+        duckSpeedLabel.setText (juce::String::fromUTF8 ("速さ"), juce::dontSendNotification);
+        addAndMakeVisible (duckSpeedLabel);
+        duckSpeedSlider.setRange (1.0, 10.0, 0.5);
+        duckSpeedSlider.setValue (5.0, juce::dontSendNotification);
+        duckSpeedSlider.onValueChange = [this]
+        { duckSpeed.store ((float) duckSpeedSlider.getValue()); };
+        addAndMakeVisible (duckSpeedSlider);
         // 2チャンネル分のストリップ（初期値: ch1=IN1「声マイク」/ ch2=IN2「楽器」）
         for (int c = 0; c < 2; ++c)
         {
@@ -450,10 +503,43 @@ public:
             addAndMakeVisible (ch.nameEditor);
             ch.deviceLabel.setText (juce::String::fromUTF8 ("入力デバイス"), juce::dontSendNotification);
             addAndMakeVisible (ch.deviceLabel);
-            ch.deviceBox.onChange = [this, c] { applyInputSelection (c); selectChannel (c); };
+            ch.typeLabel.setText ("audio type", juce::dontSendNotification);
+            addAndMakeVisible (ch.typeLabel);
+            ch.typeBox.onChange = [this, c]
+            {
+                auto& cc = channels[(size_t) c];
+                if (cc.typeBox.getText() == cc.desiredType && cc.desiredType.isNotEmpty())
+                    return;
+                cc.desiredType = cc.typeBox.getText();
+                bool stillThere = false;
+                for (auto& choice : inputChoices)
+                    if (choice.type == cc.desiredType && choice.name == cc.desiredName)
+                        stillThere = true;
+                if (! stillThere) cc.desiredName.clear(); // 別typeに無いデバイスはメインへ戻す
+                populateInputDevices (false);
+                applyInputSelection (c);
+                selectChannel (c);
+            };
+            addAndMakeVisible (ch.typeBox);
+            ch.deviceBox.onChange = [this, c]
+            {
+                auto& cc = channels[(size_t) c];
+                const int id = cc.deviceBox.getSelectedId();
+                if (id <= 1 || id - 2 >= (int) inputChoices.size())
+                    cc.desiredName.clear();
+                else
+                {
+                    cc.desiredType = inputChoices[(size_t) (id - 2)].type;
+                    cc.desiredName = inputChoices[(size_t) (id - 2)].name;
+                }
+                applyInputSelection (c);
+                selectChannel (c);
+            };
             addAndMakeVisible (ch.deviceBox);
-            ch.deviceRefreshButton.onClick = [this] { populateInputDevices(); };
+            ch.deviceRefreshButton.onClick = [this] { populateInputDevices (true); };
             addAndMakeVisible (ch.deviceRefreshButton);
+            ch.gearButton.onClick = [this, c] { openChannelSettings (c); };
+            addAndMakeVisible (ch.gearButton);
             ch.inputLabel.setText (juce::String::fromUTF8 ("入力"), juce::dontSendNotification);
             addAndMakeVisible (ch.inputLabel);
             ch.inputBox.addItem (juce::String::fromUTF8 ("IN1（左）"), 1);
@@ -519,13 +605,16 @@ public:
 
         setSize (1040, 880);
         setAudioChannels (2, 2);
-        populateInputDevices();
+        populateInputDevices (false);
         deviceManager.addChangeListener (this);
+        refreshProfileList();
+        loadAutosave(); // 設定の自動復元(v0.27)
         startTimerHz (15);
     }
 
     ~MainComponent() override
     {
+        saveAutosaveNow(); // 終了時にも自動保存(v0.27)
         deviceManager.removeChangeListener (this);
         for (int c = 0; c < 2; ++c) closeExternalInput (c);
         shutdownAudio();
@@ -534,42 +623,66 @@ public:
 
     // ---- 別デバイス入力(v0.26) ----
     struct InputChoice { juce::String type, name; };
-    void populateInputDevices()
+    void populateInputDevices (bool applySelections)
     {
-        // 選択中のデバイス(タイプ+名前)を覚えて、再構築後に戻す
-        juce::String keepType[2], keepName[2];
-        for (int c = 0; c < 2; ++c)
-            if (selectedChoice[c] >= 0 && selectedChoice[c] < (int) inputChoices.size())
-            { keepType[c] = inputChoices[(size_t) selectedChoice[c]].type;
-              keepName[c] = inputChoices[(size_t) selectedChoice[c]].name; }
+        // audio typeとデバイスを分けて列挙する(v0.27)。typeを混ぜると
+        // デバイス一覧が大量になるため、デバイス欄は選択中typeの分だけ出す。
         inputChoices.clear();
+        juce::StringArray typeNames;
         for (auto* type : deviceManager.getAvailableDeviceTypes())
         {
             type->scanForDevices();
+            typeNames.add (type->getTypeName());
             for (auto& name : type->getDeviceNames (true))
                 inputChoices.push_back ({ type->getTypeName(), name });
         }
+        auto* main = deviceManager.getCurrentAudioDevice();
+        const int oldChoice[2] = { selectedChoice[0], selectedChoice[1] };
         for (int c = 0; c < 2; ++c)
         {
-            auto& box = channels[(size_t) c].deviceBox;
+            auto& ch = channels[(size_t) c];
+            if (ch.desiredType.isEmpty() || ! typeNames.contains (ch.desiredType))
+                ch.desiredType = (main != nullptr && typeNames.contains (main->getTypeName()))
+                                     ? main->getTypeName()
+                                     : (typeNames.isEmpty() ? juce::String() : typeNames[0]);
+            ch.typeBox.clear (juce::dontSendNotification);
+            for (int i = 0; i < typeNames.size(); ++i)
+                ch.typeBox.addItem (typeNames[i], i + 1);
+            const int typeIdx = typeNames.indexOf (ch.desiredType);
+            if (typeIdx >= 0)
+                ch.typeBox.setSelectedId (typeIdx + 1, juce::dontSendNotification);
+            auto& box = ch.deviceBox;
             box.clear (juce::dontSendNotification);
             box.addItem (juce::String::fromUTF8 ("メインと同じ"), 1);
-            for (int i = 0; i < (int) inputChoices.size(); ++i)
-                box.addItem (inputChoices[(size_t) i].name + " ("
-                                 + inputChoices[(size_t) i].type + ")", i + 2);
             int restoreId = 1;
             selectedChoice[c] = -1;
             for (int i = 0; i < (int) inputChoices.size(); ++i)
-                if (inputChoices[(size_t) i].type == keepType[c]
-                    && inputChoices[(size_t) i].name == keepName[c]
-                    && keepName[c].isNotEmpty())
-                { restoreId = i + 2; selectedChoice[c] = i; }
-            box.setSelectedId (restoreId, juce::dontSendNotification);
-            if (keepName[c].isNotEmpty() && restoreId == 1)
-            {   // 選んでいたデバイスが消えたらメイン入力へ戻す
-                applyInputSelection (c);
-                inputStatus[c] = juce::String::fromUTF8 ("デバイスが見つからないためメイン入力に戻しました");
+            {
+                if (inputChoices[(size_t) i].type != ch.desiredType)
+                    continue; // 選択中typeのデバイスだけ
+                box.addItem (inputChoices[(size_t) i].name, i + 2);
+                if (ch.desiredName.isNotEmpty()
+                    && inputChoices[(size_t) i].name == ch.desiredName)
+                {
+                    // メインと同一なら欄は「メインと同じ」表示のまま意図だけ保持
+                    const bool sameAsMain = main != nullptr
+                        && main->getTypeName() == inputChoices[(size_t) i].type
+                        && main->getName() == inputChoices[(size_t) i].name;
+                    restoreId = sameAsMain ? 1 : i + 2;
+                    selectedChoice[c] = sameAsMain ? -1 : i;
+                }
             }
+            box.setSelectedId (restoreId, juce::dontSendNotification);
+            if (ch.desiredName.isNotEmpty() && selectedChoice[c] < 0 && restoreId == 1
+                && (main == nullptr || main->getName() != ch.desiredName
+                    || main->getTypeName() != ch.desiredType))
+                inputStatus[c] = juce::String::fromUTF8 ("選んだデバイスが見つかりません: ")
+                               + ch.desiredName
+                               + juce::String::fromUTF8 ("（メイン入力で動作中）");
+            if (applySelections
+                && (selectedChoice[c] != oldChoice[c]
+                    || (selectedChoice[c] >= 0 && feedForChannel[c].load() < 0)))
+                applyInputSelection (c); // 変化が無い時は開き直さない（音切れ防止）
         }
     }
     void closeExternalInput (int c)
@@ -686,6 +799,82 @@ public:
                 applyInputSelection (c);
                 inputStatus[c] = juce::String::fromUTF8 ("メインと同じデバイスのためメイン入力を使用");
             }
+    }
+
+    // 歯車設定窓(v0.27): audio type/入力デバイス/配信へ/トークバック/PANを集約。
+    // 部品そのものを移すので表側スライダーとの二重管理・同期ずれが無い。
+    void openChannelSettings (int c)
+    {
+        selectChannel (c);
+        auto& win = settingsWindows[(size_t) c];
+        if (win != nullptr)
+        {
+            win->setName (juce::String::fromUTF8 ("⚙ ")
+                          + channels[(size_t) c].nameEditor.getText()
+                          + juce::String::fromUTF8 (" 設定"));
+            win->setVisible (true);
+            win->toFront (true);
+            return;
+        }
+        struct SettingsContent : public juce::Component
+        {
+            MainComponent& owner;
+            int channel;
+            juce::Label note;
+            SettingsContent (MainComponent& o, int c) : owner (o), channel (c)
+            {
+                auto& ch = owner.channels[(size_t) c];
+                for (auto* comp : std::initializer_list<juce::Component*> {
+                        &ch.typeLabel, &ch.typeBox, &ch.deviceLabel, &ch.deviceBox,
+                        &ch.deviceRefreshButton, &ch.streamLabel, &ch.streamSlider,
+                        &ch.talkbackLabel, &ch.talkbackSlider, &ch.panLabel, &ch.panSlider })
+                    addAndMakeVisible (comp);
+                note.setText (juce::String::fromUTF8 (
+                    "audio typeを選ぶと、その種類の入力デバイスだけが下に出ます。\n"
+                    "配信へ=ミックスへの量／トークバック=自分の耳への量／PAN=左右の位置。"),
+                    juce::dontSendNotification);
+                addAndMakeVisible (note);
+                setSize (460, 330);
+            }
+            void resized() override
+            {
+                auto& ch = owner.channels[(size_t) channel];
+                auto area = getLocalBounds().reduced (14);
+                auto row = [&area] (juce::Label& lb, juce::Component& comp, int labelW = 110)
+                {
+                    auto r = area.removeFromTop (38);
+                    lb.setBounds (r.removeFromLeft (labelW));
+                    comp.setBounds (r);
+                };
+                row (ch.typeLabel, ch.typeBox);
+                {
+                    auto r = area.removeFromTop (38);
+                    ch.deviceLabel.setBounds (r.removeFromLeft (110));
+                    ch.deviceRefreshButton.setBounds (r.removeFromRight (56));
+                    ch.deviceBox.setBounds (r);
+                }
+                row (ch.streamLabel, ch.streamSlider);
+                row (ch.talkbackLabel, ch.talkbackSlider);
+                row (ch.panLabel, ch.panSlider);
+                note.setBounds (area.removeFromTop (64));
+            }
+        };
+        struct SettingsWindow : public juce::DocumentWindow
+        {
+            SettingsWindow (MainComponent& o, int c)
+                : DocumentWindow (juce::String::fromUTF8 ("⚙ ")
+                                      + o.channels[(size_t) c].nameEditor.getText()
+                                      + juce::String::fromUTF8 (" 設定"),
+                                  juce::Colours::darkgrey, DocumentWindow::closeButton)
+            {
+                setUsingNativeTitleBar (true);
+                setContentOwned (new SettingsContent (o, c), true);
+                centreWithSize (getWidth(), getHeight());
+                setVisible (true);
+            }
+            void closeButtonPressed() override { setVisible (false); }
+        };
+        win = std::make_unique<SettingsWindow> (*this, c);
     }
 
     // SOLO状態を表に明示する。現段階は物理出力1系統なので、
@@ -1527,6 +1716,24 @@ public:
                                             work.getMagnitude (1, 0, num)));
             if (c == spectrumChannel.load()) // スペアナは選択中チャンネル
                 spectrum.pushSamples (work.getReadPointer (0), num);
+            if (c == 0)
+            {
+                // ダッキング(v0.27): ch1(FX後・M考慮)の声量でch2の下げ量を決める。
+                // -40dB以下では下げず、-20dB以上で設定量いっぱいまで下げる。
+                const double srNow = currentSampleRate > 0 ? currentSampleRate : 48000.0;
+                const float peak = ch.muted.load() ? 0.0f : ch.meterPeak.load();
+                const float release = (float) std::exp (-(double) num / (srNow * 0.15));
+                duckEnv = juce::jmax (peak, duckEnv * release);
+                if (duckEnabled.load() && ! anySolo) // SOLO調整中は下げない
+                {
+                    const float db = juce::Decibels::gainToDecibels (duckEnv, -60.0f);
+                    const float amount = juce::jlimit (0.0f, 1.0f, (db + 40.0f) / 20.0f);
+                    duckTargetGain = juce::Decibels::decibelsToGain (
+                        -duckAmountDb.load() * amount);
+                }
+                else
+                    duckTargetGain = 1.0f;
+            }
             const float pan = ch.panValue.load() / 50.0f; // -1..1
             const float panL = std::sqrt (juce::jlimit (0.0f, 1.0f, 1.0f - pan));
             const float panR = std::sqrt (juce::jlimit (0.0f, 1.0f, 1.0f + pan));
@@ -1538,9 +1745,20 @@ public:
             const float mon = (muted || monitorMutedBySolo) ? 0.0f
                 : (anySolo ? juce::jmax (1.0f, ch.talkbackGain.load())
                            : ch.talkbackGain.load());
-            const float tgtSL = (anySolo ? 0.0f : stream * panL);
-            const float tgtSR = (anySolo ? 0.0f : stream * panR);
-            const float tgtML = mon * panL, tgtMR = mon * panR;
+            float duckFactor = 1.0f;
+            if (c == 1)
+            {
+                // 速さで平滑化（下がる時は速く、戻る時はゆっくり）して段差を出さない
+                const double srNow = currentSampleRate > 0 ? currentSampleRate : 48000.0;
+                const float speed = juce::jlimit (1.0f, 10.0f, duckSpeed.load());
+                const double timeMs = (duckTargetGain < duckGainState ? 200.0 : 800.0) / speed;
+                const float coeff = (float) std::exp (-(double) num / (srNow * timeMs / 1000.0));
+                duckGainState = coeff * duckGainState + (1.0f - coeff) * duckTargetGain;
+                duckFactor = duckGainState;
+            }
+            const float tgtSL = (anySolo ? 0.0f : stream * panL) * duckFactor;
+            const float tgtSR = (anySolo ? 0.0f : stream * panR) * duckFactor;
+            const float tgtML = mon * panL * duckFactor, tgtMR = mon * panR * duckFactor;
             for (int i = 0; i < num; ++i)
             {
                 const float t = num > 1 ? (float) i / (float) (num - 1) : 1.0f;
@@ -1593,8 +1811,24 @@ public:
             padButton.setBounds (bar.removeFromLeft (110));
             soloStatusLabel.setBounds (bar);
         }
+        {
+            // プロファイル＋ダッキングの行(v0.27)
+            auto bar = area.removeFromTop (36);
+            profileLabel.setBounds (bar.removeFromLeft (76));
+            profileBox.setBounds (bar.removeFromLeft (140));
+            profileNameEditor.setBounds (bar.removeFromLeft (120));
+            profileSaveButton.setBounds (bar.removeFromLeft (52));
+            profileLoadButton.setBounds (bar.removeFromLeft (52));
+            profileDeleteButton.setBounds (bar.removeFromLeft (52));
+            duckToggle.setBounds (bar.removeFromLeft (104));
+            duckAmountLabel.setBounds (bar.removeFromLeft (62));
+            duckAmountSlider.setBounds (bar.removeFromLeft (130));
+            duckSpeedLabel.setBounds (bar.removeFromLeft (36));
+            duckSpeedSlider.setBounds (bar);
+        }
         // ストリップ2本: 横表示=左右並び / 縦表示=上下並び。クイックボタンは右側
-        const int stripsH = verticalLayout ? 584 : 294;
+        // 表はシンプルに保つ(v0.27): デバイス/配信へ/トークバック/PANは歯車設定窓へ
+        const int stripsH = verticalLayout ? 320 : 168;
         auto topArea = area.removeFromTop (juce::jmin (stripsH, area.getHeight() - 120));
         auto stripsArea = topArea.removeFromLeft (verticalLayout ? 560 : 700);
         mainQuickBounds = topArea;
@@ -1611,27 +1845,26 @@ public:
                 ch.inputLabel.setBounds (r.removeFromLeft (36));
                 ch.inputBox.setBounds (r);
             }
-            {
-                auto r = strip.removeFromTop (32);
-                ch.deviceLabel.setBounds (r.removeFromLeft (84));
-                ch.deviceRefreshButton.setBounds (r.removeFromRight (44));
-                ch.deviceBox.setBounds (r);
-            }
             auto row = [&strip] (juce::Label& lb, juce::Slider& sl)
             {
                 auto r = strip.removeFromTop (32);
                 lb.setBounds (r.removeFromLeft (96)); sl.setBounds (r);
             };
             row (ch.inGainLabel, ch.inGainSlider);
-            row (ch.streamLabel, ch.streamSlider);
-            row (ch.talkbackLabel, ch.talkbackSlider);
-            row (ch.panLabel, ch.panSlider);
             {
                 auto r = strip.removeFromTop (38);
                 ch.muteButton.setBounds (r.removeFromLeft (64));
                 ch.soloButton.setBounds (r.removeFromLeft (84));
                 ch.fxButton.setBounds (r.removeFromLeft (84));
+                ch.gearButton.setBounds (r.removeFromLeft (84));
             }
+            // 歯車設定窓へ移す部品は表では隠す（窓を開くとそちらへ移る）
+            for (auto* comp : std::initializer_list<juce::Component*> {
+                    &ch.typeLabel, &ch.typeBox, &ch.deviceLabel, &ch.deviceBox,
+                    &ch.deviceRefreshButton, &ch.streamLabel, &ch.streamSlider,
+                    &ch.talkbackLabel, &ch.talkbackSlider, &ch.panLabel, &ch.panSlider })
+                if (comp->getParentComponent() == this)
+                    comp->setBounds ({});
             ch.meterBounds = strip.removeFromTop (26);
         }
         // FX+窓へ移す部品は表では隠す
@@ -1804,6 +2037,381 @@ private:
             .getChildFile ("LatencyProbe").getChildFile ("plugins.xml");
     }
 
+    // ===== 設定の自動保存・復元／プロファイル(v0.27) =====
+    // 保存先: ユーザーAppData/LatencyProbe/settings.xml（自動保存）
+    //         同/profiles/<名前>.xml（名前付きプロファイル）
+    // FX構成・標準FXパラメータ・VST(説明+状態)・クイックボタン・PAD・
+    // ダッキング・メイン/各ch入力デバイスまで保存する。
+    juce::File settingsDir() const
+    {
+        return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+            .getChildFile ("LatencyProbe");
+    }
+    juce::File autosaveFile() const { return settingsDir().getChildFile ("settings.xml"); }
+    juce::File profilesDir() const { return settingsDir().getChildFile ("profiles"); }
+    juce::File profileFile (const juce::String& name) const
+    {
+        auto legal = name.replaceCharacters ("/\\:*?\"<>|", "_________").trim();
+        if (legal.isEmpty()) legal = juce::String::fromUTF8 ("プロファイル");
+        return profilesDir().getChildFile (legal + ".xml");
+    }
+
+    std::unique_ptr<juce::XmlElement> createStateXml()
+    {
+        auto root = std::make_unique<juce::XmlElement> ("LatencyProbeState");
+        root->setAttribute ("version", 1);
+        root->setAttribute ("profile", currentProfileName);
+        root->setAttribute ("verticalLayout", verticalLayout);
+        root->setAttribute ("padColumns", padColumns);
+        root->setAttribute ("padRows", padRows);
+        root->setAttribute ("padAlwaysOnTop", padAlwaysOnTop);
+        auto* duck = root->createNewChildElement ("ducking");
+        duck->setAttribute ("enabled", duckEnabled.load());
+        duck->setAttribute ("amountDb", (double) duckAmountDb.load());
+        duck->setAttribute ("speed", (double) duckSpeed.load());
+        auto* mainDev = root->createNewChildElement ("mainDevice");
+        const auto setup = deviceManager.getAudioDeviceSetup();
+        mainDev->setAttribute ("type", deviceManager.getCurrentAudioDeviceType());
+        mainDev->setAttribute ("input", setup.inputDeviceName);
+        mainDev->setAttribute ("output", setup.outputDeviceName);
+        mainDev->setAttribute ("sampleRate", setup.sampleRate);
+        mainDev->setAttribute ("bufferSize", setup.bufferSize);
+        for (int c = 0; c < 2; ++c)
+        {
+            auto& ch = channels[(size_t) c];
+            auto* cel = root->createNewChildElement ("channel");
+            cel->setAttribute ("index", c);
+            cel->setAttribute ("name", ch.nameEditor.getText());
+            cel->setAttribute ("inputSource", ch.inputSource.load());
+            cel->setAttribute ("inGainDb", (double) ch.inGainDb.load());
+            cel->setAttribute ("streamGain", (double) ch.streamGain.load());
+            cel->setAttribute ("talkbackGain", (double) ch.talkbackGain.load());
+            cel->setAttribute ("pan", (double) ch.panValue.load());
+            cel->setAttribute ("muted", ch.muted.load());
+            cel->setAttribute ("solo", ch.solo.load());
+            cel->setAttribute ("deviceType", ch.desiredType);
+            cel->setAttribute ("deviceName", ch.desiredName);
+            for (auto& slot : ch.chain)
+            {
+                auto* fel = cel->createNewChildElement ("fx");
+                fel->setAttribute ("kind", (int) slot->kind);
+                fel->setAttribute ("name", slot->displayName());
+                fel->setAttribute ("bypassed", slot->bypassed.load());
+                fel->setAttribute ("momentary", slot->momentary.load());
+                if (slot->kind == SlotKind::vst && slot->plugin != nullptr)
+                {
+                    if (auto descXml = slot->plugin->getPluginDescription().createXml())
+                        fel->addChildElement (descXml.release());
+                    juce::MemoryBlock state;
+                    slot->plugin->getStateInformation (state);
+                    fel->setAttribute ("state", state.toBase64Encoding());
+                }
+                else
+                {
+                    juce::StringArray vals;
+                    for (auto& prm : slot->params)
+                        vals.add (juce::String (prm.load(), 6));
+                    fel->setAttribute ("params", vals.joinIntoString (","));
+                }
+            }
+        }
+        for (auto& def : quickButtons)
+        {
+            auto* qel = root->createNewChildElement ("quick");
+            qel->setAttribute ("name", def.name);
+            qel->setAttribute ("colour", (int) def.colourArgb);
+            qel->setAttribute ("empty", def.empty);
+            juce::StringArray refs; // 対象は「ch:位置」で保存（IDは起動ごとに変わるため）
+            for (int id : def.targetIds)
+                for (int c = 0; c < 2; ++c)
+                    for (int i = 0; i < (int) channels[(size_t) c].chain.size(); ++i)
+                        if (channels[(size_t) c].chain[(size_t) i]->id == id)
+                            refs.add (juce::String (c) + ":" + juce::String (i));
+            qel->setAttribute ("targets", refs.joinIntoString (","));
+        }
+        return root;
+    }
+
+    // 戻り値: 復元できなかったFXの数（VSTが見つからない等）
+    int applyStateXml (const juce::XmlElement& root)
+    {
+        loadingState = true;
+        int failures = 0;
+        quickEditWindow.reset(); // 対象が入れ替わるため編集窓は閉じる
+        pressedQuickIndex = -1; dragQuickIndex = -1; momentarySlotId = -1;
+        std::vector<int> loadedIdByPos[2]; // 元の位置→復元後スロットID（失敗は-1）
+        currentProfileName = root.getStringAttribute ("profile");
+        verticalLayout = root.getBoolAttribute ("verticalLayout", false);
+        layoutButton.setToggleState (verticalLayout, juce::dontSendNotification);
+        layoutButton.setButtonText (verticalLayout
+            ? juce::String::fromUTF8 ("縦表示（クリックで横）")
+            : juce::String::fromUTF8 ("横表示（クリックで縦）"));
+        padColumns = juce::jlimit (1, 8, root.getIntAttribute ("padColumns", 3));
+        padRows = juce::jlimit (1, 8, root.getIntAttribute ("padRows", 2));
+        setPadAlwaysOnTop (root.getBoolAttribute ("padAlwaysOnTop", false));
+        if (auto* duck = root.getChildByName ("ducking"))
+        {
+            duckEnabled.store (duck->getBoolAttribute ("enabled", false));
+            duckToggle.setToggleState (duckEnabled.load(), juce::dontSendNotification);
+            duckAmountDb.store ((float) duck->getDoubleAttribute ("amountDb", 12.0));
+            duckAmountSlider.setValue (duckAmountDb.load(), juce::dontSendNotification);
+            duckSpeed.store ((float) duck->getDoubleAttribute ("speed", 5.0));
+            duckSpeedSlider.setValue (duckSpeed.load(), juce::dontSendNotification);
+        }
+        // メインデバイスを先に戻す（各chの「メインと同じ」判定を正しくするため）
+        if (auto* mainDev = root.getChildByName ("mainDevice"))
+        {
+            const auto type = mainDev->getStringAttribute ("type");
+            if (type.isNotEmpty() && type != deviceManager.getCurrentAudioDeviceType())
+                deviceManager.setCurrentAudioDeviceType (type, true);
+            auto setup = deviceManager.getAudioDeviceSetup();
+            const auto inName = mainDev->getStringAttribute ("input");
+            const auto outName = mainDev->getStringAttribute ("output");
+            if (inName.isNotEmpty())  setup.inputDeviceName = inName;
+            if (outName.isNotEmpty()) setup.outputDeviceName = outName;
+            const double sr = mainDev->getDoubleAttribute ("sampleRate", 0.0);
+            const int buf = mainDev->getIntAttribute ("bufferSize", 0);
+            if (sr > 0.0) setup.sampleRate = sr;
+            if (buf > 0)  setup.bufferSize = buf;
+            deviceManager.setAudioDeviceSetup (setup, true);
+        }
+        // 既存チェーンとクイックボタンを入れ替える
+        {
+            const juce::ScopedLock lock (chainLock);
+            for (auto& ch : channels) ch.chain.clear();
+        }
+        quickButtons.clear();
+        for (auto* cel : root.getChildIterator())
+        {
+            if (! cel->hasTagName ("channel")) continue;
+            const int c = cel->getIntAttribute ("index", -1);
+            if (c < 0 || c > 1) continue;
+            auto& ch = channels[(size_t) c];
+            ch.nameEditor.setText (cel->getStringAttribute ("name", ch.nameEditor.getText()), false);
+            const int src = juce::jlimit (0, 3, cel->getIntAttribute ("inputSource", c == 0 ? 0 : 1));
+            ch.inputSource.store (src);
+            ch.inputBox.setSelectedId (src + 1, juce::dontSendNotification);
+            auto setSlider = [] (juce::Slider& sl, std::atomic<float>& target, double v)
+            {
+                sl.setValue (v, juce::dontSendNotification);
+                target.store ((float) sl.getValue());
+            };
+            setSlider (ch.inGainSlider, ch.inGainDb, cel->getDoubleAttribute ("inGainDb", 0.0));
+            setSlider (ch.streamSlider, ch.streamGain, cel->getDoubleAttribute ("streamGain", 1.0));
+            setSlider (ch.talkbackSlider, ch.talkbackGain, cel->getDoubleAttribute ("talkbackGain", 0.0));
+            setSlider (ch.panSlider, ch.panValue, cel->getDoubleAttribute ("pan", 0.0));
+            ch.muted.store (cel->getBoolAttribute ("muted", false));
+            ch.muteButton.setToggleState (ch.muted.load(), juce::dontSendNotification);
+            ch.muteButton.setColour (juce::TextButton::buttonOnColourId, juce::Colours::red);
+            ch.solo.store (cel->getBoolAttribute ("solo", false));
+            ch.soloButton.setToggleState (ch.solo.load(), juce::dontSendNotification);
+            ch.soloButton.setColour (juce::TextButton::buttonOnColourId, juce::Colours::orange);
+            ch.desiredType = cel->getStringAttribute ("deviceType");
+            ch.desiredName = cel->getStringAttribute ("deviceName");
+            std::vector<std::unique_ptr<PluginSlot>> newChain;
+            for (auto* fel : cel->getChildIterator())
+            {
+                if (! fel->hasTagName ("fx")) continue;
+                const auto kind = (SlotKind) fel->getIntAttribute ("kind", 0);
+                std::unique_ptr<PluginSlot> slot;
+                if (kind == SlotKind::vst)
+                {
+                    juce::PluginDescription desc;
+                    bool haveDesc = false;
+                    for (auto* child : fel->getChildIterator())
+                        if (desc.loadFromXml (*child)) haveDesc = true;
+                    juce::MemoryBlock state;
+                    const auto stateText = fel->getStringAttribute ("state");
+                    if (stateText.isNotEmpty())
+                        state.fromBase64Encoding (stateText);
+                    juce::String error;
+                    if (haveDesc)
+                        slot = makeVstSlot (desc, state.getSize() > 0 ? &state : nullptr, error);
+                    if (slot == nullptr)
+                    {   // 見つからないVSTは飛ばして数える（黙って消さない）
+                        ++failures;
+                        loadedIdByPos[c].push_back (-1);
+                        continue;
+                    }
+                }
+                else
+                {
+                    slot = makeBuiltinSlot (kind, fel->getStringAttribute ("name"));
+                    juce::StringArray vals;
+                    vals.addTokens (fel->getStringAttribute ("params"), ",", "");
+                    for (int i = 0; i < juce::jmin (40, vals.size()); ++i)
+                        slot->params[(size_t) i].store (vals[i].getFloatValue());
+                }
+                slot->id = nextSlotId++;
+                loadedIdByPos[c].push_back (slot->id);
+                slot->momentary.store (fel->getBoolAttribute ("momentary", false));
+                slot->setBypassed (fel->getBoolAttribute ("bypassed", false));
+                newChain.push_back (std::move (slot));
+            }
+            const juce::ScopedLock lock (chainLock);
+            ch.chain = std::move (newChain);
+        }
+        for (auto* qel : root.getChildIterator())
+        {
+            if (! qel->hasTagName ("quick")) continue;
+            QuickButtonDef def;
+            def.name = qel->getStringAttribute ("name");
+            def.colourArgb = (juce::uint32) qel->getIntAttribute ("colour", 0);
+            def.empty = qel->getBoolAttribute ("empty", false);
+            juce::StringArray refs;
+            refs.addTokens (qel->getStringAttribute ("targets"), ",", "");
+            for (auto& ref : refs)
+            {
+                const int c = ref.upToFirstOccurrenceOf (":", false, false).getIntValue();
+                const int pos = ref.fromFirstOccurrenceOf (":", false, false).getIntValue();
+                if (c >= 0 && c < 2 && pos >= 0
+                    && pos < (int) loadedIdByPos[c].size()
+                    && loadedIdByPos[c][(size_t) pos] >= 0)
+                    def.targetIds.push_back (loadedIdByPos[c][(size_t) pos]);
+            }
+            quickButtons.push_back (std::move (def));
+        }
+        populateInputDevices (false);
+        for (int c = 0; c < 2; ++c) applyInputSelection (c);
+        updateSoloStatus();
+        chainList.updateContent();
+        refreshQuick();
+        resized();
+        repaint();
+        lastAutosavedText.clear(); // 次の自動保存でこの状態を書き込む
+        loadingState = false;
+        return failures;
+    }
+
+    bool writeStateToFile (const juce::File& file)
+    {
+        file.getParentDirectory().createDirectory();
+        auto xml = createStateXml();
+        return xml->writeTo (file);
+    }
+    void saveAutosaveNow()
+    {
+        if (loadingState) return;
+        auto xml = createStateXml();
+        const auto text = xml->toString();
+        if (text == lastAutosavedText) return;
+        autosaveFile().getParentDirectory().createDirectory();
+        if (xml->writeTo (autosaveFile()))
+            lastAutosavedText = text;
+    }
+    void loadAutosave()
+    {
+        auto file = autosaveFile();
+        if (! file.existsAsFile()) return;
+        if (auto xml = juce::XmlDocument::parse (file))
+        {
+            const int failures = applyStateXml (*xml);
+            if (currentProfileName.isNotEmpty())
+            {
+                profileNameEditor.setText (currentProfileName, false);
+                for (int i = 0; i < profileBox.getNumItems(); ++i)
+                    if (profileBox.getItemText (i) == currentProfileName)
+                        profileBox.setSelectedItemIndex (i, juce::dontSendNotification);
+            }
+            statusLabel.setText (juce::String::fromUTF8 ("前回の設定を復元しました")
+                                     + (failures > 0
+                                            ? juce::String::fromUTF8 ("（復元できないVSTが")
+                                                  + juce::String (failures)
+                                                  + juce::String::fromUTF8 ("個ありました）")
+                                            : juce::String()),
+                                 juce::dontSendNotification);
+            if (failures > 0)
+                soloStatusLabel.setText (juce::String::fromUTF8 ("⚠ 復元できないVSTが")
+                                             + juce::String (failures)
+                                             + juce::String::fromUTF8 ("個ありました（スキャンや再追加を確認）"),
+                                         juce::dontSendNotification);
+        }
+    }
+    void refreshProfileList()
+    {
+        const auto keep = currentProfileName;
+        profileBox.clear (juce::dontSendNotification);
+        auto files = profilesDir().findChildFiles (juce::File::findFiles, false, "*.xml");
+        juce::StringArray names;
+        for (auto& f : files) names.add (f.getFileNameWithoutExtension());
+        names.sort (true);
+        for (int i = 0; i < names.size(); ++i)
+        {
+            profileBox.addItem (names[i], i + 1);
+            if (names[i] == keep)
+                profileBox.setSelectedItemIndex (i, juce::dontSendNotification);
+        }
+    }
+    void saveProfile()
+    {
+        auto name = profileNameEditor.getText().trim();
+        if (name.isEmpty()) name = profileBox.getText().trim();
+        if (name.isEmpty())
+        {
+            soloStatusLabel.setText (juce::String::fromUTF8 ("プロファイル名を入力してから保存してください"),
+                                     juce::dontSendNotification);
+            return;
+        }
+        name = profileFile (name).getFileNameWithoutExtension(); // 使えない文字は置換後の名前で統一
+        currentProfileName = name;
+        if (writeStateToFile (profileFile (name)))
+        {
+            refreshProfileList();
+            profileNameEditor.setText (name, false);
+            statusLabel.setText (juce::String::fromUTF8 ("プロファイル保存: ") + name,
+                                 juce::dontSendNotification);
+            saveAutosaveNow();
+        }
+    }
+    void loadSelectedProfile()
+    {
+        auto name = profileBox.getText().trim();
+        if (name.isEmpty()) name = profileNameEditor.getText().trim();
+        auto file = profileFile (name);
+        if (name.isEmpty() || ! file.existsAsFile())
+        {
+            soloStatusLabel.setText (juce::String::fromUTF8 ("切り替えるプロファイルを選んでください"),
+                                     juce::dontSendNotification);
+            return;
+        }
+        if (auto xml = juce::XmlDocument::parse (file))
+        {
+            const int failures = applyStateXml (*xml);
+            currentProfileName = name;
+            profileNameEditor.setText (name, false);
+            refreshProfileList();
+            statusLabel.setText (juce::String::fromUTF8 ("プロファイル切替: ") + name
+                                     + (failures > 0
+                                            ? juce::String::fromUTF8 ("（復元できないVSTが")
+                                                  + juce::String (failures)
+                                                  + juce::String::fromUTF8 ("個）")
+                                            : juce::String()),
+                                 juce::dontSendNotification);
+            if (failures > 0)
+                soloStatusLabel.setText (juce::String::fromUTF8 ("⚠ 復元できないVSTが")
+                                             + juce::String (failures)
+                                             + juce::String::fromUTF8 ("個ありました"),
+                                         juce::dontSendNotification);
+            saveAutosaveNow();
+        }
+    }
+    void deleteSelectedProfile()
+    {
+        auto name = profileBox.getText().trim();
+        if (name.isEmpty()) name = profileNameEditor.getText().trim();
+        auto file = profileFile (name);
+        if (name.isEmpty() || ! file.existsAsFile())
+            return;
+        file.deleteFile();
+        if (currentProfileName == name) currentProfileName.clear();
+        profileNameEditor.clear();
+        refreshProfileList();
+        statusLabel.setText (juce::String::fromUTF8 ("プロファイル削除: ") + name,
+                             juce::dontSendNotification);
+        saveAutosaveNow();
+    }
+
+
     void populatePluginBox()
     {
         pluginBox.clear();
@@ -1833,16 +2441,8 @@ private:
             }
         };
         if (cat == 1 || cat == 6)
-        {
-            const char* names[19] = { "標準: ゲイン", "標準: ゲート", "標準: EQ", "標準: コンプ", "標準: リミッター",
-                                     "標準: ノイズ抑制", "標準: ディエッサー", "標準: リバーブ", "標準: ディレイ",
-                                     "標準: サチュレーション", "標準: 電話ボイス", "標準: エキスパンダー",
-                                     "標準: BEEP音", "標準: pitch変更",
-                                     "標準: 破裂音・息の抑制", "標準: モノ化・位相",
-                                     "標準: コーラス", "標準: ロボットボイス", "標準: トレモロ" };
             for (int i = 0; i < 19; ++i)
-                pluginBox.addItem (juce::String::fromUTF8 (names[i]), 10001 + i);
-        }
+                pluginBox.addItem (juce::String::fromUTF8 (builtinFxNames[i]), 10001 + i);
         if (cat != 6)
             for (int i = 0; i < descriptions.size(); ++i)
                 if (! descriptions[i].isInstrument && matches (descriptions[i]))
@@ -1893,25 +2493,12 @@ private:
                              juce::dontSendNotification);
     }
 
-    void addSelected()
+    // 標準FXスロット生成（初期値は追加時と復元時で共通。復元時は後から上書き）
+    std::unique_ptr<PluginSlot> makeBuiltinSlot (SlotKind kind, const juce::String& name)
     {
-        const int id = pluginBox.getSelectedId();
-        if (id >= 10001 && id <= 10019)
-        {
-            auto slot = std::make_unique<PluginSlot>();
-            const SlotKind kinds[19] = { SlotKind::gain, SlotKind::gate, SlotKind::eq, SlotKind::comp, SlotKind::limiter,
-                                        SlotKind::noise, SlotKind::deesser, SlotKind::reverb, SlotKind::delay,
-                                        SlotKind::saturation, SlotKind::telephone, SlotKind::expander,
-                                        SlotKind::beep, SlotKind::pitch, SlotKind::popguard, SlotKind::monoPhase,
-                                        SlotKind::chorus, SlotKind::robot, SlotKind::tremolo };
-            const char* names[19] = { "標準: ゲイン", "標準: ゲート", "標準: EQ", "標準: コンプ", "標準: リミッター",
-                                     "標準: ノイズ抑制", "標準: ディエッサー", "標準: リバーブ", "標準: ディレイ",
-                                     "標準: サチュレーション", "標準: 電話ボイス", "標準: エキスパンダー",
-                                     "標準: BEEP音", "標準: pitch変更",
-                                     "標準: 破裂音・息の抑制", "標準: モノ化・位相",
-                                     "標準: コーラス", "標準: ロボットボイス", "標準: トレモロ" };
-            slot->kind = kinds[id - 10001];
-            slot->builtinName = juce::String::fromUTF8 (names[id - 10001]);
+        auto slot = std::make_unique<PluginSlot>();
+            slot->kind = kind;
+            slot->builtinName = name;
             for (auto& prm : slot->params) prm.store (0.0f);
             if (slot->kind == SlotKind::gate) slot->params[0].store (-50.0f);
             if (slot->kind == SlotKind::comp) { slot->params[0].store (-18.0f); slot->params[1].store (3.0f); }
@@ -1947,31 +2534,18 @@ private:
                 slot->params[31].store (0.0f); // ハイカット同上
                 slot->params[32].store (1.0f); // 傾斜 0=12 1=24 2=48 dB/oct
             }
-            slot->id = nextSlotId++;
-            {
-                const juce::ScopedLock lock (chainLock);
-                fxChain().push_back (std::move (slot));
-            }
-            chainList.updateContent();
-            chainList.selectRow ((int) fxChain().size() - 1);
-            statusLabel.setText ("[" + channels[(size_t) fxChannel].nameEditor.getText() + "] "
-                                     + juce::String::fromUTF8 (names[id - 10001])
-                                     + juce::String::fromUTF8 (" を追加（開くで調整）"),
-                                 juce::dontSendNotification);
-            return;
-        }
-        if (id <= 0 || id > descriptions.size())
-            return;
+        return slot;
+    }
+    // VSTスロット生成。stateがあればプラグイン状態も復元を試みる
+    std::unique_ptr<PluginSlot> makeVstSlot (const juce::PluginDescription& desc,
+                                             const juce::MemoryBlock* state,
+                                             juce::String& error)
+    {
         const double sr = currentSampleRate > 0 ? currentSampleRate : 48000.0;
         const int block = currentBlockSize > 0 ? currentBlockSize : 512;
-        juce::String error;
-        auto instance = formatManager.createPluginInstance (descriptions[id - 1], sr, block, error);
+        auto instance = formatManager.createPluginInstance (desc, sr, block, error);
         if (instance == nullptr)
-        {
-            statusLabel.setText (juce::String::fromUTF8 ("読み込み失敗: ") + error,
-                                 juce::dontSendNotification);
-            return;
-        }
+            return nullptr;
         // mono版プラグインで片側だけにならないよう、ステレオ入出力を要求する
         {
             auto layout = instance->getBusesLayout();
@@ -1983,10 +2557,46 @@ private:
         }
         instance->setPlayConfigDetails (2, 2, sr, block);
         instance->prepareToPlay (sr, block);
+        if (state != nullptr && state->getSize() > 0)
+            instance->setStateInformation (state->getData(), (int) state->getSize());
         auto slot = std::make_unique<PluginSlot>();
-        const juce::String name = instance->getName();
-        const int lat = instance->getLatencySamples();
         slot->plugin = std::move (instance);
+        return slot;
+    }
+
+    void addSelected()
+    {
+        const int id = pluginBox.getSelectedId();
+        if (id >= 10001 && id <= 10019)
+        {
+            auto slot = makeBuiltinSlot (builtinFxKinds[id - 10001],
+                                         juce::String::fromUTF8 (builtinFxNames[id - 10001]));
+            slot->id = nextSlotId++;
+            {
+                const juce::ScopedLock lock (chainLock);
+                fxChain().push_back (std::move (slot));
+            }
+            chainList.updateContent();
+            chainList.selectRow ((int) fxChain().size() - 1);
+            statusLabel.setText ("[" + channels[(size_t) fxChannel].nameEditor.getText() + "] "
+                                     + juce::String::fromUTF8 (builtinFxNames[id - 10001])
+                                     + juce::String::fromUTF8 (" を追加（開くで調整）"),
+                                 juce::dontSendNotification);
+            return;
+        }
+        if (id <= 0 || id > descriptions.size())
+            return;
+        juce::String error;
+        auto slot = makeVstSlot (descriptions[id - 1], nullptr, error);
+        if (slot == nullptr)
+        {
+            statusLabel.setText (juce::String::fromUTF8 ("読み込み失敗: ") + error,
+                                 juce::dontSendNotification);
+            return;
+        }
+        const double sr = currentSampleRate > 0 ? currentSampleRate : 48000.0;
+        const juce::String name = slot->plugin->getName();
+        const int lat = slot->plugin->getLatencySamples();
         slot->id = nextSlotId++;
         {
             const juce::ScopedLock lock (chainLock);
@@ -3116,6 +3726,11 @@ private:
     }
     void timerCallback() override
     {
+        if (! loadingState && ++autosaveCounter >= 75) // 約5秒ごとに自動保存(v0.27)
+        {
+            autosaveCounter = 0;
+            saveAutosaveNow();
+        }
         repaint (mainQuickBounds);
         if (padWindow != nullptr && padWindow->isVisible())
             if (auto* c = padWindow->getContentComponent()) c->repaint();
@@ -3229,6 +3844,23 @@ private:
     juce::TextButton layoutButton { juce::String::fromUTF8 ("横表示（クリックで縦）") };
     juce::TextButton padButton { juce::String::fromUTF8 ("PAD窓") };
     juce::Label soloStatusLabel;
+    juce::Label profileLabel;
+    juce::ComboBox profileBox;
+    juce::TextEditor profileNameEditor;
+    juce::TextButton profileSaveButton { juce::String::fromUTF8 ("保存") };
+    juce::TextButton profileLoadButton { juce::String::fromUTF8 ("切替") };
+    juce::TextButton profileDeleteButton { juce::String::fromUTF8 ("削除") };
+    juce::ToggleButton duckToggle { juce::String::fromUTF8 ("ダッキング") };
+    juce::Label duckAmountLabel, duckSpeedLabel;
+    juce::Slider duckAmountSlider, duckSpeedSlider;
+    std::atomic<bool> duckEnabled { false };
+    std::atomic<float> duckAmountDb { 12.0f }, duckSpeed { 5.0f };
+    float duckEnv = 0.0f, duckGainState = 1.0f, duckTargetGain = 1.0f; // 音声スレッド専用
+    std::array<std::unique_ptr<juce::DocumentWindow>, 2> settingsWindows;
+    juce::String currentProfileName;
+    bool loadingState = false;
+    int autosaveCounter = 0;
+    juce::String lastAutosavedText;
     juce::TextButton quickAddButton { juce::String::fromUTF8 ("選択を表へ") };
     std::unique_ptr<juce::DocumentWindow> fxWindow;
     std::unique_ptr<juce::DocumentWindow> padWindow;
@@ -3260,7 +3892,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.26.0"; }
+    const juce::String getApplicationVersion() override { return "0.27.0"; }
     void initialise (const juce::String&) override
     {
         // タイトルにバージョンを出す（古いexeを起動していないか一目で分かるように）
