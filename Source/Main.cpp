@@ -150,20 +150,54 @@ public:
         const bool vertical = style == juce::Slider::LinearVertical
                               || style == juce::Slider::LinearBarVertical;
         auto area = juce::Rectangle<float> ((float) x, (float) y, (float) width, (float) height);
-        const float track = 9.0f; // つまみの縁と合わせて視認性を上げる(v0.30)
-        // トラックはつまみの可動域(min..max)だけに引く(v0.29.1)。領域全体に
-        // 引くと最小値でも端に塗りが残り、-infなのに色が付いて見える。
-        const float loPos = juce::jmin (minSliderPos, maxSliderPos);
-        const float hiPos = juce::jmax (minSliderPos, maxSliderPos);
+        const float track = 12.0f; // どこまで動かせるか分かる太さにする(v0.30.2)
+        const float thumbR = juce::jmin (11.0f, (vertical ? width : height) * 0.42f);
+        // トラックは min/maxSliderPos ではなく描画領域から引く(v0.30.2)。
+        // 実機でつまみだけ見えてトラックが消えていたため、領域の端から
+        // つまみ半径分だけ内側を始点・終点として明示的に描く。
+        juce::ignoreUnused (minSliderPos, maxSliderPos);
+        const float loPos = vertical ? area.getY() + thumbR : area.getX() + thumbR;
+        const float hiPos = vertical ? area.getBottom() - thumbR : area.getRight() - thumbR;
         auto trackRect = vertical
             ? juce::Rectangle<float> (area.getCentreX() - track * 0.5f, loPos,
                                       track, juce::jmax (1.0f, hiPos - loPos))
             : juce::Rectangle<float> (loPos, area.getCentreY() - track * 0.5f,
                                       juce::jmax (1.0f, hiPos - loPos), track);
+        // 溝: 明るい下地→暗い内側→明るい縁、の順で背景から浮かせる
+        g.setColour (ui::muted.withAlpha (0.55f));
+        g.fillRoundedRectangle (trackRect.expanded (1.5f), track * 0.5f + 1.5f);
         g.setColour (ui::bgDeep);
         g.fillRoundedRectangle (trackRect, track * 0.5f);
-        g.setColour (ui::muted.withAlpha (0.85f)); // トラックの縁をはっきり出す(v0.30)
-        g.drawRoundedRectangle (trackRect.reduced (0.5f), track * 0.5f, 1.4f);
+        g.setColour (ui::muted); // トラックの縁をはっきり出す
+        g.drawRoundedRectangle (trackRect.reduced (0.5f), track * 0.5f, 2.0f);
+        // 始点・終点の目盛り（0/25/50/75/100%）。端は長く太くする
+        for (int i = 0; i <= 4; ++i)
+        {
+            const float t = (float) i / 4.0f;
+            const bool endTick = i == 0 || i == 4;
+            const float tickLen = endTick ? 9.0f : 5.0f;
+            g.setColour (endTick ? ui::text : ui::muted.withAlpha (0.8f));
+            if (vertical)
+            {
+                const float ty = hiPos - (hiPos - loPos) * t;
+                g.fillRect (juce::Rectangle<float> (trackRect.getX() - tickLen - 2.0f,
+                                                    ty - (endTick ? 1.5f : 1.0f),
+                                                    tickLen, endTick ? 3.0f : 2.0f));
+                g.fillRect (juce::Rectangle<float> (trackRect.getRight() + 2.0f,
+                                                    ty - (endTick ? 1.5f : 1.0f),
+                                                    tickLen, endTick ? 3.0f : 2.0f));
+            }
+            else
+            {
+                const float tx = loPos + (hiPos - loPos) * t;
+                g.fillRect (juce::Rectangle<float> (tx - (endTick ? 1.5f : 1.0f),
+                                                    trackRect.getY() - tickLen - 2.0f,
+                                                    endTick ? 3.0f : 2.0f, tickLen));
+                g.fillRect (juce::Rectangle<float> (tx - (endTick ? 1.5f : 1.0f),
+                                                    trackRect.getBottom() + 2.0f,
+                                                    endTick ? 3.0f : 2.0f, tickLen));
+            }
+        }
         // 値の範囲をシアン→紫グラデーションで塗る（最小側=シアン、最大側=紫）
         auto fill = trackRect;
         if (vertical)
@@ -665,61 +699,92 @@ inline std::vector<AppAudioChoice> enumerateAppAudioChoices()
     const HRESULT coHr = CoInitializeEx (nullptr, COINIT_MULTITHREADED);
     const bool needUninit = SUCCEEDED (coHr);
     IMMDeviceEnumerator* enumerator = nullptr;
-    IMMDevice* device = nullptr;
-    IAudioSessionManager2* manager = nullptr;
-    IAudioSessionEnumerator* sessions = nullptr;
     if (SUCCEEDED (CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr,
                                      CLSCTX_ALL, __uuidof (IMMDeviceEnumerator),
                                      (void**) &enumerator))
-        && SUCCEEDED (enumerator->GetDefaultAudioEndpoint (eRender, eConsole, &device))
-        && SUCCEEDED (device->Activate (__uuidof (IAudioSessionManager2), CLSCTX_ALL,
-                                        nullptr, (void**) &manager))
-        && SUCCEEDED (manager->GetSessionEnumerator (&sessions)))
+        && enumerator != nullptr)
     {
-        int count = 0;
-        sessions->GetCount (&count);
-        for (int i = 0; i < count; ++i)
+        // 既定出力だけでなく全ての再生デバイスのセッションを見る(v0.30.1)。
+        // Discord等で出力先を既定以外にしていると、既定だけでは一覧に出ない。
+        std::vector<IMMDevice*> devices;
+        IMMDeviceCollection* collection = nullptr;
+        if (SUCCEEDED (enumerator->EnumAudioEndpoints (eRender, DEVICE_STATE_ACTIVE,
+                                                       &collection))
+            && collection != nullptr)
         {
-            IAudioSessionControl* control = nullptr;
-            if (FAILED (sessions->GetSession (i, &control)) || control == nullptr)
-                continue;
-            IAudioSessionControl2* control2 = nullptr;
-            if (SUCCEEDED (control->QueryInterface (__uuidof (IAudioSessionControl2),
-                                                    (void**) &control2))
-                && control2 != nullptr)
+            UINT count = 0;
+            collection->GetCount (&count);
+            for (UINT i = 0; i < count; ++i)
             {
-                DWORD pid = 0;
-                const bool isSystem = control2->IsSystemSoundsSession() == S_OK;
-                if (! isSystem && SUCCEEDED (control2->GetProcessId (&pid)) && pid != 0
-                    && pid != (DWORD) GetCurrentProcessId())
-                {
-                    bool dup = false;
-                    for (auto& existing : result)
-                        if (existing.pid == (int) pid) dup = true;
-                    if (! dup)
-                    {
-                        juce::String exe = "PID " + juce::String ((int) pid);
-                        if (HANDLE proc = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION,
-                                                       FALSE, pid))
-                        {
-                            wchar_t path[MAX_PATH] = {};
-                            DWORD len = MAX_PATH;
-                            if (QueryFullProcessImageNameW (proc, 0, path, &len))
-                                exe = juce::File (juce::String (path)).getFileName();
-                            CloseHandle (proc);
-                        }
-                        result.push_back ({ exe, (int) pid });
-                    }
-                }
-                control2->Release();
+                IMMDevice* dev = nullptr;
+                if (SUCCEEDED (collection->Item (i, &dev)) && dev != nullptr)
+                    devices.push_back (dev);
             }
-            control->Release();
+            collection->Release();
         }
+        if (devices.empty()) // 列挙に失敗したら既定出力だけでも見る
+        {
+            IMMDevice* dev = nullptr;
+            if (SUCCEEDED (enumerator->GetDefaultAudioEndpoint (eRender, eConsole, &dev))
+                && dev != nullptr)
+                devices.push_back (dev);
+        }
+        for (auto* device : devices)
+        {
+            IAudioSessionManager2* manager = nullptr;
+            IAudioSessionEnumerator* sessions = nullptr;
+            if (SUCCEEDED (device->Activate (__uuidof (IAudioSessionManager2), CLSCTX_ALL,
+                                             nullptr, (void**) &manager))
+                && manager != nullptr
+                && SUCCEEDED (manager->GetSessionEnumerator (&sessions))
+                && sessions != nullptr)
+            {
+                int count = 0;
+                sessions->GetCount (&count);
+                for (int i = 0; i < count; ++i)
+                {
+                    IAudioSessionControl* control = nullptr;
+                    if (FAILED (sessions->GetSession (i, &control)) || control == nullptr)
+                        continue;
+                    IAudioSessionControl2* control2 = nullptr;
+                    if (SUCCEEDED (control->QueryInterface (__uuidof (IAudioSessionControl2),
+                                                            (void**) &control2))
+                        && control2 != nullptr)
+                    {
+                        DWORD pid = 0;
+                        const bool isSystem = control2->IsSystemSoundsSession() == S_OK;
+                        if (! isSystem && SUCCEEDED (control2->GetProcessId (&pid)) && pid != 0
+                            && pid != (DWORD) GetCurrentProcessId())
+                        {
+                            bool dup = false;
+                            for (auto& existing : result)
+                                if (existing.pid == (int) pid) dup = true;
+                            if (! dup)
+                            {
+                                juce::String exe = "PID " + juce::String ((int) pid);
+                                if (HANDLE proc = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION,
+                                                               FALSE, pid))
+                                {
+                                    wchar_t path[MAX_PATH] = {};
+                                    DWORD len = MAX_PATH;
+                                    if (QueryFullProcessImageNameW (proc, 0, path, &len))
+                                        exe = juce::File (juce::String (path)).getFileName();
+                                    CloseHandle (proc);
+                                }
+                                result.push_back ({ exe, (int) pid });
+                            }
+                        }
+                        control2->Release();
+                    }
+                    control->Release();
+                }
+            }
+            if (sessions != nullptr) sessions->Release();
+            if (manager != nullptr) manager->Release();
+            device->Release();
+        }
+        enumerator->Release();
     }
-    if (sessions != nullptr) sessions->Release();
-    if (manager != nullptr) manager->Release();
-    if (device != nullptr) device->Release();
-    if (enumerator != nullptr) enumerator->Release();
     if (needUninit) CoUninitialize();
     return result;
 }
@@ -729,6 +794,7 @@ class AppAudioCapture
 public:
     ~AppAudioCapture() { stop(); }
     bool isRunning() const { return running.load(); }
+    int pid() const { return currentPid; }
 
     bool start (int pid, InputFeed& feed, juce::String& error)
     {
@@ -798,7 +864,16 @@ public:
             &prop, handler, &asyncOp);
         if (SUCCEEDED (hr))
         {
-            WaitForSingleObject (handler->doneEvent, 5000);
+            if (WaitForSingleObject (handler->doneEvent, 5000) != WAIT_OBJECT_0)
+            {
+                // 完了コールバックが後から来る可能性があるため、handlerは
+                // 解放せず意図的に残す(v0.30.1。解放すると解放済みメモリを
+                // 触られて落ちる。Microsoftの注意書き通り)。
+                if (asyncOp != nullptr) asyncOp->Release();
+                error = juce::String::fromUTF8 ("アプリ音声を開けませんでした (タイムアウト)");
+                if (needUninit) CoUninitialize();
+                return false;
+            }
             hr = handler->result;
             audioClient = handler->client;
             handler->client = nullptr;
@@ -838,14 +913,18 @@ public:
             hr = audioClient->SetEventHandle (captureEvent);
         if (SUCCEEDED (hr))
             hr = audioClient->Start();
-        if (needUninit) CoUninitialize();
         if (FAILED (hr))
         {
+            if (needUninit) CoUninitialize();
             error = juce::String::fromUTF8 ("アプリ音声の開始に失敗しました (HRESULT 0x")
                   + juce::String::toHexString ((int) hr) + ")";
             releaseClient();
             return false;
         }
+        // COM初期化はstopまで保持する(v0.30.1)。先にCoUninitializeすると
+        // キャプチャスレッドが使うIAudioClientが切断される場合がある。
+        comInitOnCaller = needUninit;
+        currentPid = pid;
         feed.flushPending.store (true);
         feed.sampleRate.store (48000.0);
         feed.blockSize.store (480);
@@ -857,13 +936,14 @@ public:
 
     void stop()
     {
-        if (running.exchange (false) && thread.joinable())
-            thread.join();
-        else if (thread.joinable())
+        running.store (false);
+        if (thread.joinable())
             thread.join();
         releaseClient();
+        currentPid = 0;
         if (feedPtr != nullptr)
             feedPtr->running.store (false);
+        if (comInitOnCaller) { CoUninitialize(); comInitOnCaller = false; }
     }
 
 private:
@@ -877,26 +957,38 @@ private:
     void captureLoop()
     {
         const HRESULT coHr = CoInitializeEx (nullptr, COINIT_MULTITHREADED);
-        while (running.load())
+        bool failed = false;
+        while (running.load() && ! failed)
         {
             if (WaitForSingleObject (captureEvent, 100) != WAIT_OBJECT_0)
                 continue;
             UINT32 packet = 0;
-            while (running.load() && captureClient != nullptr
-                   && SUCCEEDED (captureClient->GetNextPacketSize (&packet))
-                   && packet > 0)
+            HRESULT hr = captureClient != nullptr
+                             ? captureClient->GetNextPacketSize (&packet) : E_FAIL;
+            if (FAILED (hr)) { failed = true; break; } // デバイス無効化等は回復しない
+            while (running.load() && packet > 0)
             {
                 BYTE* data = nullptr;
                 UINT32 frames = 0;
                 DWORD flags = 0;
-                if (FAILED (captureClient->GetBuffer (&data, &frames, &flags,
-                                                      nullptr, nullptr)))
-                    break;
-                if (feedPtr != nullptr && frames > 0)
+                hr = captureClient->GetBuffer (&data, &frames, &flags,
+                                               nullptr, nullptr);
+                if (FAILED (hr)) { failed = true; break; }
+                if (frames == 0) break; // 空パケットで回り続けない
+                if (feedPtr != nullptr)
                     feedPtr->pushInterleaved ((const float*) data, (int) frames, 2,
                                               (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0);
                 captureClient->ReleaseBuffer (frames);
+                hr = captureClient->GetNextPacketSize (&packet);
+                if (FAILED (hr)) { failed = true; break; }
             }
+        }
+        if (failed)
+        {
+            // アプリ終了等で取り込みが死んだら「停止中」表示になるよう
+            // フィードを止める(v0.30.1。無音のまま鳴っている表示にしない)。
+            if (feedPtr != nullptr) feedPtr->running.store (false);
+            running.store (false);
         }
         if (SUCCEEDED (coHr)) CoUninitialize();
     }
@@ -907,6 +999,8 @@ private:
     HANDLE captureEvent = nullptr;
     std::thread thread;
     std::atomic<bool> running { false };
+    int currentPid = 0;
+    bool comInitOnCaller = false;
 };
 #else
 inline std::vector<AppAudioChoice> enumerateAppAudioChoices() { return {}; }
@@ -914,6 +1008,7 @@ class AppAudioCapture
 {
 public:
     bool isRunning() const { return false; }
+    int pid() const { return 0; }
     bool start (int, InputFeed&, juce::String& error)
     {
         error = juce::String::fromUTF8 ("アプリ音声取り込みはWindows専用です");
@@ -1255,9 +1350,13 @@ public:
                 addAndMakeVisible (lb); addAndMakeVisible (sl);
             };
             stripSlider (ch.inGainSlider, ch.inGainLabel, "入力ゲイン", -12, 24, 0, " dB", ch.inGainDb);
-            stripSlider (ch.streamSlider, ch.streamLabel, "配信へ", 0, 1.5, 1.0, "", ch.streamGain);
-            ch.streamSlider.setTooltip (juce::String::fromUTF8 ("配信へ（ミックスへの量）"));
-            // トークバック初期OFF（配信へと両方上げると同じ出力に重なるため）
+            stripSlider (ch.streamSlider, ch.streamLabel, "デバイス音量", 0, 1.5, 1.0, "", ch.streamGain);
+            ch.streamSlider.setTooltip (juce::String::fromUTF8 ("デバイス音量（ミックスへの量）"));
+            ch.streamSlider.setSliderSnapsToMousePosition (true);
+            ch.streamSlider.setDoubleClickReturnValue (true, 1.0);
+            ch.streamLabel.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+            ch.streamLabel.setJustificationType (juce::Justification::centred);
+            // トークバック初期OFF（デバイス音量と両方上げると同じ出力に重なるため）
             stripSlider (ch.talkbackSlider, ch.talkbackLabel, "トークバック", 0, 1.5, 0.0, "", ch.talkbackGain);
             stripSlider (ch.panSlider, ch.panLabel, "PAN", -50, 50, 0, "", ch.panValue);
             ch.panSlider.setDoubleClickReturnValue (true, 0.0);
@@ -1330,6 +1429,10 @@ public:
     struct InputChoice { juce::String type, name, label; int pid = 0; }; // pid>0はアプリ音声(v0.30)
     static juce::String appAudioTypeName()
     { return juce::String::fromUTF8 ("アプリ音声（ソフト単位）"); }
+    // 選択の同一性(v0.30.1): アプリ音声は同じexeでもPIDが違えば別物。
+    // exe名だけで比べるとChrome等の複数プロセスで選択が勝手に移る。
+    static juce::String choiceIdentity (const InputChoice& choice)
+    { return choice.type + "\n" + choice.name + "\n" + juce::String (choice.pid); }
     // 選んだ別デバイスが今の列挙に無いか（メインと同一なら「無い」ではない）。
     // 警告表示をapplyInputSelection側でも消さないための共通判定(v0.28.1)。
     bool desiredDeviceMissing (int c) const
@@ -1351,10 +1454,13 @@ public:
         // デバイス一覧が大量になるため、デバイス欄は選択中typeの分だけ出す。
         // 再列挙で並び順が変わっても、同じデバイスなら開き直さないため旧選択を先に控える
         juce::String oldIdentity[maxChannels];
+        int oldPid[maxChannels] = {};
         for (int c = 0; c < channelCount(); ++c)
             if (selectedChoice[c] >= 0 && selectedChoice[c] < (int) inputChoices.size())
-                oldIdentity[c] = inputChoices[(size_t) selectedChoice[c]].type + "\n"
-                               + inputChoices[(size_t) selectedChoice[c]].name;
+            {
+                oldIdentity[c] = choiceIdentity (inputChoices[(size_t) selectedChoice[c]]);
+                oldPid[c] = inputChoices[(size_t) selectedChoice[c]].pid;
+            }
         inputChoices.clear();
         juce::StringArray typeNames;
         for (auto* type : deviceManager.getAvailableDeviceTypes())
@@ -1373,6 +1479,33 @@ public:
                                       app.exeName + " (PID " + juce::String (app.pid) + ")",
                                       app.pid });
        #endif
+        // 取り込み中のアプリがセッション一覧から消えても（一時停止等で
+        // ストリームを閉じるアプリがある）、選択を勝手にメイン入力へ
+        // 戻さない(v0.30.1)。鳴っているPIDの項目を補って継続する。
+        for (int c = 0; c < channelCount(); ++c)
+        {
+            const auto& ch0 = channels[(size_t) c];
+            if (ch0.desiredType != appAudioTypeName() || ch0.desiredName.isEmpty())
+                continue;
+            bool listed = false;
+            for (auto& choice : inputChoices)
+                if (choice.type == ch0.desiredType && choice.name == ch0.desiredName)
+                    listed = true;
+            if (listed) continue;
+            const juce::String prefix = ch0.desiredType + "\n" + ch0.desiredName + "\n";
+            for (int f = 0; f < maxChannels; ++f)
+                if (appCaptures[(size_t) f].isRunning()
+                    && openedIdentity[f].startsWith (prefix))
+                {
+                    const int pid = appCaptures[(size_t) f].pid();
+                    if (pid > 0)
+                        inputChoices.push_back ({ ch0.desiredType, ch0.desiredName,
+                                                  ch0.desiredName + " (PID "
+                                                      + juce::String (pid) + ")",
+                                                  pid });
+                    break;
+                }
+        }
         auto* main = deviceManager.getCurrentAudioDevice();
         for (int c = 0; c < channelCount(); ++c)
         {
@@ -1395,7 +1528,12 @@ public:
             auto& box = ch.deviceBox;
             box.clear (juce::dontSendNotification);
             box.addItem (juce::String::fromUTF8 ("メインと同じ"), 1);
-            int restoreId = 1;
+            // 同じexeが複数PIDある時は、今鳴っているPIDを優先し、
+            // 無ければ最初の一致にする(v0.30.1。最後の一致で上書きすると
+            // 「更新」のたびに別プロセスへ選択が移ってしまう)。
+            int restoreId = 1, firstId = 1, pidId = 1;
+            int firstChoice = -1, pidChoice = -1;
+            bool haveFirst = false, havePid = false;
             selectedChoice[c] = -1;
             for (int i = 0; i < (int) inputChoices.size(); ++i)
             {
@@ -1411,10 +1549,22 @@ public:
                     const bool sameAsMain = main != nullptr
                         && main->getTypeName() == inputChoices[(size_t) i].type
                         && main->getName() == inputChoices[(size_t) i].name;
-                    restoreId = sameAsMain ? 1 : i + 2;
-                    selectedChoice[c] = sameAsMain ? -1 : i;
+                    if (! haveFirst)
+                    {
+                        haveFirst = true;
+                        firstId = sameAsMain ? 1 : i + 2;
+                        firstChoice = sameAsMain ? -1 : i;
+                    }
+                    if (oldPid[c] > 0 && inputChoices[(size_t) i].pid == oldPid[c])
+                    {
+                        havePid = true;
+                        pidId = sameAsMain ? 1 : i + 2;
+                        pidChoice = sameAsMain ? -1 : i;
+                    }
                 }
             }
+            if (havePid)       { restoreId = pidId;   selectedChoice[c] = pidChoice; }
+            else if (haveFirst){ restoreId = firstId; selectedChoice[c] = firstChoice; }
             box.setSelectedId (restoreId, juce::dontSendNotification);
             if (desiredDeviceMissing (c))
                 inputStatus[c] = juce::String::fromUTF8 ("選んだデバイスが見つかりません: ")
@@ -1424,8 +1574,7 @@ public:
                 inputStatus[c] = juce::String::fromUTF8 ("メイン入力"); // 見つかったら警告を消す（apply側で上書きされる）
             juce::String newIdentity;
             if (selectedChoice[c] >= 0 && selectedChoice[c] < (int) inputChoices.size())
-                newIdentity = inputChoices[(size_t) selectedChoice[c]].type + "\n"
-                            + inputChoices[(size_t) selectedChoice[c]].name;
+                newIdentity = choiceIdentity (inputChoices[(size_t) selectedChoice[c]]);
             if (applySelections
                 && (newIdentity != oldIdentity[c]
                     || (selectedChoice[c] >= 0 && feedForChannel[c].load() < 0)))
@@ -1435,6 +1584,7 @@ public:
     void closeExternalInput (int c)
     {
         feedForChannel[c].store (-1);
+        openedIdentity[c].clear();
         appCaptures[(size_t) c].stop(); // アプリ音声(v0.30)
         if (externalDevices[(size_t) c] != nullptr)
         {
@@ -1444,7 +1594,10 @@ public:
         }
         for (int other = 0; other < maxChannels; ++other)
             if (other != c && feedForChannel[other].load() == c)
+            {
                 feedForChannel[other].store (-1); // 共用していた側はapply側で開き直す
+                openedIdentity[other].clear();
+            }
     }
     void applyInputSelection (int c)
     {
@@ -1461,16 +1614,23 @@ public:
     void applyInputSelectionInternal (int c)
     {
         const int id = channels[(size_t) c].deviceBox.getSelectedId();
-        // 既に同じ別デバイスで鳴っているなら閉じて開き直さない(v0.29.1)。
+        // 既に同じ入力で鳴っているなら閉じて開き直さない(v0.29.1)。
         // プロファイル切替のたびに音が途切れる／開き直し失敗で無音になるのを防ぐ。
-        if (id > 1 && selectedChoice[c] == id - 2)
+        // 判定は「実際に開いているもの」と比べる(v0.30.1)。選択index同士の
+        // 比較だと、再列挙でindexが付け替わった時に別デバイスへ切り替わらず
+        // 古い入力のまま鳴り続けてしまう（プロファイル切替・アプリ再起動時）。
+        if (id > 1 && id - 2 < (int) inputChoices.size()
+            && openedIdentity[c] == choiceIdentity (inputChoices[(size_t) (id - 2)]))
         {
             const int feed = feedForChannel[c].load();
             if (feed >= 0 && feed < maxChannels
                 && (externalDevices[(size_t) feed] != nullptr
                     || appCaptures[(size_t) feed].isRunning())
                 && feeds[(size_t) feed].running.load())
+            {
+                selectedChoice[c] = id - 2;
                 return;
+            }
         }
         closeExternalInput (c);
         if (id <= 1 || id - 2 >= (int) inputChoices.size())
@@ -1506,12 +1666,14 @@ public:
             if (other == c) continue;
             if (selectedChoice[other] >= 0
                 && selectedChoice[other] < (int) inputChoices.size()
-                && inputChoices[(size_t) selectedChoice[other]].type == choice.type
-                && inputChoices[(size_t) selectedChoice[other]].name == choice.name
+                && choiceIdentity (inputChoices[(size_t) selectedChoice[other]])
+                       == choiceIdentity (choice)
                 && (externalDevices[(size_t) other] != nullptr
                     || appCaptures[(size_t) other].isRunning()))
             {   // 同じ別デバイスを選んだチャンネル同士は1つ開いて共用する
+                // （アプリ音声はPIDまで同じ時だけ。別PIDは別々に取り込む）
                 feedForChannel[c].store (other);
+                openedIdentity[c] = choiceIdentity (choice);
                 inputStatus[c] = juce::String::fromUTF8 ("ch") + juce::String (other + 1)
                                + juce::String::fromUTF8 ("と共用: ") + choice.name;
                 return;
@@ -1527,6 +1689,7 @@ public:
                 return;
             }
             feedForChannel[c].store (c);
+            openedIdentity[c] = choiceIdentity (choice);
             inputStatus[c] = juce::String::fromUTF8 ("アプリ音声: ") + choice.name
                            + " 48000Hz";
             return;
@@ -1571,6 +1734,7 @@ public:
         dev->start (&feeds[(size_t) c]);
         externalDevices[(size_t) c] = std::move (dev);
         feedForChannel[c].store (c);
+        openedIdentity[c] = choiceIdentity (choice);
         inputStatus[c] = choice.name + " " + juce::String (sr, 0) + "Hz buffer "
                        + juce::String (externalDevices[(size_t) c]->getCurrentBufferSizeSamples());
     }
@@ -1620,7 +1784,7 @@ public:
                     "「アプリ音声（ソフト単位）」は今音を出しているアプリだけ一覧に出ます。\n"
                     "出てこない時はそのアプリで再生してから「更新」を押してください。\n"
                     "入力ゲイン=FX前段の増幅／トークバック=自分の耳への量／PAN=左右の位置。\n"
-                    "配信への量は表のフェーダーで調整します。"),
+                    "デバイス音量は表のフェーダーで調整します。"),
                     juce::dontSendNotification);
                 addAndMakeVisible (note);
                 setSize (460, 400);
@@ -1724,18 +1888,43 @@ public:
     void applyMinimumBuffer()
     {
         auto* device = deviceManager.getCurrentAudioDevice();
-        if (device == nullptr) return;
+        if (device == nullptr)
+        {
+            soloStatusLabel.setText (juce::String::fromUTF8 ("⚠ デバイスが選択されていません"),
+                                     juce::dontSendNotification);
+            return;
+        }
         const auto sizes = device->getAvailableBufferSizes();
-        if (sizes.isEmpty()) return;
-        int minSize = sizes[0];
-        for (int b : sizes) minSize = juce::jmin (minSize, b);
+        int minSize = 0;
+        for (int b : sizes)
+            if (b > 0 && (minSize == 0 || b < minSize)) minSize = b;
+        if (minSize <= 0)
+        {
+            soloStatusLabel.setText (juce::String::fromUTF8 (
+                "⚠ このデバイスはバッファサイズを選べません（ドライバ側の設定で変えてください）"),
+                juce::dontSendNotification);
+            return;
+        }
         auto setup = deviceManager.getAudioDeviceSetup();
         setup.bufferSize = minSize;
         const auto error = deviceManager.setAudioDeviceSetup (setup, true);
-        soloStatusLabel.setText (error.isEmpty()
+        if (error.isNotEmpty())
+        {
+            soloStatusLabel.setText (juce::String::fromUTF8 ("⚠ バッファ変更に失敗: ") + error,
+                                     juce::dontSendNotification);
+            return;
+        }
+        // ASIO等はドライバ側で固定されていて、要求が通っても実際は
+        // 変わらないことがある(v0.30.1)。実際の値を確認してから伝える。
+        auto* now = deviceManager.getCurrentAudioDevice();
+        const int actual = now != nullptr ? now->getCurrentBufferSizeSamples() : 0;
+        soloStatusLabel.setText (actual == minSize
             ? juce::String::fromUTF8 ("バッファを最小（") + juce::String (minSize)
                   + juce::String::fromUTF8 ("）にしました。バチバチしたら1段大きくしてください")
-            : juce::String::fromUTF8 ("⚠ バッファ変更に失敗: ") + error,
+            : juce::String::fromUTF8 ("⚠ 最小（") + juce::String (minSize)
+                  + juce::String::fromUTF8 ("）を要求しましたが実際は ")
+                  + juce::String (actual)
+                  + juce::String::fromUTF8 (" です（ドライバ側で固定されている可能性があります）"),
             juce::dontSendNotification);
     }
 
@@ -1817,7 +2006,7 @@ public:
                     &ch.nameEditor, &ch.inputLabel, &ch.inputBox, &ch.streamSlider,
                     &ch.muteButton, &ch.soloButton, &ch.fxButton, &ch.gearButton })
                 comp->setVisible (vis);
-            ch.streamLabel.setVisible (vis && verticalLayout);
+            ch.streamLabel.setVisible (vis); // 横表示でも「デバイス音量」を出す(v0.30.2)
             ch.removeButton.setVisible (vis && n > 1); // 最後の1chは消せない
             if (! vis) ch.bounds = {};
         }
@@ -1857,6 +2046,7 @@ public:
         ch.lastStreamL.store (0.0f); ch.lastStreamR.store (0.0f);
         ch.lastMonL.store (0.0f);    ch.lastMonR.store (0.0f);
         selectedChoice[c] = -1;
+        openedIdentity[c].clear();
         inputStatus[c] = juce::String::fromUTF8 ("メイン入力");
     }
 
@@ -1883,7 +2073,7 @@ public:
         numChannels.store (n + 1);
         rebuildDuckBoxes();
         refreshChannelVisibility();
-        populateInputDevices (false);
+        populateInputDevices (true); // アプリ再起動等でPIDが変わっていたら繋ぎ直す(v0.30.1)
         applyInputSelection (n);
         updateSoloStatus();
         resized();
@@ -3087,7 +3277,9 @@ public:
                 auto inputRow = inner.removeFromTop (32);
                 ch.inputLabel.setBounds (inputRow.removeFromLeft (36));
                 ch.inputBox.setBounds (inputRow);
-                inner.removeFromTop (22); // dB表示の場所（paintで描く）
+                auto labelRow = inner.removeFromTop (22); // 左=デバイス音量ラベル、右=dB表示（paint）
+                ch.streamLabel.setJustificationType (juce::Justification::centredLeft);
+                ch.streamLabel.setBounds (labelRow.removeFromLeft (110));
                 auto buttons = inner.removeFromRight (64);
                 for (auto* btn : { &ch.muteButton, &ch.soloButton, &ch.fxButton, &ch.gearButton })
                 {
@@ -3118,14 +3310,17 @@ public:
                 ch.inputLabel.setBounds (header.removeFromLeft (36));
                 ch.inputBox.setBounds (header.removeFromLeft (150));
                 auto faderRow = inner.removeFromTop (faderH);
-                ch.streamLabel.setBounds (faderRow.removeFromLeft (56));
+                ch.streamLabel.setJustificationType (juce::Justification::centredLeft);
+                ch.streamLabel.setBounds (faderRow.removeFromLeft (84));
                 ch.streamSlider.setSliderStyle (juce::Slider::LinearHorizontal);
                 ch.streamSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 60, 22);
                 ch.streamSlider.setBounds (faderRow);
                 auto meterRow = inner.removeFromTop (meterH);
-                meterRow.removeFromLeft (56);
+                meterRow.removeFromLeft (84);
                 ch.meterBounds = meterRow.withTrimmedRight (80); // 右にdB表示
             }
+            // 他の部品に覆われてドラッグできない状態を防ぐ(v0.30.2)
+            ch.streamSlider.toFront (false);
         }
         // FX+窓へ移す部品は表では隠す
         for (auto* c : std::initializer_list<juce::Component*> {
@@ -5425,7 +5620,9 @@ private:
             return juce::String::fromUTF8 (" (停止中)");
         const double inSR = feeds[(size_t) f].sampleRate.load();
         if (inSR <= 0.0) return {};
-        const double ms = feeds[(size_t) f].fifo.getNumReady() * 1000.0 / inSR;
+        // 瞬間値だとパケット到着のたびに大きく振れるので平滑化した値を使う(v0.30.1)
+        const double ms = smoothedFeedMs[c] > 0.0 ? smoothedFeedMs[c]
+                        : feeds[(size_t) f].fifo.getNumReady() * 1000.0 / inSR;
         return juce::String::fromUTF8 (" (溜まり約") + juce::String (ms, 1) + "ms)";
     }
     void timerCallback() override
@@ -5486,8 +5683,17 @@ private:
                 double feedMs = 0.0;
                 if (external && feeds[(size_t) f].running.load()
                     && feeds[(size_t) f].sampleRate.load() > 0.0)
-                    feedMs = feeds[(size_t) f].fifo.getNumReady() * 1000.0
-                           / feeds[(size_t) f].sampleRate.load();
+                {
+                    const double instant = feeds[(size_t) f].fifo.getNumReady() * 1000.0
+                                         / feeds[(size_t) f].sampleRate.load();
+                    // パケット単位で届くため瞬間値は振れる。表示と警告色が
+                    // ちらつかないよう平滑化する(v0.30.1)。
+                    smoothedFeedMs[c] = smoothedFeedMs[c] <= 0.0 ? instant
+                                        : smoothedFeedMs[c] * 0.85 + instant * 0.15;
+                    feedMs = smoothedFeedMs[c];
+                }
+                else
+                    smoothedFeedMs[c] = 0.0;
                 totalMs[c] = (external ? feedMs : inMs) + outMs
                            + (sr > 0 ? plugLatCh[c] * 1000.0 / sr : 0.0);
             }
@@ -5540,11 +5746,7 @@ private:
             {
                 const int f = feedForChannel[c].load();
                 const bool external = f >= 0 && f < maxChannels;
-                double feedMs = 0.0;
-                if (external && feeds[(size_t) f].running.load()
-                    && feeds[(size_t) f].sampleRate.load() > 0.0)
-                    feedMs = feeds[(size_t) f].fifo.getNumReady() * 1000.0
-                           / feeds[(size_t) f].sampleRate.load();
+                const double feedMs = external ? smoothedFeedMs[c] : 0.0;
                 const double fxMs = sr > 0 ? plugLatCh[c] * 1000.0 / sr : 0.0;
                 const double inPart = external ? feedMs : inMs;
                 const char* biggest = inPart >= fxMs && inPart >= outMs
@@ -5562,13 +5764,19 @@ private:
                 latencyDetailLabel.setText (detail, juce::dontSendNotification);
 
             const auto sizes = device->getAvailableBufferSizes();
-            int minSize = 0;
+            int minSize = 0, maxSize = 0;
             juce::String sizeList;
             for (int b : sizes)
             {
+                if (b <= 0) continue;
                 if (minSize == 0 || b < minSize) minSize = b;
+                maxSize = juce::jmax (maxSize, b);
                 sizeList += (sizeList.isEmpty() ? "" : " / ") + juce::String (b);
             }
+            if (sizes.size() > 8) // 選択肢が多い時は一覧で溢れさせない(v0.30.1)
+                sizeList = juce::String (minSize) + juce::String::fromUTF8 ("〜")
+                         + juce::String (maxSize) + juce::String::fromUTF8 ("（")
+                         + juce::String (sizes.size()) + juce::String::fromUTF8 ("段階）");
             const int curBuf = device->getCurrentBufferSizeSamples();
             juce::String advice = juce::String::fromUTF8 ("バッファ: 現在 ")
                 + juce::String (curBuf) + " samples ("
@@ -5661,6 +5869,8 @@ private:
     std::array<AppAudioCapture, maxChannels> appCaptures; // アプリ音声(v0.30)
     std::vector<InputChoice> inputChoices;
     int selectedChoice[maxChannels] = { -1, -1, -1, -1, -1, -1, -1, -1 }; // UIスレッド専用
+    juce::String openedIdentity[maxChannels]; // 実際に開いている入力(v0.30.1。UIスレッド専用)
+    double smoothedFeedMs[maxChannels] = {}; // 溜まり量の平滑化表示用(v0.30.1)
     std::atomic<int> feedForChannel[maxChannels] { -1, -1, -1, -1, -1, -1, -1, -1 }; // 音声スレッドが読む
     juce::String inputStatus[maxChannels] {
         juce::String::fromUTF8 ("メイン入力"), juce::String::fromUTF8 ("メイン入力"),
@@ -5763,7 +5973,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.30.0"; }
+    const juce::String getApplicationVersion() override { return "0.30.2"; }
     void initialise (const juce::String&) override
     {
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)
