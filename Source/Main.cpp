@@ -1787,16 +1787,32 @@ public:
     double stepAmount = 1.0;
     void mouseDown (const juce::MouseEvent& e) override
     {
-        if (isHorizontal())
+        steppedThisPress = false;
+        // 左ボタンだけ。右クリックは通常スライダーのメニューへ回す。
+        if (isHorizontal() && e.mods.isLeftButtonDown())
         {
             const float thumbX = getPositionOfValue (getValue());
             if (e.position.x < thumbX - 12.0f)
-            { setValue (getValue() - stepAmount); return; }
+            { steppedThisPress = true; setValue (getValue() - stepAmount); return; }
             if (e.position.x > thumbX + 12.0f)
-            { setValue (getValue() + stepAmount); return; }
+            { steppedThisPress = true; setValue (getValue() + stepAmount); return; }
         }
         juce::Slider::mouseDown (e);
     }
+    // ステップした押下のままドラッグしても、通常ドラッグの絶対位置へ
+    // 跳ばないようにする(v0.40.1)。JUCE側は前回ドラッグの状態を保持
+    // しているため、mouseDownを横取りしただけではドラッグで跳んでいた。
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (! steppedThisPress) juce::Slider::mouseDrag (e);
+    }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (steppedThisPress) { steppedThisPress = false; return; }
+        juce::Slider::mouseUp (e);
+    }
+private:
+    bool steppedThisPress = false;
 };
 
 // 1行入力欄の見た目統一(v0.40): 複数行のままだと文字が上寄りになり
@@ -7332,6 +7348,7 @@ private:
             playerBuffer.setSize (0, 0);
         }
         playerLoadedName.clear();
+        olaResetPending.store (true); // OLAの粒を持ち越さない(v0.40.1)
     }
     bool playerLoadIndex (int index, bool autoplay)
     {
@@ -7378,6 +7395,9 @@ private:
         playerEnded.store (false);
         playerPlaying.store (autoplay);
         playerStatus = juce::String();
+        // 再生中の曲送り/差し替えでも旧曲のOLA粒・位置を持ち越さない
+        // (v0.40.1。持ち越すと旧曲の尾が鳴り、新曲が途中/即終了した)
+        olaResetPending.store (true);
         updateRemoteSnapshot();
         return true;
     }
@@ -7390,7 +7410,7 @@ private:
             return;
         }
         if (playerPos.load() >= (double) playerBuffer.getNumSamples() - 1.0)
-            playerPos.store (0.0); // 終わりまで行っていたら頭から
+        { playerPos.store (0.0); olaResetPending.store (true); } // 頭から(v0.40.1)
         playerEnded.store (false);
         playerPlaying.store (true);
         updateRemoteSnapshot();
@@ -7400,6 +7420,7 @@ private:
     {
         playerPlaying.store (false);
         playerPos.store (0.0);
+        olaResetPending.store (true); // 停止→再生で旧粒を鳴らさない(v0.40.1)
         playerEnded.store (false);
         updateRemoteSnapshot();
     }
@@ -7438,6 +7459,7 @@ private:
         if (playerPositionSec() > 3.0) // 3秒以上進んでいたら頭出し
         {
             playerPos.store (0.0);
+            olaResetPending.store (true); // 頭出しでも粒を捨てる(v0.40.1)
             return;
         }
         int prev = playlistIndex - 1;
@@ -7551,7 +7573,10 @@ private:
         // OLA再生: 粒の開始位置は速度で進み、粒の中はピッチ比で読む。
         const int grain = 2048;
         const int hop = grain / 2;
-        if (! olaActive || olaResetPending.exchange (false))
+        // 短絡でexchangeが飛ぶと次ブロックでもう一度リセットされ、
+        // 冒頭が繰り返されていたため、先に必ず消費する(v0.40.1)
+        const bool olaReset = olaResetPending.exchange (false);
+        if (! olaActive || olaReset)
         {
             for (auto& chBuf : olaBuf) chBuf.fill (0.0f);
             olaReadPos = 0;
@@ -7594,8 +7619,12 @@ private:
             olaBuf[1][(size_t) idx] = 0.0f;
             ++olaReadPos;
         }
+        // 表示/一時停止位置は「先読みした粒の分」を差し引いた現在位置。
+        // 以前は粒長固定で引いていたため速度/半音で最大約85msずれ、
+        // 速度1.0へ戻した時や再開時に跳んでいた(v0.40.1)
         playerPos.store (juce::jlimit (0.0, (double) len,
-            olaSourcePos - grain * srcStep)); // 表示位置は粒の手前寄り
+            olaSourcePos - (double) (olaNextGrain - olaReadPos)
+                               * speed * playerFileRate / sr));
         if (ended)
         {
             playerPos.store ((double) len);
@@ -8253,10 +8282,12 @@ private:
             "+'&layer='+lay+'&v='+v),60);});});"
             // 数値入力(v0.40): 打ち込んで確定でその値へ
             "document.querySelectorAll('.fnum').forEach(nb=>{"
-            "nb.addEventListener('change',()=>{let v=Number(nb.value);"
+            "nb.addEventListener('change',()=>{const f=faders[Number(nb.dataset.c)];"
+            // 空欄で確定するとNumber('')=0で音量0になっていた(v0.40.1)
+            "if(nb.value.trim()===''){if(f)nb.value=Number(f.value).toFixed(2);return;}"
+            "let v=Number(nb.value);"
             "if(!isFinite(v))return;v=Math.max(0,Math.min(1.5,v));"
             "nb.value=v.toFixed(2);const lay=layer;"
-            "const f=faders[Number(nb.dataset.c)];"
             "if(f){f.value=v;f.dataset.hold=String(Date.now()+1200);}"
             "post('/fader?c='+nb.dataset.c+'&layer='+lay+'&v='+v);});});"
             // 再生操作(v0.39) +
@@ -10724,7 +10755,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.40.0"; }
+    const juce::String getApplicationVersion() override { return "0.40.1"; }
     void initialise (const juce::String&) override
     {
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)
