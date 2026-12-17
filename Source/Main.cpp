@@ -1914,6 +1914,112 @@ private:
     double posRatio = 0.0, aRatio = -1.0, bRatio = -1.0;
 };
 
+// プレイヤーのアイコンボタン(v0.42): 絵文字(⏮🔀等)は環境によって
+// フォントが無く「…」表示になるため、図形描画で確実に出す。
+class PlayerIconButton : public juce::TextButton
+{
+public:
+    enum class Kind { play, pause, stop, prev, next, shuffle, repeat, repeatOne };
+    explicit PlayerIconButton (Kind k) : kind (k) { setComponentID ("icon"); }
+    void setKind (Kind k) { if (kind != k) { kind = k; repaint(); } }
+    void paintButton (juce::Graphics& g, bool highlighted, bool down) override
+    {
+        auto& lf = getLookAndFeel();
+        lf.drawButtonBackground (g, *this,
+            findColour (getToggleState() ? buttonOnColourId : buttonColourId),
+            highlighted, down);
+        auto area = getLocalBounds().toFloat();
+        const float cx = area.getCentreX(), cy = area.getCentreY();
+        const float r = juce::jmin (area.getWidth(), area.getHeight()) * 0.30f;
+        g.setColour (isEnabled() ? juce::Colours::white
+                                 : juce::Colours::white.withAlpha (0.4f));
+        auto tri = [&] (float x, float y, float w, float h, bool right)
+        {
+            juce::Path path;
+            if (right) { path.startNewSubPath (x, y); path.lineTo (x + w, y + h * 0.5f); path.lineTo (x, y + h); }
+            else       { path.startNewSubPath (x + w, y); path.lineTo (x, y + h * 0.5f); path.lineTo (x + w, y + h); }
+            path.closeSubPath();
+            g.fillPath (path);
+        };
+        auto arrowHead = [&] (float x, float y, float dirX, float dirY, float sz)
+        {
+            juce::Path path;
+            path.startNewSubPath (x, y);
+            path.lineTo (x - dirX * sz - dirY * sz * 0.55f,
+                         y - dirY * sz + dirX * sz * 0.55f);
+            path.lineTo (x - dirX * sz + dirY * sz * 0.55f,
+                         y - dirY * sz - dirX * sz * 0.55f);
+            path.closeSubPath();
+            g.fillPath (path);
+        };
+        switch (kind)
+        {
+            case Kind::play:
+                tri (cx - r * 0.75f, cy - r, r * 1.7f, r * 2.0f, true);
+                break;
+            case Kind::pause:
+                g.fillRect (cx - r * 0.85f, cy - r, r * 0.62f, r * 2.0f);
+                g.fillRect (cx + r * 0.23f, cy - r, r * 0.62f, r * 2.0f);
+                break;
+            case Kind::stop:
+                g.fillRect (cx - r * 0.9f, cy - r * 0.9f, r * 1.8f, r * 1.8f);
+                break;
+            case Kind::prev:
+                g.fillRect (cx - r * 1.25f, cy - r, r * 0.42f, r * 2.0f);
+                tri (cx - r * 0.65f, cy - r, r * 1.75f, r * 2.0f, false);
+                break;
+            case Kind::next:
+                tri (cx - r * 1.1f, cy - r, r * 1.75f, r * 2.0f, true);
+                g.fillRect (cx + r * 0.83f, cy - r, r * 0.42f, r * 2.0f);
+                break;
+            case Kind::shuffle:
+            {
+                // 交差する2本の矢印
+                const float x0 = cx - r * 1.35f, x1 = cx + r * 1.35f;
+                const float yT = cy - r * 0.85f, yB = cy + r * 0.85f;
+                juce::Path a, b;
+                a.startNewSubPath (x0, yB);
+                a.cubicTo (cx - r * 0.2f, yB, cx + r * 0.2f, yT, x1, yT);
+                b.startNewSubPath (x0, yT);
+                b.cubicTo (cx - r * 0.2f, yT, cx + r * 0.2f, yB, x1, yB);
+                g.strokePath (a, juce::PathStrokeType (r * 0.34f,
+                    juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                g.strokePath (b, juce::PathStrokeType (r * 0.34f,
+                    juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                arrowHead (x1 + r * 0.18f, yT, 1.0f, 0.0f, r * 0.72f);
+                arrowHead (x1 + r * 0.18f, yB, 1.0f, 0.0f, r * 0.72f);
+                break;
+            }
+            case Kind::repeat:
+            case Kind::repeatOne:
+            {
+                // 上辺を右へ・下辺を左へ回るループ矢印
+                const float x0 = cx - r * 1.25f, x1 = cx + r * 1.25f;
+                const float yT = cy - r * 0.95f, yB = cy + r * 0.95f;
+                juce::Path a, b;
+                a.startNewSubPath (x0 + r * 0.5f, yT);
+                a.lineTo (x1, yT); a.lineTo (x1, cy - r * 0.15f);
+                b.startNewSubPath (x1 - r * 0.5f, yB);
+                b.lineTo (x0, yB); b.lineTo (x0, cy + r * 0.15f);
+                g.strokePath (a, juce::PathStrokeType (r * 0.34f,
+                    juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                g.strokePath (b, juce::PathStrokeType (r * 0.34f,
+                    juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                arrowHead (x1, cy + r * 0.05f, 0.0f, 1.0f, r * 0.72f);
+                arrowHead (x0, cy - r * 0.05f, 0.0f, -1.0f, r * 0.72f);
+                if (kind == Kind::repeatOne)
+                {
+                    g.setFont (juce::FontOptions (r * 1.15f, juce::Font::bold));
+                    g.drawText ("1", area, juce::Justification::centred);
+                }
+                break;
+            }
+        }
+    }
+private:
+    Kind kind;
+};
+
 class MainComponent : public juce::AudioAppComponent,
                       public juce::FileDragAndDropTarget, // v0.40 曲D&D
                       private juce::Timer,
@@ -2577,7 +2683,8 @@ public:
           if (dur > 0.0) playerSeekSec (ratio * dur); };
         // アイコンのみ・大きく(v0.41)。フォーカスを取らないので
         // スペースキー再生と二重に効かない。
-        for (auto* b : { &miniPrevButton, &miniPlayButton, &miniStopButton,
+        for (juce::TextButton* b : std::initializer_list<juce::TextButton*> {
+                         &miniPrevButton, &miniPlayButton, &miniStopButton,
                          &miniNextButton, &miniAButton, &miniBButton,
                          &miniShuffleButton, &miniRepeatButton })
         { b->setComponentID ("icon"); b->setWantsKeyboardFocus (false); }
@@ -5552,6 +5659,8 @@ public:
     void resized() override
     {
         auto area = getLocalBounds().reduced (14); // v0.38 余白を統一
+        if (playlistDrawerShown) // ドロワー分は右外側。表は圧迫しない(v0.42)
+            area.removeFromRight (playlistDrawerWidth + 10);
         menuBar.setBounds (area.removeFromTop (40)); // v0.35 メニューバー
         area.removeFromTop (6);
         infoLabel.setBounds (area.removeFromTop (80));
@@ -5803,12 +5912,12 @@ public:
         // スクロール位置を中身の範囲へ丸める(v0.38.1)。削除・窓拡大・
         // 設定読込で中身が縮むと、位置が外を指して空白になるため。
         stripsViewport.setViewPosition (stripsViewport.getViewPosition());
-        // プレイリスト右ドロワー(v0.41): 表の右に生えてくる形
+        // プレイリスト右ドロワー(v0.42): 広げた窓の右側いっぱいに出す
         if (playlistPanel != nullptr && playlistDrawerShown)
         {
-            const int dw = juce::jmin (470, getWidth() * 42 / 100);
-            playlistPanel->setBounds (getWidth() - dw - 10, 56,
-                                      dw, getHeight() - 66);
+            playlistPanel->setBounds (getWidth() - 14 - playlistDrawerWidth,
+                                      14, playlistDrawerWidth,
+                                      getHeight() - 28);
             playlistPanel->toFront (false);
         }
     }
@@ -5835,7 +5944,9 @@ public:
         if (miniPlayerShown && ! miniSeekBar.getBounds().isEmpty())
         {
             auto bar = juce::Rectangle<int> (14, miniSeekBar.getY() - 4,
-                                             getWidth() - 28, 96);
+                getWidth() - 28
+                    - (playlistDrawerShown ? playlistDrawerWidth + 10 : 0),
+                96);
             if (clip.intersects (bar))
                 ui::drawCard (g, bar.toFloat(), ui::panelHi, ui::panel,
                               ui::cyan.withAlpha (0.55f), 1.2f);
@@ -7631,8 +7742,8 @@ private:
     }
     // 音声スレッド専用。fileBufへ1ブロック分を描く（複数chで共用）。
     // v0.40: 速度変更でピッチが下がらないよう、速度≠1または半音≠0の
-    // 時はWSOLA(波形を合わせて粒を重ねる)で再生する。粒は約85ms
-    // (4096サンプル@48k)を75%重ねる(v0.41でパリパリ低減)。
+    // 時はWSOLA(波形を合わせて粒を重ねる)で再生する。粒は約43ms
+    // (2048サンプル@48k)を75%重ねる(v0.42)。
     // 極端な速度/半音ではうねり・二重感が残る。遅延は粒程度増える。
     // 速度1・半音0は従来通り
     // 直接再生(遅延なし・無劣化)。
@@ -7715,10 +7826,11 @@ private:
             return;
         }
 
-        // WSOLA再生(v0.41): 粒を大きく(4096)して75%重ね、置く前に
-        // 既に鳴っている尾と波形が合う位置を少し探してから重ねる。
-        // 従来の単純OLA(2048・半分重ね)は位相が合わずパリパリしていた。
-        const int grain = 4096;
+        // WSOLA再生(v0.42): 粒2048・75%重ね。基準位置(olaSourcePos)は
+        // 速度分だけ進め、波形合わせのずらし量はその粒だけに効かせる。
+        // 以前はずらし量が基準位置へ積み上がり、音程を上げると速く・
+        // 下げると遅くなっていた(速度と音程が分離できていなかった)。
+        const int grain = 2048;
         const int hop = grain / 4;
         // 短絡でexchangeが飛ぶと次ブロックでもう一度リセットされ、
         // 冒頭が繰り返されていたため、先に必ず消費する(v0.40.1)
@@ -7731,6 +7843,11 @@ private:
             olaSourcePos = playerPos.load();
             if (! std::isfinite (olaSourcePos) || olaSourcePos < 0.0)
                 olaSourcePos = 0.0;
+            olaPrevGrainPos = -1.0;
+            olaShelfDb = 0.0f;
+            olaMakeup = 1.0f;
+            for (int c = 0; c < 2; ++c)
+                olaShelfX1[c] = olaShelfX2[c] = olaShelfY1[c] = olaShelfY2[c] = 0.0f;
             olaActive = true;
         }
         const double srcStep = pitchRatio * playerFileRate / sr; // 粒内の読み進み
@@ -7739,38 +7856,59 @@ private:
         while (olaNextGrain < olaReadPos + num + grain && ! ended)
         {
             if (! wrapPos (olaSourcePos)) { ended = true; break; }
-            // 波形合わせ(WSOLA): 候補位置を±384サンプル探し、既に
-            // 置いた尾(olaBufの先読み分)と相関が一番高い所へ寄せる。
-            // 冒頭(尾が無い)・曲端・A/B端では探さない。
-            if (olaNextGrain > 0 && ! abValid
-                && olaSourcePos > 512.0
-                && olaSourcePos + grain * srcStep < (double) len - 512.0)
+            double grainPos = olaSourcePos;
+            // 波形合わせ(WSOLA): 前の粒の自然な続きと一番合う位置を
+            // 基準位置の±512サンプルから探す(粗く→細かく)。ずらしは
+            // この粒だけに使い、基準位置は速度分だけ進める(v0.42)。
+            if (olaPrevGrainPos >= 0.0 && olaSourcePos > 600.0
+                && (abValid || playerRepeat.load() == 1
+                    || olaSourcePos + 512.0 + grain * srcStep < (double) len))
             {
                 const int cmpLen = 1024;
-                double bestScore = -1.0e30;
-                double bestPos = olaSourcePos;
-                for (int d = -384; d <= 384; d += 16)
+                const int cmpStep = 2;
+                const int cmpN = cmpLen / cmpStep;
+                float target[512];
+                double eTail = 0.0;
+                for (int k = 0; k < cmpN; ++k)
                 {
-                    const double cand = olaSourcePos + d;
-                    double dot = 0.0, eCand = 0.0, eTail = 0.0;
-                    for (int i = 0; i < cmpLen; i += 2)
-                    {
-                        const int idx = (int) ((olaNextGrain + i)
-                                               & (olaSize - 1));
-                        const double tail = 0.5 * (olaBuf[0][(size_t) idx]
-                                                   + olaBuf[1][(size_t) idx]);
-                        const double v = 0.5 * (readAt (inL, cand + i * srcStep)
-                                                + readAt (inR, cand + i * srcStep));
-                        dot += tail * v; eCand += v * v; eTail += tail * tail;
-                    }
-                    const double score = dot / std::sqrt (eCand * eTail + 1.0e-12);
-                    if (score > bestScore) { bestScore = score; bestPos = cand; }
+                    double tp = olaPrevGrainPos
+                                + (hop + k * cmpStep) * srcStep;
+                    if (! wrapPos (tp)) tp = olaPrevGrainPos;
+                    target[k] = 0.5f * (readAt (inL, tp) + readAt (inR, tp));
+                    eTail += (double) target[k] * target[k];
                 }
-                olaSourcePos = bestPos;
+                auto scoreAt = [&] (double cand) -> double
+                {
+                    double dot = 0.0, eCand = 0.0;
+                    for (int k = 0; k < cmpN; ++k)
+                    {
+                        double cp = cand + k * cmpStep * srcStep;
+                        if (! wrapPos (cp)) cp = cand;
+                        const double v = 0.5 * (readAt (inL, cp)
+                                                + readAt (inR, cp));
+                        dot += (double) target[k] * v;
+                        eCand += v * v;
+                    }
+                    return dot / std::sqrt (eCand * eTail + 1.0e-12);
+                };
+                double bestScore = -1.0e30;
+                int bestD = 0;
+                for (int d = -512; d <= 512; d += 4)
+                {
+                    const double sc = scoreAt (olaSourcePos + d);
+                    if (sc > bestScore) { bestScore = sc; bestD = d; }
+                }
+                for (int d = bestD - 3; d <= bestD + 3; ++d)
+                {
+                    if (d < -512 || d > 512) continue;
+                    const double sc = scoreAt (olaSourcePos + d);
+                    if (sc > bestScore) { bestScore = sc; bestD = d; }
+                }
+                grainPos = olaSourcePos + bestD;
             }
             for (int i = 0; i < grain; ++i)
             {
-                const double sp = olaSourcePos + i * srcStep;
+                const double sp = grainPos + i * srcStep;
                 if (sp >= (double) len && ! abValid
                     && playerRepeat.load() != 1)
                     break; // 曲末尾の粒は途中まで
@@ -7778,22 +7916,70 @@ private:
                 if (! wrapPos (wrapped)) break;
                 const float w = 0.5f - 0.5f * std::cos (
                     2.0f * juce::MathConstants<float>::pi * (float) i
-                    / (float) (grain - 1)); // Hann窓
+                    / (float) grain); // Hann窓(周期形。75%重ねで窓和=2)
                 const int idx = (int) ((olaNextGrain + i) & (olaSize - 1));
                 olaBuf[0][(size_t) idx] += readAt (inL, wrapped) * w;
                 olaBuf[1][(size_t) idx] += readAt (inR, wrapped) * w;
             }
+            olaPrevGrainPos = grainPos;
             olaNextGrain += hop;
             olaSourcePos += hop * speed * playerFileRate / sr;
         }
+        // 遅くした時の籠り・音量低下の補正(v0.42): 粒の重なりで高域が
+        // 打ち消し合う分をハイシェルフ+少しのメイクアップで戻す。
+        // 速度が1に近い時はほぼ素通し。急に切り替わらないよう平滑化。
+        {
+            const float stretch = (float) juce::jlimit (0.0, 0.75, 1.0 - speed);
+            const float targetDb = 6.0f * stretch;          // 0.5xで+3dB
+            const float targetMakeup = 1.0f + 0.55f * stretch * stretch;
+            olaShelfDb += (targetDb - olaShelfDb) * 0.15f;
+            olaMakeup += (targetMakeup - olaMakeup) * 0.15f;
+        }
+        // ハイシェルフ係数(RBJ)。0dB付近ではほぼ素通しになる。
+        float sb0 = 1.0f, sb1 = 0.0f, sb2 = 0.0f, sa1 = 0.0f, sa2 = 0.0f;
+        if (olaShelfDb > 0.02f)
+        {
+            const double A = std::pow (10.0, olaShelfDb / 40.0);
+            const double w0 = 2.0 * juce::MathConstants<double>::pi
+                              * 3500.0 / sr;
+            const double alpha = std::sin (w0) / (2.0 * 0.7071);
+            const double cw = std::cos (w0);
+            const double sqA = std::sqrt (A);
+            const double b0 = A * ((A + 1.0) + (A - 1.0) * cw + 2.0 * sqA * alpha);
+            const double b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cw);
+            const double b2 = A * ((A + 1.0) + (A - 1.0) * cw - 2.0 * sqA * alpha);
+            const double a0 = (A + 1.0) - (A - 1.0) * cw + 2.0 * sqA * alpha;
+            const double a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cw);
+            const double a2 = (A + 1.0) - (A - 1.0) * cw - 2.0 * sqA * alpha;
+            sb0 = (float) (b0 / a0); sb1 = (float) (b1 / a0);
+            sb2 = (float) (b2 / a0); sa1 = (float) (a1 / a0);
+            sa2 = (float) (a2 / a0);
+        }
+        const float outGain = gain * 0.5f * olaMakeup;
         for (int i = 0; i < num; ++i)
         {
             const int idx = (int) (olaReadPos & (olaSize - 1));
-            // Hann窓75%重ねの窓和は2なので半分にする(v0.41)
-            outL[i] = olaBuf[0][(size_t) idx] * gain * 0.5f;
-            outR[i] = olaBuf[1][(size_t) idx] * gain * 0.5f;
+            // Hann窓75%重ねの窓和は2なので半分にする
+            float vL = olaBuf[0][(size_t) idx] * outGain;
+            float vR = olaBuf[1][(size_t) idx] * outGain;
             olaBuf[0][(size_t) idx] = 0.0f; // 読んだら消す(次の周回用)
             olaBuf[1][(size_t) idx] = 0.0f;
+            if (olaShelfDb > 0.02f)
+            {
+                const float yL = sb0 * vL + sb1 * olaShelfX1[0]
+                                 + sb2 * olaShelfX2[0]
+                                 - sa1 * olaShelfY1[0] - sa2 * olaShelfY2[0];
+                const float yR = sb0 * vR + sb1 * olaShelfX1[1]
+                                 + sb2 * olaShelfX2[1]
+                                 - sa1 * olaShelfY1[1] - sa2 * olaShelfY2[1];
+                olaShelfX2[0] = olaShelfX1[0]; olaShelfX1[0] = vL;
+                olaShelfY2[0] = olaShelfY1[0]; olaShelfY1[0] = yL;
+                olaShelfX2[1] = olaShelfX1[1]; olaShelfX1[1] = vR;
+                olaShelfY2[1] = olaShelfY1[1]; olaShelfY1[1] = yR;
+                vL = yL; vR = yR;
+            }
+            outL[i] = vL;
+            outR[i] = vR;
             ++olaReadPos;
         }
         // 表示/一時停止位置は「先読みした粒の分」を差し引いた現在位置。
@@ -7848,13 +8034,36 @@ private:
         updateRemoteSnapshot();
         repaint();
     }
-    // プレイリストは別窓ではなく右ドロワー(v0.41)。押すたび開閉。
+    // プレイリストは別窓ではなく右ドロワー(v0.41)。表内を圧迫しない
+    // よう、開く時は窓幅をドロワー分広げ、閉じたら元の幅へ戻す(v0.42)。
     void togglePlaylistDrawer (bool show)
     {
+        if (show == playlistDrawerShown)
+        {
+            if (playlistPanel != nullptr)
+                playlistPanel->setVisible (show);
+            resized();
+            repaint();
+            return;
+        }
         playlistDrawerShown = show;
         if (playlistPanel != nullptr)
             playlistPanel->setVisible (show);
-        resized();
+        const int delta = playlistDrawerWidth + 10;
+        setSize (juce::jmax (1100, getWidth() + (show ? delta : -delta)),
+                 getHeight());
+        if (show) // 広げた分が画面右へはみ出す時は窓を左へ寄せる
+            if (auto* w = findParentComponentOfClass<juce::DocumentWindow>())
+                if (auto* disp = juce::Desktop::getInstance().getDisplays()
+                                     .getDisplayForRect (w->getBounds()))
+                {
+                    const auto user = disp->userArea;
+                    if (w->getRight() > user.getRight())
+                        w->setTopLeftPosition (
+                            juce::jmax (user.getX(),
+                                        user.getRight() - w->getWidth()),
+                            w->getY());
+                }
         repaint();
     }
     void openPlaylistWindow()
@@ -7875,10 +8084,10 @@ private:
             juce::TextButton addButton { juce::String::fromUTF8 ("曲を追加…") };
             juce::TextButton removeButton { juce::String::fromUTF8 ("選択を削除") };
             juce::TextButton clearButton { juce::String::fromUTF8 ("全消去") };
-            juce::TextButton prevButton { juce::String::fromUTF8 ("⏮") };
-            juce::TextButton playButton { juce::String::fromUTF8 ("▶") };
-            juce::TextButton stopButton { juce::String::fromUTF8 ("⏹") };
-            juce::TextButton nextButton { juce::String::fromUTF8 ("⏭") };
+            PlayerIconButton prevButton { PlayerIconButton::Kind::prev };
+            PlayerIconButton playButton { PlayerIconButton::Kind::play };
+            PlayerIconButton stopButton { PlayerIconButton::Kind::stop };
+            PlayerIconButton nextButton { PlayerIconButton::Kind::next };
             juce::TextButton closeButton { juce::String::fromUTF8 ("✕") };
             juce::TextButton repeatButton, shuffleButton;
             juce::TextButton aButton { "A" }, bButton { "B" };
@@ -7894,7 +8103,8 @@ private:
                 closeButton.onClick = [this] { owner.togglePlaylistDrawer (false); };
                 closeButton.setWantsKeyboardFocus (false);
                 addAndMakeVisible (closeButton);
-                for (auto* b : { &prevButton, &playButton, &stopButton,
+                for (juce::TextButton* b : std::initializer_list<juce::TextButton*> {
+                                 &prevButton, &playButton, &stopButton,
                                  &nextButton, &aButton, &bButton })
                 { b->setComponentID ("icon"); b->setWantsKeyboardFocus (false); }
                 posLabel.setFont (ui::fontBody());
@@ -8028,8 +8238,24 @@ private:
                 pitchSlider.stepAmount = 1.0; // バー左右クリックで半音増減
                 pitchSlider.setValue (owner.playerPitch.load(),
                                       juce::dontSendNotification);
-                pitchSlider.setTextValueSuffix (
-                    juce::String::fromUTF8 (" 半音"));
+                // 音程は#2/♭4表記(v0.42。たみ指定)
+                pitchSlider.textFromValueFunction = [] (double v)
+                {
+                    const int n = (int) std::lround (v);
+                    if (n > 0) return "#" + juce::String (n);
+                    if (n < 0) return juce::String::fromUTF8 ("♭")
+                                      + juce::String (-n);
+                    return juce::String ("0");
+                };
+                pitchSlider.valueFromTextFunction = [] (const juce::String& t)
+                {
+                    auto u = t.trim();
+                    if (u.startsWith ("#")) return u.substring (1).getDoubleValue();
+                    if (u.startsWith (juce::String::fromUTF8 ("♭"))
+                        || u.startsWithIgnoreCase ("b"))
+                        return -u.substring (1).getDoubleValue();
+                    return u.getDoubleValue();
+                };
                 pitchSlider.setDoubleClickReturnValue (true, 0.0);
                 pitchSlider.onValueChange = [this]
                 { owner.playerPitch.store ((int) std::lround (pitchSlider.getValue())); };
@@ -8067,7 +8293,7 @@ private:
                 const auto name = row < (int) owner.playlist.size()
                     ? owner.playlist[(size_t) row].getFileName() : juce::String();
                 g.drawText ((row == owner.playlistIndex
-                                 ? juce::String::fromUTF8 ("▶ ") : juce::String::fromUTF8 ("　"))
+                                 ? juce::String ("> ") : juce::String ("  "))
                                 + juce::String (row + 1) + ". " + name,
                             8, 0, w - 16, h, juce::Justification::centredLeft);
             }
@@ -8081,9 +8307,9 @@ private:
                                         ? owner.playerLoadedName
                                         : juce::String::fromUTF8 ("（曲が選ばれていません）"),
                                     juce::dontSendNotification);
-                playButton.setButtonText (owner.playerPlaying.load()
-                    ? juce::String::fromUTF8 ("⏸")
-                    : juce::String::fromUTF8 ("▶"));
+                playButton.setKind (owner.playerPlaying.load()
+                    ? PlayerIconButton::Kind::pause
+                    : PlayerIconButton::Kind::play);
                 static const char* rep[3] = { "リピート: なし", "リピート: 1曲",
                                               "リピート: 全曲" };
                 repeatButton.setButtonText (juce::String::fromUTF8 (
@@ -8406,7 +8632,7 @@ private:
             juce::String::fromUTF8 ("<button class=\"pbtn\" data-a=\"clearAB\">A/B解除</button></div>") +
             juce::String::fromUTF8 ("<div class=\"lbl\">速度 <span id=\"pspeedv\">1.00x</span>（音程は変わりません）</div>") +
             "<input type=\"range\" id=\"pspeed\" min=\"0.25\" max=\"2\" step=\"0.05\" value=\"1\">" +
-            juce::String::fromUTF8 ("<div class=\"lbl\">音程 <span id=\"ppitchv\">0 半音</span></div>") +
+            juce::String::fromUTF8 ("<div class=\"lbl\">音程 <span id=\"ppitchv\">0</span></div>") +
             "<input type=\"range\" id=\"ppitch\" min=\"-12\" max=\"12\" step=\"1\" value=\"0\">" +
             juce::String::fromUTF8 ("<p style=\"color:#a3b9d1\">曲の追加はPC側のプレイリスト窓から。") +
             juce::String::fromUTF8 ("流すにはチャンネルのaudio typeを「音声ファイル（プレイリスト）」に。</p>") +
@@ -8511,13 +8737,14 @@ private:
             "ppitch.addEventListener('lostpointercapture',qrel);"
             "ppitch.addEventListener('input',()=>{const v=ppitch.value;"
             "ppitch.dataset.hold=String(Date.now()+1200);" +
-            juce::String::fromUTF8 ("document.getElementById('ppitchv').textContent=v+' 半音';") +
+            juce::String::fromUTF8 ("document.getElementById('ppitchv').textContent=fmtPitch(v);") +
             "post('/player?a=pitch&v='+v)});"
             "let sdeb=null;"
             "pspeed.addEventListener('input',()=>{const v=pspeed.value;"
             "pspeed.dataset.hold=String(Date.now()+1200);"
             "document.getElementById('pspeedv').textContent=Number(v).toFixed(2)+'x';"
-            "clearTimeout(sdeb);sdeb=setTimeout(()=>post('/player?a=speed&v='+v),80);});"
+            "clearTimeout(sdeb);sdeb=setTimeout(()=>post('/player?a=speed&v='+v),80);});" +
+            juce::String::fromUTF8 ("const fmtPitch=v=>{v=Math.round(v);return v>0?'#'+v:(v<0?'♭'+(-v):'0')};") +
             "const fmt=s=>{s=Math.max(0,Math.floor(s));"
             "return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};"
             "async function poll(){try{"
@@ -8547,7 +8774,7 @@ private:
             "document.getElementById('pspeedv').textContent=Number(p.speed).toFixed(2)+'x';}"
             "if(!ppitch.dataset.drag&&!(Number(ppitch.dataset.hold||0)>Date.now()))"
             "{ppitch.value=p.pitch;" +
-            juce::String::fromUTF8 ("document.getElementById('ppitchv').textContent=p.pitch+' 半音';}") +
+            juce::String::fromUTF8 ("document.getElementById('ppitchv').textContent=fmtPitch(p.pitch);}") +
             "}catch(_){}}"
             "poll();setInterval(poll,700);"
             "</script></body></html>";
@@ -10399,9 +10626,9 @@ private:
                 miniPosLabel.setText (playerTimeText (playerPositionSec())
                                           + " / " + playerTimeText (playerDurationSec()),
                                       juce::dontSendNotification);
-                miniPlayButton.setButtonText (playerPlaying.load()
-                    ? juce::String::fromUTF8 ("⏸")
-                    : juce::String::fromUTF8 ("▶"));
+                miniPlayButton.setKind (playerPlaying.load()
+                    ? PlayerIconButton::Kind::pause
+                    : PlayerIconButton::Kind::play);
                 {   // 再生バーとA/B・シャッフル・リピート表示(v0.41)
                     const double dur = playerDurationSec();
                     const double pos = playerPositionSec();
@@ -10418,8 +10645,9 @@ private:
                     lit (miniShuffleButton, playerShuffle.load(), ui::cyan);
                     const int repMode = playerRepeat.load();
                     lit (miniRepeatButton, repMode != 0, ui::cyan);
-                    miniRepeatButton.setButtonText (juce::String::fromUTF8 (
-                        repMode == 1 ? "🔂" : "🔁")); // 1曲/全曲・オフ
+                    miniRepeatButton.setKind (repMode == 1
+                        ? PlayerIconButton::Kind::repeatOne
+                        : PlayerIconButton::Kind::repeat); // 1曲/全曲・オフ
                 }
             }
         }
@@ -10997,18 +11225,22 @@ private:
     std::array<std::array<float, olaSize>, 2> olaBuf {};
     juce::int64 olaReadPos = 0;      // 出力側の読み位置(絶対サンプル)
     juce::int64 olaNextGrain = 0;    // 次の粒を置く出力位置
-    double olaSourcePos = 0.0;       // 次の粒の元位置(ファイル側サンプル)
+    double olaSourcePos = 0.0;       // 次の粒の基準位置(ファイル側サンプル)
+    double olaPrevGrainPos = -1.0;   // 前の粒を実際に取った位置(v0.42)
+    // 遅くした時の籠り/音量低下の補正用ハイシェルフ状態(v0.42)
+    float olaShelfDb = 0.0f, olaMakeup = 1.0f;
+    float olaShelfX1[2] {}, olaShelfX2[2] {}, olaShelfY1[2] {}, olaShelfY2[2] {};
     bool olaActive = false;
     std::atomic<bool> olaResetPending { false };
     // 表の下部ミニプレイヤー(v0.40): 音声ファイルchがある時だけ出す
     juce::Label miniTitleLabel, miniPosLabel;
-    juce::TextButton miniPrevButton { juce::String::fromUTF8 ("⏮") };
-    juce::TextButton miniPlayButton { juce::String::fromUTF8 ("▶") };
-    juce::TextButton miniStopButton { juce::String::fromUTF8 ("⏹") };
-    juce::TextButton miniNextButton { juce::String::fromUTF8 ("⏭") };
+    PlayerIconButton miniPrevButton { PlayerIconButton::Kind::prev };
+    PlayerIconButton miniPlayButton { PlayerIconButton::Kind::play };
+    PlayerIconButton miniStopButton { PlayerIconButton::Kind::stop };
+    PlayerIconButton miniNextButton { PlayerIconButton::Kind::next };
     juce::TextButton miniAButton { "A" }, miniBButton { "B" };
-    juce::TextButton miniShuffleButton { juce::String::fromUTF8 ("🔀") };
-    juce::TextButton miniRepeatButton { juce::String::fromUTF8 ("🔁") };
+    PlayerIconButton miniShuffleButton { PlayerIconButton::Kind::shuffle };
+    PlayerIconButton miniRepeatButton { PlayerIconButton::Kind::repeat };
     juce::TextButton miniOpenButton { juce::String::fromUTF8 ("プレイリスト") };
     SeekBar miniSeekBar; // 表下部の再生バー(v0.41)
     bool miniPlayerShown = false;
@@ -11020,6 +11252,8 @@ private:
     juce::int64 playerKeyArrowLast[4] = {};
     std::unique_ptr<juce::Component> playlistPanel; // 右ドロワー(v0.41)
     bool playlistDrawerShown = false;
+    // ドロワーは表内を圧迫せず、窓を広げて右外側に生やす(v0.42)
+    static constexpr int playlistDrawerWidth = 480;
     std::atomic<float> playerGain { 0.7f };     // 初期は控えめ（爆音防止）
     std::atomic<double> playerLoopA { -1.0 };   // 秒。-1=未設定
     std::atomic<double> playerLoopB { -1.0 };
@@ -11059,7 +11293,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.41.0"; }
+    const juce::String getApplicationVersion() override { return "0.42.0"; }
     void initialise (const juce::String&) override
     {
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)
