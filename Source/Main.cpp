@@ -7861,7 +7861,18 @@ private:
         if (semis >= 7)       grainFactor *= 0.85;
         else if (semis <= -7) grainFactor *= 1.15;
         const int normalGrain = round64 (baseGrain * grainFactor);
-        int lastGrain = normalGrain, lastHop = normalGrain / 4;
+        // 軽度変更モード(v0.44): 男性Vo→女性用ピッチ(#2〜4)や
+        // 速度0.85〜0.95x付近を最優先にパリパリを消す妥協点。
+        // シミュレーション比較(合成Vo+伴奏+ドラム、0.85/0.90/0.95x・
+        // #2/#3/#4)で、重なり75%→87.5%(送り粒/8)がクリック指標を
+        // 約1〜4割下げ、窓をHann^0.65にするとさらに下がった。
+        // 代償は高域が少し痩せる(重心低下)ため、下のシェルフで補う。
+        // 過渡音保護は軽度域では誤検出の粒短縮が逆にパリパリの
+        // 一因だったため止め、極端な変更時だけ使う。
+        const bool mild = speed >= 0.78 && speed <= 1.12
+                          && semis >= -6 && semis <= 6;
+        const int hopDivisor = mild ? 8 : 4;
+        int lastGrain = normalGrain, lastHop = normalGrain / hopDivisor;
         // 短絡でexchangeが飛ぶと次ブロックでもう一度リセットされ、
         // 冒頭が繰り返されていたため、先に必ず消費する(v0.40.1)
         const bool olaReset = olaResetPending.exchange (false);
@@ -7896,14 +7907,19 @@ private:
             const float frac = (float) (pos - (double) i0);
             return in[i0] * (1.0f - frac) + in[i0 + 1] * frac;
         };
-        // ピッチ上げ時の簡易アンチエイリアス付き読み(v0.43)
+        // ピッチ上げ時の簡易アンチエイリアス付き読み(v0.43)。
+        // v0.44: #2で既にパリパリが出ていたため、半音数に応じて
+        // 幅を広げる(#2で約0.48、#4で約0.57、#12で0.65)。
+        // 広げ過ぎると籠るため、シェルフ補正とセットの妥協点。
+        const double aaWidth = 0.40 + 0.25 * juce::jmin (1.0,
+            juce::jmax (0, semis) / 6.0);
         auto readGrain = [&] (const float* in, double pos) -> float
         {
-            if (srcStep <= 1.05)
+            if (srcStep <= 1.03)
                 return readAt (in, pos);
-            return 0.25f * (readAt (in, pos - 0.4 * srcStep)
+            return 0.25f * (readAt (in, pos - aaWidth * srcStep)
                             + 2.0f * readAt (in, pos)
-                            + readAt (in, pos + 0.4 * srcStep));
+                            + readAt (in, pos + aaWidth * srcStep));
         };
         // 末尾待ちの間に1曲リピート/A-Bが有効になったら通常再生へ戻す
         if (olaEndedPending && (abValid || playerRepeat.load() == 1))
@@ -7932,6 +7948,7 @@ private:
             // 過渡音検出(v0.43): 粒の範囲を短い窓で見て、直前窓より
             // 急に大きくなった所があればアタックとみなす
             bool transient = false;
+            if (! mild) // 軽度域では誤検出がパリパリの一因(v0.44)
             {
                 const int winSamp = juce::jmax (64, (int) std::lround (128.0 * fileScale));
                 const double span = normalGrain * srcStep;
@@ -7957,7 +7974,7 @@ private:
             }
             const int grain = transient ? round64 (baseGrain * 0.70)
                                         : normalGrain;
-            const int hop = grain / 4;
+            const int hop = grain / hopDivisor;
             lastGrain = grain;
             lastHop = hop;
             double grainPos = olaSourcePos;
@@ -7991,7 +8008,10 @@ private:
                         double tp = olaPrevGrainPos
                                     + (prevHop + k * cmpStep) * srcStep;
                         if (! wrapPos (tp)) tp = olaPrevGrainPos;
-                        target[c][k] = readLin (in, tp);
+                        // 重なり区間の頭ほど重く見る(v0.44)。
+                        // 境界付近が合っていないとパリパリになるため
+                        const double kw = 1.0 - 0.5 * k / juce::jmax (1, cmpN);
+                        target[c][k] = (float) (readLin (in, tp) * kw);
                         eTail += (double) target[c][k] * target[c][k];
                     }
                 }
@@ -8005,7 +8025,8 @@ private:
                         {
                             double cp = cand + k * cmpStep * srcStep;
                             if (! wrapPos (cp)) cp = cand;
-                            const double v = readLin (in, cp);
+                            const double kw = 1.0 - 0.5 * k / juce::jmax (1, cmpN);
+                            const double v = readLin (in, cp) * kw;
                             dot += (double) target[c][k] * v;
                             eCand += v * v;
                         }
@@ -8035,9 +8056,13 @@ private:
                     break; // 曲末尾の粒は途中まで
                 double wrapped = sp;
                 if (! wrapPos (wrapped)) break;
-                const float w = 0.5f - 0.5f * std::cos (
+                const float hann = 0.5f - 0.5f * std::cos (
                     2.0f * juce::MathConstants<float>::pi * (float) i
                     / (float) grain); // Hann窓(周期形)
+                // 軽度域はHann^0.65(v0.44): 端の立ち上がりを少し
+                // 緩めて粒境界の段差を減らす。窓和正規化があるため
+                // 音量は保たれる
+                const float w = mild ? std::pow (hann, 0.65f) : hann;
                 const int idx = (int) ((olaNextGrain + i) & (olaSize - 1));
                 olaBuf[0][(size_t) idx] += readGrain (inL, wrapped) * w;
                 olaBuf[1][(size_t) idx] += readGrain (inR, wrapped) * w;
@@ -8058,7 +8083,12 @@ private:
             // 粒の間引きで高域が痩せる分を少し戻す
             const float targetDb = 9.0f * stretch
                 + (speed > 1.0 ? (float) (3.0 * juce::jmin (0.5, speed - 1.0))
-                               : 0.0f);
+                               : 0.0f)
+                // v0.44: 軽度域の重なり87.5%+AA拡大で高域が痩せる分と、
+                // ピッチ上げで痩せる分を少し戻す(#4で約+2.6dB)
+                + (mild ? 1.2f : 0.0f)
+                + (semis > 0 ? (float) juce::jmin (2.1, 0.35 * semis)
+                             : 0.0f);
             const float targetMakeup = 1.0f + 0.55f * stretch * stretch
                 + (speed > 1.0 ? (float) (0.10 * juce::jmin (1.0, speed - 1.0))
                                : 0.0f);
@@ -11511,7 +11541,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.43.1"; }
+    const juce::String getApplicationVersion() override { return "0.44.0"; }
     void initialise (const juce::String&) override
     {
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)
