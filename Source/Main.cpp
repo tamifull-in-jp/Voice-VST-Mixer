@@ -1,3 +1,8 @@
+// Windowsのmin/maxマクロがstd::min/std::maxを壊すのを防ぐ(v0.46.1)。
+// objidl.h等を後からincludeするため、JUCEヘッダより前に定義する。
+#ifndef NOMINMAX
+ #define NOMINMAX
+#endif
 #include <JuceHeader.h>
 #include <atomic>
 #include <functional>
@@ -827,8 +832,8 @@ namespace qr
         auto pushByte = [&finalBits] (int b)
         { for (int i = 7; i >= 0; --i) finalBits.push_back (((b >> i) & 1) != 0); };
         size_t maxData = 0, maxEcc = 0;
-        for (auto& b : blocks) maxData = std::max (maxData, b.size());
-        for (auto& e : eccs)   maxEcc  = std::max (maxEcc, e.size());
+        for (auto& b : blocks) maxData = (std::max) (maxData, b.size());
+        for (auto& e : eccs)   maxEcc  = (std::max) (maxEcc, e.size());
         for (size_t i = 0; i < maxData; ++i)
             for (auto& b : blocks) if (i < b.size()) pushByte (b[i]);
         for (size_t i = 0; i < maxEcc; ++i)
@@ -856,7 +861,7 @@ namespace qr
                 for (int dy = -4; dy <= 4; ++dy)
                     for (int dx = -4; dx <= 4; ++dx)
                     {
-                        const int d = std::max (std::abs (dx), std::abs (dy));
+                        const int d = (std::max) (std::abs (dx), std::abs (dy));
                         set (cx + dx, cy + dy, d != 2 && d != 4);
                     }
             };
@@ -869,7 +874,7 @@ namespace qr
                     for (int dy = -2; dy <= 2; ++dy)
                         for (int dx = -2; dx <= 2; ++dx)
                             set (cx + dx, cy + dy,
-                                 std::max (std::abs (dx), std::abs (dy)) != 1);
+                                 (std::max) (std::abs (dx), std::abs (dy)) != 1);
                 }
             // 形式情報の予約(値はマスク決定後に書く)
             for (int i = 0; i <= 5; ++i) set (8, i, false);
@@ -7961,7 +7966,7 @@ private:
         // このブロック+粒1つ分先まで粒を置く
         // リングバッファを一周して未読分を上書きしない範囲まで置く
         const juce::int64 placeLimit = olaReadPos
-            + std::min<juce::int64> (num + normalGrain,
+            + (std::min<juce::int64>) (num + normalGrain,
                                        olaSize - normalGrain - 64);
         while (olaNextGrain < placeLimit && ! olaEndedPending)
         {
@@ -8152,14 +8157,14 @@ private:
                 (int) std::lround (6144.0 * srScale / 64.0) * 64);
             const int lowHop = lowGrain / 8;
             juce::int64 lowPlaceLimit = olaReadPos
-                + std::min<juce::int64> (num + lowGrain,
+                + (std::min<juce::int64>) (num + lowGrain,
                                            olaSize - lowGrain - 64);
             // 対応する高域粒が置かれた所までしか置かない。
             // 曲末尾で高域が止まった後は上限を外し、低域の尾を
             // 最後のずれ量のまま出し切る(外さないと終了判定に
             // 届かず曲が終わらない)。
             if (! olaEndedPending)
-                lowPlaceLimit = std::min (lowPlaceLimit, olaNextGrain);
+                lowPlaceLimit = (std::min) (lowPlaceLimit, olaNextGrain);
             while (olaLowNextGrain < lowPlaceLimit && ! olaLowEndedPending)
             {
                 if (! wrapPos (olaLowSourcePos))
@@ -8172,7 +8177,7 @@ private:
                 }
                 // 直近の高域粒(開始位置<=低域粒の開始)のずれ量を継ぐ
                 double grainPos = olaLowSourcePos;
-                const int histN = std::min (olaHistCount, olaHistSize);
+                const int histN = (std::min) (olaHistCount, olaHistSize);
                 for (int i = 0; i < histN; ++i)
                 {
                     const int idx = (olaHistCount - 1 - i) % olaHistSize;
