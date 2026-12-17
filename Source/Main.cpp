@@ -7858,8 +7858,6 @@ private:
             olaLowEndedPending = false;
             olaHistCount = 0; // v0.45.1 高域粒の位置履歴
             olaSplitMode = mild;
-            olaLowDev = 0.0; olaLowDevInit = false; // v0.46
-            olaLowEnv = olaLowTarget = 0.0f; olaLowDynGain = 1.0f;
             olaShelfDb = 0.0f;
             olaMakeup = 1.0f;
             for (int c = 0; c < 2; ++c)
@@ -8190,19 +8188,10 @@ private:
                         break;
                     }
                 }
-                // ずれ量を平滑化(v0.46): 高域粒のずれは256サンプル
-                // ごとに跳ぶため、そのまま低域粒へ使うと低域の位相が
-                // 粒ごとにずれて振幅が揺れる。低域側だけ緩やかに
-                // 追従させ、跳びをならす(LR4で帯域外漏れが小さいため
-                // 高域との小さな時間差は干渉しにくい)。
-                {
-                    const double targetDev = grainPos - olaLowSourcePos;
-                    if (! olaLowDevInit)
-                    { olaLowDev = targetDev; olaLowDevInit = true; }
-                    else
-                        olaLowDev += (targetDev - olaLowDev) * 0.30;
-                    grainPos = olaLowSourcePos + olaLowDev;
-                }
+                // v0.47: v0.46のずれ平滑化は実機で揺れが悪化したため
+                // 撤去し、v0.45.1通り高域粒のずれ量をそのまま共有する。
+                // 平滑化すると低域だけ高域と数msずれた位置の音になり、
+                // クロスオーバー付近で干渉してうねりが増えたとみられる。
                 int loScratchStart = 0;
                 const int loScratchCount = computeBand (
                     grainPos, grainPos + lowGrain * srcStep,
@@ -8293,39 +8282,14 @@ private:
             olaBuf[1][(size_t) idx] = 0.0f;
             olaWinBuf[(size_t) idx] = 0.0f;
             // 低域ストリームを足す(v0.45)。窓和正規化は別々に。
-            // 動的低域補正(v0.46): 静的なEQブーストは平均を持ち上げる
-            // だけで揺れの比率は変わらない(シミュレーション確認)。
-            // 低域包絡が遅い目標より沈んだ所だけ緩やかに持ち上げ、
-            // 膨らんだ所は少し抑える。持ち上げは最大約+3.5dB、
-            // 無音付近では効かせない(ポンピング/ノイズ持ち上げ防止)。
+            // v0.47: v0.46の動的低域補正(EQ的な持ち上げ)は実機で
+            // 揺れが悪化したため撤去。補正ゲイン自体のうねりが
+            // バスの強弱に重なって聞こえたとみられる。
             {
                 const float lowNorm = outGain
                     / juce::jmax (olaLowWinBuf[(size_t) idx], 0.9f);
-                float lowL = olaLowBuf[0][(size_t) idx] * lowNorm;
-                float lowR = olaLowBuf[1][(size_t) idx] * lowNorm;
-                if (olaSplitMode)
-                {
-                    const float inst = std::sqrt (0.5f * (lowL * lowL
-                                                           + lowR * lowR));
-                    const float envCoeff = (float) std::exp (-1.0 / (0.045 * sr));
-                    const float tgtCoeff = (float) std::exp (-1.0 / (0.350 * sr));
-                    olaLowEnv = envCoeff * olaLowEnv + (1.0f - envCoeff) * inst;
-                    olaLowTarget = tgtCoeff * olaLowTarget
-                                   + (1.0f - tgtCoeff) * inst;
-                    float want = std::pow ((olaLowTarget + 0.004f)
-                                               / (olaLowEnv + 0.004f), 0.45f);
-                    want = juce::jlimit (0.75f, 1.50f, want);
-                    const float gate = juce::jlimit (0.0f, 1.0f,
-                        (olaLowTarget - 0.012f) / 0.030f);
-                    want = 1.0f + (want - 1.0f) * gate;
-                    const float gCoeff = (float) std::exp (-1.0 / (0.025 * sr));
-                    olaLowDynGain = gCoeff * olaLowDynGain
-                                    + (1.0f - gCoeff) * want;
-                }
-                else
-                    olaLowDynGain += (1.0f - olaLowDynGain) * 0.001f;
-                vL += lowL * olaLowDynGain;
-                vR += lowR * olaLowDynGain;
+                vL += olaLowBuf[0][(size_t) idx] * lowNorm;
+                vR += olaLowBuf[1][(size_t) idx] * lowNorm;
                 olaLowBuf[0][(size_t) idx] = 0.0f;
                 olaLowBuf[1][(size_t) idx] = 0.0f;
                 olaLowWinBuf[(size_t) idx] = 0.0f;
@@ -8512,7 +8476,7 @@ private:
             PlayerIconButton repeatButton { PlayerIconButton::Kind::repeat };
             PlayerIconButton shuffleButton { PlayerIconButton::Kind::shuffle };
             juce::TextButton aButton { "A" }, bButton { "B" };
-            juce::TextButton abClearButton { "A/B\u2715" };
+            juce::TextButton abClearButton { juce::String::fromUTF8 ("A/B✕") }; // v0.47 \uエスケープ単体だと文字化けしたためfromUTF8化
             SeekBar seekBar; // A/B区間が青くなる再生バー(v0.41)
             juce::Slider gainSlider;
             StepSlider speedSlider, pitchSlider; // バークリックで一定量増減(v0.40)
@@ -11706,10 +11670,6 @@ private:
     std::array<double, olaHistSize> olaHistPos {};
     int olaHistCount = 0;
     bool olaSplitMode = false; // 低域分割中か(軽度域のみ v0.45.1)
-    // 低域の揺れ対策(v0.46): 共有ずれ量の平滑化と動的低域補正の状態
-    double olaLowDev = 0.0;
-    bool olaLowDevInit = false;
-    float olaLowEnv = 0.0f, olaLowTarget = 0.0f, olaLowDynGain = 1.0f;
     juce::int64 olaReadPos = 0;      // 出力側の読み位置(絶対サンプル)
     juce::int64 olaNextGrain = 0;    // 次の粒を置く出力位置
     double olaSourcePos = 0.0;       // 次の粒の基準位置(ファイル側サンプル)
