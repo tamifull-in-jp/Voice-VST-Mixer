@@ -3499,7 +3499,7 @@ public:
                 text.setReadOnly (true);
                 text.setScrollbarsShown (true);
                 text.setFont (ui::fontNote()); // v0.45 説明文は大きく
-                text.setLineSpacing (1.4f);
+                text.setLineSpacing (1.15f); // v0.46 縦長に見えるため詰める
                 text.setIndents (16, 14);
                 text.setText (juce::String::fromUTF8 (
                     "同じ処理済みの声を、ゲームにも配信にも届けるミキサーです。\n\n"
@@ -3663,7 +3663,7 @@ public:
                 note.setReadOnly (true);
                 note.setScrollbarsShown (true);
                 note.setFont (ui::fontNote()); // v0.45 説明文は大きく
-                note.setLineSpacing (1.4f);
+                note.setLineSpacing (1.15f); // v0.46 縦長に見えるため詰める
                 note.setIndents (16, 14);
                 note.setColour (juce::TextEditor::backgroundColourId, ui::inset);
                 note.setColour (juce::TextEditor::textColourId, ui::text);
@@ -3807,7 +3807,7 @@ public:
                 note.setReadOnly (true);
                 note.setScrollbarsShown (true);
                 note.setFont (ui::fontNote()); // v0.45 説明文は大きく
-                note.setLineSpacing (1.4f);
+                note.setLineSpacing (1.15f); // v0.46 縦長に見えるため詰める
                 note.setIndents (16, 14);
                 note.setColour (juce::TextEditor::backgroundColourId, ui::inset);
                 note.setColour (juce::TextEditor::textColourId, ui::text);
@@ -7826,7 +7826,11 @@ private:
         // 短絡でexchangeが飛ぶと次ブロックでもう一度リセットされ、
         // 冒頭が繰り返されていたため、先に必ず消費する(v0.40.1)
         const bool olaReset = olaResetPending.exchange (false);
-        if (! olaActive || olaReset)
+        // 軽度域/極端値の境界を跨いだら粒を捨てて組み直す(v0.45.1)。
+        // 分割(低域別ストリーム)は軽度域だけ。極端値では従来の
+        // 1ストリームに戻す(長い低域粒の重なりで低域が痩せるため
+        // シミュレーションで確認)。混ぜると低域が二重になる。
+        if (! olaActive || olaReset || mild != olaSplitMode)
         {
             for (auto& chBuf : olaBuf) chBuf.fill (0.0f);
             olaWinBuf.fill (0.0f);
@@ -7847,6 +7851,10 @@ private:
             olaLowPrevGrain = 0;
             olaLowPrevHop = 0;
             olaLowEndedPending = false;
+            olaHistCount = 0; // v0.45.1 高域粒の位置履歴
+            olaSplitMode = mild;
+            olaLowDev = 0.0; olaLowDevInit = false; // v0.46
+            olaLowEnv = olaLowTarget = 0.0f; olaLowDynGain = 1.0f;
             olaShelfDb = 0.0f;
             olaMakeup = 1.0f;
             for (int c = 0; c < 2; ++c)
@@ -7879,55 +7887,69 @@ private:
                             + 2.0f * readAt (in, pos)
                             + readAt (in, pos + aaWidth * srcStep));
         };
-        // 低域抽出(v0.45): 粒の範囲+プリロール分を2次バターワース
-        // ローパス(180Hz、ファイル側サンプル列)へ通し、整数位置の
-        // 低域成分をスクラッチへ作る。高域側は「原音-低域」で作るため、
-        // 粒位置が同じなら足して原音に戻る(クロスオーバーで痩せない)。
-        const double lpW0 = 2.0 * juce::MathConstants<double>::pi
+        // 帯域抽出(v0.45.1): 粒の範囲+プリロール分を180Hzの
+        // Linkwitz-Riley 4次クロスオーバー(2次バターワース2段)へ
+        // 通し、低域/高域成分をスクラッチへ作る。v0.45の
+        // 「高域=原音-低域(2次LP)」は位相遅れのため低域側にも
+        // 高域成分が大きく残り、低域/高域で粒位置がずれると
+        // 干渉してバスが消えたり膨らんだりした(シミュレーション:
+        // 110Hz正弦でRMSが約1/4、音楽信号で+38%)。LR4は帯域外の
+        // 漏れが小さく、足すとほぼ平坦に戻る。
+        const double xoW0 = 2.0 * juce::MathConstants<double>::pi
                             * 180.0 / juce::jmax (8000.0, playerFileRate);
-        const double lpAlpha = std::sin (lpW0) / (2.0 * 0.7071);
-        const double lpCos = std::cos (lpW0);
-        const double lpB0 = (1.0 - lpCos) / 2.0, lpB1 = 1.0 - lpCos;
-        const double lpB2 = lpB0;
-        const double lpA0 = 1.0 + lpAlpha, lpA1 = -2.0 * lpCos;
-        const double lpA2 = 1.0 - lpAlpha;
-        auto computeLow = [&] (double startPos, double endPos,
-                               int& scratchStart) -> int
+        const double xoAlpha = std::sin (xoW0) / (2.0 * 0.7071);
+        const double xoCos = std::cos (xoW0);
+        const double xoA0 = 1.0 + xoAlpha, xoA1 = -2.0 * xoCos;
+        const double xoA2 = 1.0 - xoAlpha;
+        // lowBand=true: LP2段→olaLowScratch / false: HP2段→olaHighScratch
+        auto computeBand = [&] (double startPos, double endPos,
+                                int& scratchStart, bool lowBand) -> int
         {
+            const double b0 = lowBand ? (1.0 - xoCos) / 2.0
+                                      : (1.0 + xoCos) / 2.0;
+            const double b1 = lowBand ? (1.0 - xoCos) : -(1.0 + xoCos);
+            const double b2 = b0;
             const int preroll = (int) std::lround (4096.0 * fileScale);
             scratchStart = (int) std::floor (startPos);
             const int from = scratchStart - preroll;
             int count = (int) std::ceil (endPos) - scratchStart + 2;
             count = juce::jlimit (0, olaLowScratchSize, count);
             double x1[2] = {}, x2[2] = {}, y1[2] = {}, y2[2] = {};
-            for (int p = from; p < scratchStart + count; ++p)
+            double u1[2] = {}, u2[2] = {}, v1[2] = {}, v2[2] = {};
+            for (int pp = from; pp < scratchStart + count; ++pp)
             {
-                double wp = (double) p;
+                double wp = (double) pp;
                 const bool ok = wrapPos (wp);
                 for (int c = 0; c < 2; ++c)
                 {
                     const double x = ok ? (double) readLin (c == 0 ? inL : inR, wp)
                                         : 0.0;
-                    const double y = (lpB0 * x + lpB1 * x1[c] + lpB2 * x2[c]
-                                      - lpA1 * y1[c] - lpA2 * y2[c]) / lpA0;
+                    const double y = (b0 * x + b1 * x1[c] + b2 * x2[c]
+                                      - xoA1 * y1[c] - xoA2 * y2[c]) / xoA0;
                     x2[c] = x1[c]; x1[c] = x;
                     y2[c] = y1[c]; y1[c] = y;
-                    if (p >= scratchStart)
-                        olaLowScratch[(size_t) c][(size_t) (p - scratchStart)]
-                            = (float) y;
+                    const double z = (b0 * y + b1 * u1[c] + b2 * u2[c]
+                                      - xoA1 * v1[c] - xoA2 * v2[c]) / xoA0;
+                    u2[c] = u1[c]; u1[c] = y;
+                    v2[c] = v1[c]; v1[c] = z;
+                    if (pp >= scratchStart)
+                        (lowBand ? olaLowScratch : olaHighScratch)
+                            [(size_t) c][(size_t) (pp - scratchStart)]
+                            = (float) z;
                 }
             }
             return count;
         };
-        auto lowAt = [&] (int c, double pos, int scratchStart,
-                          int scratchCount) -> float
+        auto bandAt = [&] (bool lowBand, int c, double pos,
+                           int scratchStart, int scratchCount) -> float
         {
             const double rel = pos - (double) scratchStart;
             if (rel < 0.0 || rel >= (double) (scratchCount - 1))
-                return 0.0f; // 範囲外は低域なし(高域側が原音になる)
+                return 0.0f; // 範囲外はその帯域なし(粒の端で窓も小さい)
             const int i0 = (int) std::floor (rel);
             const float frac = (float) (rel - (double) i0);
-            const auto& buf = olaLowScratch[(size_t) c];
+            const auto& buf = (lowBand ? olaLowScratch : olaHighScratch)
+                                  [(size_t) c];
             return buf[(size_t) i0] * (1.0f - frac)
                    + buf[(size_t) (i0 + 1)] * frac;
         };
@@ -8060,10 +8082,29 @@ private:
                 }
                 grainPos = olaSourcePos + bestD;
             }
-            // 高域側の粒(v0.45): 原音から低域を引く
+            // 高域側の粒(v0.45.1): 軽度域はLR4高域、極端値では
+            // 従来通り原音そのまま(1ストリーム)
             int hiScratchStart = 0;
-            const int hiScratchCount = computeLow (
-                grainPos, grainPos + grain * srcStep, hiScratchStart);
+            const int hiScratchCount = mild
+                ? computeBand (grainPos, grainPos + grain * srcStep,
+                               hiScratchStart, false)
+                : 0;
+            auto readHigh = [&] (int c, const float* in, double sp,
+                                 double wrapped) -> float
+            {
+                if (! mild) return readGrain (in, wrapped);
+                if (srcStep <= 1.03)
+                    return bandAt (false, c, sp, hiScratchStart,
+                                   hiScratchCount);
+                // ピッチ上げ時の簡易AA(v0.43)を高域スクラッチにも
+                return 0.25f * (bandAt (false, c, sp - aaWidth * srcStep,
+                                        hiScratchStart, hiScratchCount)
+                                + 2.0f * bandAt (false, c, sp,
+                                                 hiScratchStart,
+                                                 hiScratchCount)
+                                + bandAt (false, c, sp + aaWidth * srcStep,
+                                          hiScratchStart, hiScratchCount));
+            };
             for (int i = 0; i < grain; ++i)
             {
                 const double sp = grainPos + i * srcStep;
@@ -8080,32 +8121,45 @@ private:
                 // 音量は保たれる
                 const float w = mild ? std::pow (hann, 0.65f) : hann;
                 const int idx = (int) ((olaNextGrain + i) & (olaSize - 1));
-                olaBuf[0][(size_t) idx] += (readGrain (inL, wrapped)
-                    - lowAt (0, sp, hiScratchStart, hiScratchCount)) * w;
-                olaBuf[1][(size_t) idx] += (readGrain (inR, wrapped)
-                    - lowAt (1, sp, hiScratchStart, hiScratchCount)) * w;
+                olaBuf[0][(size_t) idx] += readHigh (0, inL, sp, wrapped) * w;
+                olaBuf[1][(size_t) idx] += readHigh (1, inR, sp, wrapped) * w;
                 olaWinBuf[(size_t) idx] += w; // 窓和正規化用(v0.43)
             }
             olaPrevGrainPos = grainPos;
             olaPrevGrain = grain;
             olaPrevHop = hop;
+            // 低域粒が同じずれ量を使えるよう位置を記録(v0.45.1)
+            if (olaHistCount >= (1 << 30)) // 長時間再生で溢れないよう
+                olaHistCount -= (1 << 30) / olaHistSize * olaHistSize;
+            olaHistStart[(size_t) (olaHistCount % olaHistSize)] = olaNextGrain;
+            olaHistPos[(size_t) (olaHistCount % olaHistSize)] = grainPos;
+            ++olaHistCount;
             olaNextGrain += hop;
             olaSourcePos += hop * speed * playerFileRate / sr;
         }
-        // 低域専用ストリーム(v0.45): 長い粒(約128ms)を87.5%重ね、
-        // 探索も広く・比較も長くして低域の位相を安定させる。
-        // シミュレーション(8分音符バス+キック+Vo)で、低域包絡の
-        // ばらつきが現行比で約6〜7%減。代償は低域の遅延が粒分増える
-        // ことと、わずかな低域レベル低下(下の1.12倍で補う)。
+        // 低域専用ストリーム(v0.45.1): 長い粒(約128ms)を87.5%重ねる。
+        // 粒位置は高域粒の波形合わせのずれ量をそのまま共有する。
+        // v0.45は低域側でも独立に探索(±1536・全帯域)していたため、
+        // 低域と高域のタイミングが数十ms単位でずれて干渉し、
+        // バスのレベルが暴れた。共有にするとクロスオーバー付近も
+        // 揃い、探索も無くなるのでCPUはv0.44並みに戻る
+        // (シミュレーション: 音楽信号RMSが単体比+38%→約0%、
+        // 110Hz正弦の相殺も解消、低域包絡のばらつきは改善維持)。
+        // 軽度域以外では置かない(上の境界リセット参照)。
+        if (mild)
         {
             const int lowGrain = juce::jlimit (2048, 12288,
                 (int) std::lround (6144.0 * srScale / 64.0) * 64);
             const int lowHop = lowGrain / 8;
-            const juce::int64 lowPlaceLimit = olaReadPos
+            juce::int64 lowPlaceLimit = olaReadPos
                 + std::min<juce::int64> (num + lowGrain,
                                            olaSize - lowGrain - 64);
-            const int lowSearch = juce::jlimit (256, 3072,
-                (int) std::lround (1536.0 * fileScale));
+            // 対応する高域粒が置かれた所までしか置かない。
+            // 曲末尾で高域が止まった後は上限を外し、低域の尾を
+            // 最後のずれ量のまま出し切る(外さないと終了判定に
+            // 届かず曲が終わらない)。
+            if (! olaEndedPending)
+                lowPlaceLimit = std::min (lowPlaceLimit, olaNextGrain);
             while (olaLowNextGrain < lowPlaceLimit && ! olaLowEndedPending)
             {
                 if (! wrapPos (olaLowSourcePos))
@@ -8116,69 +8170,38 @@ private:
                         : olaReadPos;
                     break;
                 }
+                // 直近の高域粒(開始位置<=低域粒の開始)のずれ量を継ぐ
                 double grainPos = olaLowSourcePos;
-                if (olaLowPrevGrainPos >= 0.0
-                    && olaLowSourcePos > lowSearch + 100.0
-                    && (abValid || playerRepeat.load() == 1
-                        || olaLowSourcePos + lowSearch + lowGrain * srcStep
-                               < (double) len))
+                const int histN = std::min (olaHistCount, olaHistSize);
+                for (int i = 0; i < histN; ++i)
                 {
-                    const int cmpStep = 4;
-                    const int cmpN = 512; // 2048サンプル分を比較
-                    const double kw0 = 1.0;
-                    float target[2][512];
-                    double eTail = 0.0;
-                    for (int c = 0; c < 2; ++c)
+                    const int idx = (olaHistCount - 1 - i) % olaHistSize;
+                    if (olaHistStart[(size_t) idx] <= olaLowNextGrain)
                     {
-                        const float* in = c == 0 ? inL : inR;
-                        for (int k = 0; k < cmpN; ++k)
-                        {
-                            const int prevHop = olaLowPrevHop > 0
-                                                    ? olaLowPrevHop : lowHop;
-                            double tp = olaLowPrevGrainPos
-                                        + (prevHop + k * cmpStep) * srcStep;
-                            if (! wrapPos (tp)) tp = olaLowPrevGrainPos;
-                            const double kw = kw0 - 0.5 * k / cmpN;
-                            target[c][k] = (float) (readLin (in, tp) * kw);
-                            eTail += (double) target[c][k] * target[c][k];
-                        }
+                        grainPos = olaHistPos[(size_t) idx]
+                            + (double) (olaLowNextGrain
+                                        - olaHistStart[(size_t) idx])
+                                  * speed * playerFileRate / sr;
+                        break;
                     }
-                    auto scoreAt = [&] (double cand) -> double
-                    {
-                        double dot = 0.0, eCand = 0.0;
-                        for (int c = 0; c < 2; ++c)
-                        {
-                            const float* in = c == 0 ? inL : inR;
-                            for (int k = 0; k < cmpN; ++k)
-                            {
-                                double cp = cand + k * cmpStep * srcStep;
-                                if (! wrapPos (cp)) cp = cand;
-                                const double kw = kw0 - 0.5 * k / cmpN;
-                                const double v = readLin (in, cp) * kw;
-                                dot += (double) target[c][k] * v;
-                                eCand += v * v;
-                            }
-                        }
-                        return dot / std::sqrt (eCand * eTail + 1.0e-12);
-                    };
-                    double bestScore = -1.0e30;
-                    int bestD = 0;
-                    for (int d = -lowSearch; d <= lowSearch; d += 4)
-                    {
-                        const double sc = scoreAt (olaLowSourcePos + d);
-                        if (sc > bestScore) { bestScore = sc; bestD = d; }
-                    }
-                    for (int d = bestD - 3; d <= bestD + 3; ++d)
-                    {
-                        if (d < -lowSearch || d > lowSearch) continue;
-                        const double sc = scoreAt (olaLowSourcePos + d);
-                        if (sc > bestScore) { bestScore = sc; bestD = d; }
-                    }
-                    grainPos = olaLowSourcePos + bestD;
+                }
+                // ずれ量を平滑化(v0.46): 高域粒のずれは256サンプル
+                // ごとに跳ぶため、そのまま低域粒へ使うと低域の位相が
+                // 粒ごとにずれて振幅が揺れる。低域側だけ緩やかに
+                // 追従させ、跳びをならす(LR4で帯域外漏れが小さいため
+                // 高域との小さな時間差は干渉しにくい)。
+                {
+                    const double targetDev = grainPos - olaLowSourcePos;
+                    if (! olaLowDevInit)
+                    { olaLowDev = targetDev; olaLowDevInit = true; }
+                    else
+                        olaLowDev += (targetDev - olaLowDev) * 0.30;
+                    grainPos = olaLowSourcePos + olaLowDev;
                 }
                 int loScratchStart = 0;
-                const int loScratchCount = computeLow (
-                    grainPos, grainPos + lowGrain * srcStep, loScratchStart);
+                const int loScratchCount = computeBand (
+                    grainPos, grainPos + lowGrain * srcStep,
+                    loScratchStart, true);
                 for (int i = 0; i < lowGrain; ++i)
                 {
                     const double sp = grainPos + i * srcStep;
@@ -8190,15 +8213,15 @@ private:
                     const float hann = 0.5f - 0.5f * std::cos (
                         2.0f * juce::MathConstants<float>::pi * (float) i
                         / (float) lowGrain);
-                    const float w = mild ? std::pow (hann, 0.65f) : hann;
+                    const float w = std::pow (hann, 0.65f); // 軽度域のみ
                     const int idx = (int) ((olaLowNextGrain + i)
                                            & (olaSize - 1));
                     olaLowBuf[0][(size_t) idx] +=
-                        lowAt (0, sp, loScratchStart, loScratchCount)
-                        * w * 1.12f; // 低域レベル補正(v0.45)
+                        bandAt (true, 0, sp, loScratchStart, loScratchCount)
+                        * w * 1.06f; // 低域レベル補正(v0.45.1)
                     olaLowBuf[1][(size_t) idx] +=
-                        lowAt (1, sp, loScratchStart, loScratchCount)
-                        * w * 1.12f;
+                        bandAt (true, 1, sp, loScratchStart, loScratchCount)
+                        * w * 1.06f;
                     olaLowWinBuf[(size_t) idx] += w;
                 }
                 olaLowPrevGrainPos = grainPos;
@@ -8264,12 +8287,40 @@ private:
             olaBuf[0][(size_t) idx] = 0.0f; // 読んだら消す(次の周回用)
             olaBuf[1][(size_t) idx] = 0.0f;
             olaWinBuf[(size_t) idx] = 0.0f;
-            // 低域ストリームを足す(v0.45)。窓和正規化は別々に
+            // 低域ストリームを足す(v0.45)。窓和正規化は別々に。
+            // 動的低域補正(v0.46): 静的なEQブーストは平均を持ち上げる
+            // だけで揺れの比率は変わらない(シミュレーション確認)。
+            // 低域包絡が遅い目標より沈んだ所だけ緩やかに持ち上げ、
+            // 膨らんだ所は少し抑える。持ち上げは最大約+3.5dB、
+            // 無音付近では効かせない(ポンピング/ノイズ持ち上げ防止)。
             {
                 const float lowNorm = outGain
                     / juce::jmax (olaLowWinBuf[(size_t) idx], 0.9f);
-                vL += olaLowBuf[0][(size_t) idx] * lowNorm;
-                vR += olaLowBuf[1][(size_t) idx] * lowNorm;
+                float lowL = olaLowBuf[0][(size_t) idx] * lowNorm;
+                float lowR = olaLowBuf[1][(size_t) idx] * lowNorm;
+                if (olaSplitMode)
+                {
+                    const float inst = std::sqrt (0.5f * (lowL * lowL
+                                                           + lowR * lowR));
+                    const float envCoeff = (float) std::exp (-1.0 / (0.045 * sr));
+                    const float tgtCoeff = (float) std::exp (-1.0 / (0.350 * sr));
+                    olaLowEnv = envCoeff * olaLowEnv + (1.0f - envCoeff) * inst;
+                    olaLowTarget = tgtCoeff * olaLowTarget
+                                   + (1.0f - tgtCoeff) * inst;
+                    float want = std::pow ((olaLowTarget + 0.004f)
+                                               / (olaLowEnv + 0.004f), 0.45f);
+                    want = juce::jlimit (0.75f, 1.50f, want);
+                    const float gate = juce::jlimit (0.0f, 1.0f,
+                        (olaLowTarget - 0.012f) / 0.030f);
+                    want = 1.0f + (want - 1.0f) * gate;
+                    const float gCoeff = (float) std::exp (-1.0 / (0.025 * sr));
+                    olaLowDynGain = gCoeff * olaLowDynGain
+                                    + (1.0f - gCoeff) * want;
+                }
+                else
+                    olaLowDynGain += (1.0f - olaLowDynGain) * 0.001f;
+                vL += lowL * olaLowDynGain;
+                vR += lowR * olaLowDynGain;
                 olaLowBuf[0][(size_t) idx] = 0.0f;
                 olaLowBuf[1][(size_t) idx] = 0.0f;
                 olaLowWinBuf[(size_t) idx] = 0.0f;
@@ -8301,7 +8352,8 @@ private:
             olaSourcePos - (double) (olaNextGrain - olaReadPos)
                                * speed * playerFileRate / sr));
         if (olaEndedPending && olaReadPos >= olaEndPos
-            && olaLowEndedPending && olaReadPos >= olaLowEndPos)
+            && (! olaSplitMode
+                || (olaLowEndedPending && olaReadPos >= olaLowEndPos)))
         {
             olaEndedPending = false;
             olaLowEndedPending = false;
@@ -8467,15 +8519,17 @@ private:
                 closeButton.onClick = [this] { owner.togglePlaylistDrawer (false); };
                 closeButton.setWantsKeyboardFocus (false);
                 addAndMakeVisible (closeButton);
+                // A/Bは時刻文字が入るのでアイコン用大文字にしない
+                // (v0.45.1。360px幅では「A 12:34」が切れていた)
                 for (juce::TextButton* b : std::initializer_list<juce::TextButton*> {
                                  &prevButton, &playButton, &stopButton,
-                                 &nextButton, &aButton, &bButton,
+                                 &nextButton,
                                  &repeatButton, &shuffleButton })
                 { b->setComponentID ("icon"); b->setWantsKeyboardFocus (false); }
                 // こちらもフォーカスを取らない(v0.42.1)。取るとクリック後の
                 // スペースが再生/一時停止でなくそのボタンの再押下になる。
                 for (juce::TextButton* b : std::initializer_list<juce::TextButton*> {
-                                 &abClearButton,
+                                 &abClearButton, &aButton, &bButton,
                                  &addButton, &removeButton, &clearButton })
                     b->setWantsKeyboardFocus (false);
                 posLabel.setFont (ui::fontBody());
@@ -8706,16 +8760,18 @@ private:
                                                 : "シャッフル: OFF"));
                 const double a = owner.playerLoopA.load();
                 const double b = owner.playerLoopB.load();
-                aButton.setButtonText ("A" + (a >= 0.0
-                    ? " " + MainComponent::playerTimeText (a) : juce::String()));
-                bButton.setButtonText ("B" + (b >= 0.0
-                    ? " " + MainComponent::playerTimeText (b) : juce::String()));
+                aButton.setButtonText ("A"); // v0.46 小さく。時刻はツールチップ
+                bButton.setButtonText ("B");
                 aButton.setColour (juce::TextButton::buttonColourId,
                     a >= 0.0 ? ui::amber.darker (0.25f) : ui::button);
                 bButton.setColour (juce::TextButton::buttonColourId,
                     b >= 0.0 ? ui::amber.darker (0.25f) : ui::button);
-                aButton.setTooltip (juce::String::fromUTF8 ("A点（再押で解除）"));
-                bButton.setTooltip (juce::String::fromUTF8 ("B点（再押で解除）"));
+                aButton.setTooltip (juce::String::fromUTF8 ("A点（再押で解除）")
+                    + (a >= 0.0 ? " " + MainComponent::playerTimeText (a)
+                                : juce::String()));
+                bButton.setTooltip (juce::String::fromUTF8 ("B点（再押で解除）")
+                    + (b >= 0.0 ? " " + MainComponent::playerTimeText (b)
+                                : juce::String()));
                 abClearButton.setTooltip (juce::String::fromUTF8 ("A/B両方解除"));
                 statusLabel.setText (owner.playerStatus,
                                      juce::dontSendNotification);
@@ -8767,11 +8823,15 @@ private:
                 stopButton.setBounds (transport.removeFromLeft (72).reduced (3));
                 nextButton.setBounds (transport.reduced (3));
                 auto modes = area.removeFromTop (48);
+                // v0.46: 上の再生系4ボタン(72x4=288)と同じ総幅に収める。
+                // A/Bは小さく、A/B解除だけ少し横長に。
+                modes = modes.withSizeKeepingCentre (
+                    juce::jmin (modes.getWidth(), 4 * 72), 48);
                 repeatButton.setBounds (modes.removeFromLeft (56).reduced (3));
                 shuffleButton.setBounds (modes.removeFromLeft (56).reduced (3));
-                abClearButton.setBounds (modes.removeFromRight (64).reduced (3));
-                aButton.setBounds (modes.removeFromLeft (modes.getWidth() / 2).reduced (3));
-                bButton.setBounds (modes.reduced (3));
+                aButton.setBounds (modes.removeFromLeft (44).reduced (3));
+                bButton.setBounds (modes.removeFromLeft (44).reduced (3));
+                abClearButton.setBounds (modes.reduced (3)); // 残り88
                 auto sliders = area.removeFromTop (44);
                 speedLabel.setBounds (sliders.removeFromLeft (56));
                 speedSlider.setBounds (sliders);
@@ -11633,6 +11693,18 @@ private:
     // 粒ごとの低域抽出用スクラッチ(音声スレッド専用)
     static constexpr int olaLowScratchSize = 65536;
     std::array<std::array<float, olaLowScratchSize>, 2> olaLowScratch {};
+    std::array<std::array<float, olaLowScratchSize>, 2> olaHighScratch {};
+    // 高域粒の開始位置/実位置の履歴(v0.45.1)。低域粒が同じ
+    // 波形合わせのずれ量を共有するために使う(音声スレッド専用)
+    static constexpr int olaHistSize = 512;
+    std::array<juce::int64, olaHistSize> olaHistStart {};
+    std::array<double, olaHistSize> olaHistPos {};
+    int olaHistCount = 0;
+    bool olaSplitMode = false; // 低域分割中か(軽度域のみ v0.45.1)
+    // 低域の揺れ対策(v0.46): 共有ずれ量の平滑化と動的低域補正の状態
+    double olaLowDev = 0.0;
+    bool olaLowDevInit = false;
+    float olaLowEnv = 0.0f, olaLowTarget = 0.0f, olaLowDynGain = 1.0f;
     juce::int64 olaReadPos = 0;      // 出力側の読み位置(絶対サンプル)
     juce::int64 olaNextGrain = 0;    // 次の粒を置く出力位置
     double olaSourcePos = 0.0;       // 次の粒の基準位置(ファイル側サンプル)
@@ -11712,7 +11784,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.45.0"; }
+    const juce::String getApplicationVersion() override { return "0.45.1"; }
     void initialise (const juce::String&) override
     {
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)
