@@ -7743,7 +7743,9 @@ private:
     // 音声スレッド専用。fileBufへ1ブロック分を描く（複数chで共用）。
     // v0.40: 速度変更でピッチが下がらないよう、速度≠1または半音≠0の
     // 時はWSOLA(波形を合わせて粒を重ねる)で再生する。粒は約43ms
-    // (2048サンプル@48k)を75%重ねる(v0.42)。
+    // (2048サンプル@48k、サンプルレート比例)を75%重ねる(v0.43で
+    // 速度/音程に応じた粒の微調整・ステレオ相関・窓和正規化・
+    // 過渡音保護・ピッチ上げ時のアンチエイリアスを追加)。
     // 極端な速度/半音ではうねり・二重感が残る。遅延は粒程度増える。
     // 速度1・半音0は従来通り
     // 直接再生(遅延なし・無劣化)。
@@ -7777,6 +7779,9 @@ private:
         // 3次補間(v0.41): 線形補間の折れがパリパリ感の一因だった
         auto readAt = [&] (const float* in, double pos) -> float
         {
+            // 範囲外は端で止める(v0.43.1)。i0だけ丸めるとfracが範囲外に
+            // なり、曲頭/末尾やAAのずらし読みで外挿が暴れるため
+            pos = juce::jlimit (0.0, (double) (len - 1), pos);
             const int i0 = juce::jlimit (0, len - 1, (int) std::floor (pos));
             const float frac = (float) (pos - (double) i0);
             const float xm = in[juce::jmax (0, i0 - 1)];
@@ -7826,24 +7831,53 @@ private:
             return;
         }
 
-        // WSOLA再生(v0.42): 粒2048・75%重ね。基準位置(olaSourcePos)は
-        // 速度分だけ進め、波形合わせのずらし量はその粒だけに効かせる。
-        // 以前はずらし量が基準位置へ積み上がり、音程を上げると速く・
-        // 下げると遅くなっていた(速度と音程が分離できていなかった)。
-        const int grain = 2048;
-        const int hop = grain / 4;
+        // WSOLA再生(v0.43): 粒は約43ms(2048@48k、sr比例)を75%重ねる。
+        // 基準位置(olaSourcePos)は速度分だけ進め、波形合わせのずらし量は
+        // その粒だけに効かせる(v0.42の速度/音程分離を維持)。
+        // v0.43の品質調整:
+        //  - 粒サイズを速度/音程で微調整(遅い/低い時は少し大きく、
+        //    速い/高い時は少し小さく)。大きくし過ぎると高域が打ち消し
+        //    合って籠るため、調整幅は控えめにした(シミュレーション確認)。
+        //  - 波形合わせは左右別々の相関の合計(モノ化すると逆相成分が
+        //    消えて合わせ位置がぶれる)。ずらしは左右共通で位相を保つ。
+        //  - ずらし量は整数サンプルに留める(小数ずらしは補間が高域を
+        //    鈍らせるため、シミュレーションで悪化を確認して不採用)。
+        //  - 窓和を別バッファに溜めて割り算で正規化し、粒サイズ変化や
+        //    A/B巻き戻し・末尾で音量がうねらないようにする。
+        //  - 過渡音(アタック)を検出したら粒を短くし探索を狭めて、
+        //    アタックが二重化・ぼやけるのを抑える。
+        //  - ピッチ上げ(srcStep>1)は読み取りに簡易アンチエイリアスを
+        //    掛けて折り返しのパリパリ感を減らす。
+        const double srScale = sr / 48000.0;
+        const double fileScale = playerFileRate / 48000.0;
+        auto round64 = [] (double v) {
+            return juce::jlimit (768, 4096,
+                                 (int) std::lround (v / 64.0) * 64);
+        };
+        const int baseGrain = round64 (2048.0 * srScale);
+        double grainFactor = 1.0;
+        if (speed < 1.0)      grainFactor = 1.0 + 0.15 * juce::jmin (1.0, 1.0 - speed);
+        else if (speed > 1.0) grainFactor = 0.90;
+        if (semis >= 7)       grainFactor *= 0.85;
+        else if (semis <= -7) grainFactor *= 1.15;
+        const int normalGrain = round64 (baseGrain * grainFactor);
+        int lastGrain = normalGrain, lastHop = normalGrain / 4;
         // 短絡でexchangeが飛ぶと次ブロックでもう一度リセットされ、
         // 冒頭が繰り返されていたため、先に必ず消費する(v0.40.1)
         const bool olaReset = olaResetPending.exchange (false);
         if (! olaActive || olaReset)
         {
             for (auto& chBuf : olaBuf) chBuf.fill (0.0f);
+            olaWinBuf.fill (0.0f);
             olaReadPos = 0;
             olaNextGrain = 0;
             olaSourcePos = playerPos.load();
             if (! std::isfinite (olaSourcePos) || olaSourcePos < 0.0)
                 olaSourcePos = 0.0;
             olaPrevGrainPos = -1.0;
+            olaPrevGrain = 0;
+            olaPrevHop = 0;
+            olaEndedPending = false;
             olaShelfDb = 0.0f;
             olaMakeup = 1.0f;
             for (int c = 0; c < 2; ++c)
@@ -7851,56 +7885,143 @@ private:
             olaActive = true;
         }
         const double srcStep = pitchRatio * playerFileRate / sr; // 粒内の読み進み
-        bool ended = false;
-        // このブロック+粒1つ分先まで粒を置く
-        while (olaNextGrain < olaReadPos + num + grain && ! ended)
+        // 探索用の線形補間読み(相関計算専用。粒本体は3次補間のまま)
+        auto readLin = [&] (const float* in, double pos) -> float
         {
-            if (! wrapPos (olaSourcePos)) { ended = true; break; }
+            if (len < 2) return in[0];
+            // 曲頭の過渡音検出は負の位置を読む(v0.43.1)。丸めないと
+            // 外挿で値が数倍〜数十倍になり検出が壊れる
+            pos = juce::jlimit (0.0, (double) (len - 1), pos);
+            const int i0 = juce::jlimit (0, len - 2, (int) std::floor (pos));
+            const float frac = (float) (pos - (double) i0);
+            return in[i0] * (1.0f - frac) + in[i0 + 1] * frac;
+        };
+        // ピッチ上げ時の簡易アンチエイリアス付き読み(v0.43)
+        auto readGrain = [&] (const float* in, double pos) -> float
+        {
+            if (srcStep <= 1.05)
+                return readAt (in, pos);
+            return 0.25f * (readAt (in, pos - 0.4 * srcStep)
+                            + 2.0f * readAt (in, pos)
+                            + readAt (in, pos + 0.4 * srcStep));
+        };
+        // 末尾待ちの間に1曲リピート/A-Bが有効になったら通常再生へ戻す
+        if (olaEndedPending && (abValid || playerRepeat.load() == 1))
+            olaEndedPending = false;
+        // このブロック+粒1つ分先まで粒を置く
+        // リングバッファを一周して未読分を上書きしない範囲まで置く
+        const juce::int64 placeLimit = olaReadPos
+            + std::min<juce::int64> (num + normalGrain,
+                                       olaSize - normalGrain - 64);
+        while (olaNextGrain < placeLimit && ! olaEndedPending)
+        {
+            if (! wrapPos (olaSourcePos))
+            {
+                // 基準位置が末尾に達しても、置いた粒の尾がまだ出力されて
+                // いない。出し切ってから終了する(v0.42.1)。
+                olaEndedPending = true;
+                // 前の粒の実寸で尾を測る(v0.43.1。ブロックをまたぐと
+                // ローカルのlastGrainが通常粒に戻り尾を長く読み過ぎた)
+                olaEndPos = (olaNextGrain > 0 && olaPrevHop > 0)
+                                ? olaNextGrain - olaPrevHop + olaPrevGrain
+                                : (olaNextGrain > 0
+                                       ? olaNextGrain - lastHop + lastGrain
+                                       : olaReadPos);
+                break;
+            }
+            // 過渡音検出(v0.43): 粒の範囲を短い窓で見て、直前窓より
+            // 急に大きくなった所があればアタックとみなす
+            bool transient = false;
+            {
+                const int winSamp = juce::jmax (64, (int) std::lround (128.0 * fileScale));
+                const double span = normalGrain * srcStep;
+                double prevE = -1.0;
+                for (double off = -winSamp; off < span && ! transient; off += winSamp)
+                {
+                    double e = 0.0;
+                    float peak = 0.0f;
+                    const int step = juce::jmax (1, winSamp / 32);
+                    for (int k = 0; k < winSamp; k += step)
+                    {
+                        double pp = olaSourcePos + off + k;
+                        if (! wrapPos (pp)) pp = olaSourcePos;
+                        const float v = 0.5f * (readLin (inL, pp) + readLin (inR, pp));
+                        e += (double) v * v;
+                        peak = juce::jmax (peak, std::abs (v));
+                    }
+                    if (prevE >= 0.0 && e > 9.0 * juce::jmax (prevE, 1.0e-9)
+                        && peak > 0.12f)
+                        transient = true;
+                    prevE = e;
+                }
+            }
+            const int grain = transient ? round64 (baseGrain * 0.70)
+                                        : normalGrain;
+            const int hop = grain / 4;
+            lastGrain = grain;
+            lastHop = hop;
             double grainPos = olaSourcePos;
             // 波形合わせ(WSOLA): 前の粒の自然な続きと一番合う位置を
-            // 基準位置の±512サンプルから探す(粗く→細かく)。ずらしは
-            // この粒だけに使い、基準位置は速度分だけ進める(v0.42)。
-            if (olaPrevGrainPos >= 0.0 && olaSourcePos > 600.0
+            // 基準位置の周辺から探す(粗く→細かく)。探索範囲は遅い/
+            // 低い時(低音の周期が長い)は広く、アタック時は狭くする。
+            const int search = transient
+                ? juce::jlimit (32, 256, (int) std::lround (96.0 * fileScale))
+                : juce::jlimit (128, 1024, (int) std::lround (
+                      ((speed < 0.6 || semis <= -5) ? 768.0 : 512.0)
+                      * fileScale));
+            if (olaPrevGrainPos >= 0.0 && olaSourcePos > search + 100.0
                 && (abValid || playerRepeat.load() == 1
-                    || olaSourcePos + 512.0 + grain * srcStep < (double) len))
+                    || olaSourcePos + search + grain * srcStep < (double) len))
             {
-                const int cmpLen = 1024;
+                const int cmpLen = juce::jmin (
+                    (int) std::lround (1024.0 * fileScale), grain - hop);
                 const int cmpStep = 2;
-                const int cmpN = cmpLen / cmpStep;
-                float target[512];
+                const int cmpN = juce::jlimit (16, 512, cmpLen / cmpStep);
+                float target[2][512];
                 double eTail = 0.0;
-                for (int k = 0; k < cmpN; ++k)
+                for (int c = 0; c < 2; ++c)
                 {
-                    double tp = olaPrevGrainPos
-                                + (hop + k * cmpStep) * srcStep;
-                    if (! wrapPos (tp)) tp = olaPrevGrainPos;
-                    target[k] = 0.5f * (readAt (inL, tp) + readAt (inR, tp));
-                    eTail += (double) target[k] * target[k];
+                    const float* in = c == 0 ? inL : inR;
+                    for (int k = 0; k < cmpN; ++k)
+                    {
+                        // 自然な続きは「前の粒の送り」分先(v0.43.1)。
+                        // 今の粒のhopで測ると過渡音粒との境界や速度変更時に
+                        // 合わせ位置が数msずれてアタックが二重化する
+                        const int prevHop = olaPrevHop > 0 ? olaPrevHop : hop;
+                        double tp = olaPrevGrainPos
+                                    + (prevHop + k * cmpStep) * srcStep;
+                        if (! wrapPos (tp)) tp = olaPrevGrainPos;
+                        target[c][k] = readLin (in, tp);
+                        eTail += (double) target[c][k] * target[c][k];
+                    }
                 }
                 auto scoreAt = [&] (double cand) -> double
                 {
                     double dot = 0.0, eCand = 0.0;
-                    for (int k = 0; k < cmpN; ++k)
+                    for (int c = 0; c < 2; ++c)
                     {
-                        double cp = cand + k * cmpStep * srcStep;
-                        if (! wrapPos (cp)) cp = cand;
-                        const double v = 0.5 * (readAt (inL, cp)
-                                                + readAt (inR, cp));
-                        dot += (double) target[k] * v;
-                        eCand += v * v;
+                        const float* in = c == 0 ? inL : inR;
+                        for (int k = 0; k < cmpN; ++k)
+                        {
+                            double cp = cand + k * cmpStep * srcStep;
+                            if (! wrapPos (cp)) cp = cand;
+                            const double v = readLin (in, cp);
+                            dot += (double) target[c][k] * v;
+                            eCand += v * v;
+                        }
                     }
                     return dot / std::sqrt (eCand * eTail + 1.0e-12);
                 };
                 double bestScore = -1.0e30;
                 int bestD = 0;
-                for (int d = -512; d <= 512; d += 4)
+                for (int d = -search; d <= search; d += 4)
                 {
                     const double sc = scoreAt (olaSourcePos + d);
                     if (sc > bestScore) { bestScore = sc; bestD = d; }
                 }
                 for (int d = bestD - 3; d <= bestD + 3; ++d)
                 {
-                    if (d < -512 || d > 512) continue;
+                    if (d < -search || d > search) continue;
                     const double sc = scoreAt (olaSourcePos + d);
                     if (sc > bestScore) { bestScore = sc; bestD = d; }
                 }
@@ -7916,12 +8037,15 @@ private:
                 if (! wrapPos (wrapped)) break;
                 const float w = 0.5f - 0.5f * std::cos (
                     2.0f * juce::MathConstants<float>::pi * (float) i
-                    / (float) grain); // Hann窓(周期形。75%重ねで窓和=2)
+                    / (float) grain); // Hann窓(周期形)
                 const int idx = (int) ((olaNextGrain + i) & (olaSize - 1));
-                olaBuf[0][(size_t) idx] += readAt (inL, wrapped) * w;
-                olaBuf[1][(size_t) idx] += readAt (inR, wrapped) * w;
+                olaBuf[0][(size_t) idx] += readGrain (inL, wrapped) * w;
+                olaBuf[1][(size_t) idx] += readGrain (inR, wrapped) * w;
+                olaWinBuf[(size_t) idx] += w; // 窓和正規化用(v0.43)
             }
             olaPrevGrainPos = grainPos;
+            olaPrevGrain = grain;
+            olaPrevHop = hop;
             olaNextGrain += hop;
             olaSourcePos += hop * speed * playerFileRate / sr;
         }
@@ -7930,8 +8054,14 @@ private:
         // 速度が1に近い時はほぼ素通し。急に切り替わらないよう平滑化。
         {
             const float stretch = (float) juce::jlimit (0.0, 0.75, 1.0 - speed);
-            const float targetDb = 6.0f * stretch;          // 0.5xで+3dB
-            const float targetMakeup = 1.0f + 0.55f * stretch * stretch;
+            // v0.43: 補正を少し強めた(0.5xで+4.5dB)。速くした時も
+            // 粒の間引きで高域が痩せる分を少し戻す
+            const float targetDb = 9.0f * stretch
+                + (speed > 1.0 ? (float) (3.0 * juce::jmin (0.5, speed - 1.0))
+                               : 0.0f);
+            const float targetMakeup = 1.0f + 0.55f * stretch * stretch
+                + (speed > 1.0 ? (float) (0.10 * juce::jmin (1.0, speed - 1.0))
+                               : 0.0f);
             olaShelfDb += (targetDb - olaShelfDb) * 0.15f;
             olaMakeup += (targetMakeup - olaMakeup) * 0.15f;
         }
@@ -7955,16 +8085,24 @@ private:
             sb2 = (float) (b2 / a0); sa1 = (float) (a1 / a0);
             sa2 = (float) (a2 / a0);
         }
-        const float outGain = gain * 0.5f * olaMakeup;
+        const float outGain = gain * olaMakeup;
         for (int i = 0; i < num; ++i)
         {
             const int idx = (int) (olaReadPos & (olaSize - 1));
-            // Hann窓75%重ねの窓和は2なので半分にする
-            float vL = olaBuf[0][(size_t) idx] * outGain;
-            float vR = olaBuf[1][(size_t) idx] * outGain;
+            // 窓和正規化(v0.43): 定常時は窓和=2で従来の半分と同じ。
+            // 粒サイズ変化・A/B巻き戻し・末尾でも音量がうねらない。
+            // 冒頭/末尾で窓和が小さい所は下限で割り、急な立ち上がりや
+            // 尾の持ち上げ過ぎを防ぐ
+            const float winSum = olaWinBuf[(size_t) idx];
+            const float norm = outGain / juce::jmax (winSum, 0.9f);
+            float vL = olaBuf[0][(size_t) idx] * norm;
+            float vR = olaBuf[1][(size_t) idx] * norm;
             olaBuf[0][(size_t) idx] = 0.0f; // 読んだら消す(次の周回用)
             olaBuf[1][(size_t) idx] = 0.0f;
-            if (olaShelfDb > 0.02f)
+            olaWinBuf[(size_t) idx] = 0.0f;
+            // シェルフは0dB付近でも常時通す(v0.42.1)。止めると状態が
+            // 古いまま凍り、速度を戻して再開した瞬間にクリックになる。
+            // 0dBでは係数が恒等(sb0=1・他0)なので音は変わらない。
             {
                 const float yL = sb0 * vL + sb1 * olaShelfX1[0]
                                  + sb2 * olaShelfX2[0]
@@ -7988,8 +8126,9 @@ private:
         playerPos.store (juce::jlimit (0.0, (double) len,
             olaSourcePos - (double) (olaNextGrain - olaReadPos)
                                * speed * playerFileRate / sr));
-        if (ended)
+        if (olaEndedPending && olaReadPos >= olaEndPos)
         {
+            olaEndedPending = false;
             playerPos.store ((double) len);
             playerPlaying.store (false);
             playerEnded.store (true);
@@ -8049,21 +8188,69 @@ private:
         playlistDrawerShown = show;
         if (playlistPanel != nullptr)
             playlistPanel->setVisible (show);
-        const int delta = playlistDrawerWidth + 10;
-        setSize (juce::jmax (1100, getWidth() + (show ? delta : -delta)),
-                 getHeight());
-        if (show) // 広げた分が画面右へはみ出す時は窓を左へ寄せる
-            if (auto* w = findParentComponentOfClass<juce::DocumentWindow>())
-                if (auto* disp = juce::Desktop::getInstance().getDisplays()
-                                     .getDisplayForRect (w->getBounds()))
-                {
-                    const auto user = disp->userArea;
-                    if (w->getRight() > user.getRight())
-                        w->setTopLeftPosition (
-                            juce::jmax (user.getX(),
-                                        user.getRight() - w->getWidth()),
-                            w->getY());
-                }
+        auto* w = findParentComponentOfClass<juce::DocumentWindow>();
+        // 最大化中(WindowsではisFullScreen=最大化)は窓幅を変えない。
+        // 広げようとするとドロワー分が画面右へはみ出して見えなくなる
+        // ため、最大化中は窓内で表を圧迫して出す(v0.42.1)。
+        const bool maximised = w != nullptr && w->isFullScreen();
+        if (show)
+        {
+            playlistDrawerWidenedBy = 0;
+            if (! maximised)
+            {
+                const int delta = playlistDrawerWidth + 10;
+                int target = getWidth() + delta;
+                // 画面(userArea)に収まる幅までしか広げない。収まらない
+                // 分は表が圧迫されるが、ドロワー自体は必ず見える。
+                if (w != nullptr)
+                    if (auto* disp = juce::Desktop::getInstance().getDisplays()
+                                         .getDisplayForRect (w->getBounds()))
+                    {
+                        const int frame = juce::jmax (0, w->getWidth() - getWidth());
+                        target = juce::jmin (target,
+                                             disp->userArea.getWidth() - frame);
+                    }
+                target = juce::jmax (getWidth(), target);
+                playlistDrawerWidenedBy = target - getWidth();
+                if (playlistDrawerWidenedBy > 0)
+                    setSize (target, getHeight());
+                // 広げた分が画面右へはみ出す時は窓を左へ寄せる
+                if (w != nullptr)
+                    if (auto* disp = juce::Desktop::getInstance().getDisplays()
+                                         .getDisplayForRect (w->getBounds()))
+                    {
+                        const auto user = disp->userArea;
+                        if (w->getRight() > user.getRight())
+                        {
+                            playlistDrawerPreOpenX = w->getX();
+                            w->setTopLeftPosition (
+                                juce::jmax (user.getX(),
+                                            user.getRight() - w->getWidth()),
+                                w->getY());
+                            playlistDrawerShiftedX = w->getX();
+                        }
+                        else
+                            playlistDrawerShiftedX = playlistDrawerPreOpenX
+                                                   = w->getX();
+                    }
+            }
+        }
+        else if (! maximised)
+        {
+            // 開く時に実際に広げた分だけ戻す(開いている間の手動
+            // リサイズは壊さない)。左へ寄せていて、その後窓を動かして
+            // いなければ元のXへも戻す(v0.42.1)。
+            if (playlistDrawerWidenedBy > 0)
+                setSize (juce::jmax (1100,
+                                     getWidth() - playlistDrawerWidenedBy),
+                         getHeight());
+            if (w != nullptr && w->getX() == playlistDrawerShiftedX
+                && playlistDrawerPreOpenX != playlistDrawerShiftedX)
+                w->setTopLeftPosition (playlistDrawerPreOpenX, w->getY());
+            playlistDrawerWidenedBy = 0;
+        }
+        else
+            playlistDrawerWidenedBy = 0; // 最大化中に閉じたら幅は触らない
         repaint();
     }
     void openPlaylistWindow()
@@ -8107,6 +8294,12 @@ private:
                                  &prevButton, &playButton, &stopButton,
                                  &nextButton, &aButton, &bButton })
                 { b->setComponentID ("icon"); b->setWantsKeyboardFocus (false); }
+                // こちらもフォーカスを取らない(v0.42.1)。取るとクリック後の
+                // スペースが再生/一時停止でなくそのボタンの再押下になる。
+                for (juce::TextButton* b : std::initializer_list<juce::TextButton*> {
+                                 &repeatButton, &shuffleButton, &abClearButton,
+                                 &addButton, &removeButton, &clearButton })
+                    b->setWantsKeyboardFocus (false);
                 posLabel.setFont (ui::fontBody());
                 addAndMakeVisible (posLabel);
                 statusLabel.setFont (ui::fontSmall());
@@ -8247,14 +8440,27 @@ private:
                                       + juce::String (-n);
                     return juce::String ("0");
                 };
-                pitchSlider.valueFromTextFunction = [] (const juce::String& t)
+                pitchSlider.valueFromTextFunction = [this] (const juce::String& t)
                 {
+                    // #2/♭4/b4 のほか全角＃・♯も受ける。不正入力は
+                    // 0へ飛ばさず今の値を保つ(v0.42.1。以前は"abc"や
+                    // "♭-4"で意図と逆/0になっていた)。
                     auto u = t.trim();
-                    if (u.startsWith ("#")) return u.substring (1).getDoubleValue();
-                    if (u.startsWith (juce::String::fromUTF8 ("♭"))
-                        || u.startsWithIgnoreCase ("b"))
-                        return -u.substring (1).getDoubleValue();
-                    return u.getDoubleValue();
+                    int sign = 0; // 0=符号なし 1=# -1=♭
+                    if (u.startsWith ("#")
+                        || u.startsWith (juce::String::fromUTF8 ("＃"))
+                        || u.startsWith (juce::String::fromUTF8 ("♯")))
+                        sign = 1;
+                    else if (u.startsWith (juce::String::fromUTF8 ("♭"))
+                             || u.startsWithIgnoreCase ("b"))
+                        sign = -1;
+                    if (sign != 0) u = u.substring (1).trim();
+                    if (u.isEmpty()
+                        || ! u.containsOnly ("0123456789.+-")
+                        || ! u.containsAnyOf ("0123456789"))
+                        return pitchSlider.getValue();
+                    const double v = u.getDoubleValue();
+                    return sign != 0 ? sign * std::abs (v) : v;
                 };
                 pitchSlider.setDoubleClickReturnValue (true, 0.0);
                 pitchSlider.onValueChange = [this]
@@ -8527,7 +8733,9 @@ private:
         else if (action == "stop")    playerStop();
         else if (action == "next")    playerNext (true);
         else if (action == "prev")    playerPrev();
-        else if (action == "repeat")  playerRepeat.store ((playerRepeat.load() + 1) % 3);
+        else if (action == "repeat")  // 表/ドロワーと同順: オフ→全曲→1曲(v0.42.1)
+            { const int r = playerRepeat.load();
+              playerRepeat.store (r == 0 ? 2 : r == 2 ? 1 : 0); }
         else if (action == "shuffle") playerShuffle.store (! playerShuffle.load());
         else if (action == "setA")    playerToggleA();
         else if (action == "setB")    playerToggleB();
@@ -11223,14 +11431,18 @@ private:
     // ピッチ維持/半音変更用のOLA状態(音声スレッド専用 v0.40)
     static constexpr int olaSize = 16384;
     std::array<std::array<float, olaSize>, 2> olaBuf {};
+    std::array<float, olaSize> olaWinBuf {}; // 窓和正規化用(v0.43)
     juce::int64 olaReadPos = 0;      // 出力側の読み位置(絶対サンプル)
     juce::int64 olaNextGrain = 0;    // 次の粒を置く出力位置
     double olaSourcePos = 0.0;       // 次の粒の基準位置(ファイル側サンプル)
     double olaPrevGrainPos = -1.0;   // 前の粒を実際に取った位置(v0.42)
+    int olaPrevGrain = 0, olaPrevHop = 0; // 前の粒の長さ/送り(v0.43.1。粒サイズが変わる境界で波形合わせと末尾判定に使う)
     // 遅くした時の籠り/音量低下の補正用ハイシェルフ状態(v0.42)
     float olaShelfDb = 0.0f, olaMakeup = 1.0f;
     float olaShelfX1[2] {}, olaShelfX2[2] {}, olaShelfY1[2] {}, olaShelfY2[2] {};
     bool olaActive = false;
+    bool olaEndedPending = false; // 曲末尾の粒を出し切ってから終了(v0.42.1)
+    juce::int64 olaEndPos = 0;    // 末尾の粒が終わる出力位置
     std::atomic<bool> olaResetPending { false };
     // 表の下部ミニプレイヤー(v0.40): 音声ファイルchがある時だけ出す
     juce::Label miniTitleLabel, miniPosLabel;
@@ -11252,8 +11464,14 @@ private:
     juce::int64 playerKeyArrowLast[4] = {};
     std::unique_ptr<juce::Component> playlistPanel; // 右ドロワー(v0.41)
     bool playlistDrawerShown = false;
-    // ドロワーは表内を圧迫せず、窓を広げて右外側に生やす(v0.42)
+    // ドロワーは表内を圧迫せず、窓を広げて右外側に生やす(v0.42)。
+    // 実際に広げた分と寄せた位置を覚え、閉じる時にその分だけ戻す
+    // (v0.42.1: 最大化中や画面に収まらない時は広げ切らず、ドロワーが
+    // 画面右へはみ出して見えなくなるのを防ぐ)。
     static constexpr int playlistDrawerWidth = 480;
+    int playlistDrawerWidenedBy = 0; // 開く時に実際に広げた幅
+    int playlistDrawerPreOpenX = 0;  // 開く前の窓X(左へ寄せた時だけ使う)
+    int playlistDrawerShiftedX = 0;  // 左へ寄せた後の窓X
     std::atomic<float> playerGain { 0.7f };     // 初期は控えめ（爆音防止）
     std::atomic<double> playerLoopA { -1.0 };   // 秒。-1=未設定
     std::atomic<double> playerLoopB { -1.0 };
@@ -11293,7 +11511,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.42.0"; }
+    const juce::String getApplicationVersion() override { return "0.43.1"; }
     void initialise (const juce::String&) override
     {
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)
