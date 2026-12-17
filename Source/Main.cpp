@@ -2152,6 +2152,11 @@ public:
                     if (choice.type == cc.desiredType && choice.name == cc.desiredName)
                         stillThere = true;
                 if (! stillThere) cc.desiredName.clear(); // 別typeに無いデバイスはメインへ戻す
+                // 音声ファイルは選択肢が1つだけなので、typeを選んだ時点で
+                // それを選んだことにする(v0.39.1。でないとメイン入力のまま
+                // 曲が流れず、マイク入力が返ってしまう)
+                if (cc.desiredType == fileAudioTypeName())
+                    cc.desiredName = fileAudioChoiceName();
                 populateInputDevices (false);
                 applyInputSelection (c);
                 selectChannel (c);
@@ -4111,8 +4116,8 @@ public:
         currentSampleRate = sampleRate;
         spectrum.sampleRate.store (sampleRate);
         for (auto& ch : biquadState) for (auto& st : ch) st = {};
-        for (auto* buf : { &inBuf, &mixBuf, &earBuf, &streamBuf, &vcBuf })
-            buf->setSize (2, juce::jmax (1, samplesPerBlock), false, false, true);
+        for (auto* buf : { &inBuf, &mixBuf, &earBuf, &streamBuf, &vcBuf, &fileBuf })
+            buf->setSize (2, juce::jmax (1, samplesPerBlock), false, false, true); // fileBufも事前確保(v0.39.1)
         for (auto& buf : feedSumBufs)
             buf.setSize (2, juce::jmax (1, samplesPerBlock), false, false, true);
         for (auto& buf : chanBufs)
@@ -6213,16 +6218,30 @@ private:
             playerEnded.store (false);
             playlist.clear();
             playlistIndex = -1;
+            // 前の構成の曲・設定を持ち越さない(v0.39.1)。旧プロファイル
+            // (filePlayer無し)へ切り替えても前の曲が再生できてしまっていた。
+            // NaNはjlimitを通り抜けるので有限チェックもする。
+            playerClearLoaded();
+            playerRepeat.store (0);
+            playerShuffle.store (false);
+            playerSpeed.store (1.0f);
+            playerGain.store (0.7f);
+            playerLoopA.store (-1.0);
+            playerLoopB.store (-1.0);
             if (auto* pel = root.getChildByName ("filePlayer"))
             {
                 playerRepeat.store (juce::jlimit (0, 2, pel->getIntAttribute ("repeat", 0)));
                 playerShuffle.store (pel->getBoolAttribute ("shuffle", false));
-                playerSpeed.store (juce::jlimit (0.25f, 2.0f,
-                    (float) pel->getDoubleAttribute ("speed", 1.0)));
-                playerGain.store (juce::jlimit (0.0f, 1.5f,
-                    (float) pel->getDoubleAttribute ("gain", 0.7)));
-                playerLoopA.store (pel->getDoubleAttribute ("loopA", -1.0));
-                playerLoopB.store (pel->getDoubleAttribute ("loopB", -1.0));
+                const double spd = pel->getDoubleAttribute ("speed", 1.0);
+                playerSpeed.store (std::isfinite (spd)
+                    ? juce::jlimit (0.25f, 2.0f, (float) spd) : 1.0f);
+                const double gn = pel->getDoubleAttribute ("gain", 0.7);
+                playerGain.store (std::isfinite (gn)
+                    ? juce::jlimit (0.0f, 1.5f, (float) gn) : 0.7f);
+                const double la = pel->getDoubleAttribute ("loopA", -1.0);
+                const double lb = pel->getDoubleAttribute ("loopB", -1.0);
+                playerLoopA.store (std::isfinite (la) ? la : -1.0);
+                playerLoopB.store (std::isfinite (lb) ? lb : -1.0);
                 for (auto* tel : pel->getChildIterator())
                     if (tel->hasTagName ("track"))
                         playlist.push_back (juce::File (tel->getStringAttribute ("path")));
@@ -7219,6 +7238,19 @@ private:
         const int ss = (int) sec % 60;
         return juce::String (m) + ":" + juce::String (ss).paddedLeft ('0', 2);
     }
+    // 読み込み済みの曲を捨てる(v0.39.1)。削除・全滅・設定切替で
+    // 「一覧に無い曲」が再生ボタンで鳴るのを防ぐ。UIスレッド専用。
+    void playerClearLoaded()
+    {
+        playerPlaying.store (false);
+        playerEnded.store (false);
+        playerPos.store (0.0);
+        {
+            const juce::ScopedLock lock (playerLock);
+            playerBuffer.setSize (0, 0);
+        }
+        playerLoadedName.clear();
+    }
     bool playerLoadIndex (int index, bool autoplay)
     {
         if (index < 0 || index >= (int) playlist.size()) return false;
@@ -7226,7 +7258,7 @@ private:
         std::unique_ptr<juce::AudioFormatReader> reader (
             playerFormats.createReaderFor (file));
         if (reader == nullptr || reader->lengthInSamples <= 0
-            || reader->sampleRate <= 0.0)
+            || reader->sampleRate <= 0.0 || reader->numChannels <= 0)
         {
             playerStatus = juce::String::fromUTF8 ("⚠ 読めませんでした: ")
                          + file.getFileName();
@@ -7240,7 +7272,15 @@ private:
                 + file.getFileName();
             return false;
         }
+        if (reader->lengthInSamples > 150000000) // 高SR×15分の巨大確保防止(v0.39.1)
+        {
+            playerStatus = juce::String::fromUTF8 (
+                "⚠ サンプル数が多すぎて読み込めません: ")
+                + file.getFileName();
+            return false;
+        }
         juce::AudioBuffer<float> buf (2, (int) reader->lengthInSamples);
+        buf.clear(); // 途中で読めなかった分が未初期化ノイズにならないように(v0.39.1)
         reader->read (&buf, 0, (int) reader->lengthInSamples, 0, true,
                       reader->numChannels > 1);
         if (reader->numChannels == 1)
@@ -7308,7 +7348,7 @@ private:
             if (playerLoadIndex (next, true)) return;
             next = (next + 1) % (int) playlist.size();
         }
-        playerPlaying.store (false);
+        playerClearLoaded(); // 全滅時は前の曲も残さない(v0.39.1)
     }
     void playerPrev()
     {
@@ -7329,6 +7369,7 @@ private:
     }
     void playerSeekSec (double sec)
     {
+        if (! std::isfinite (sec)) return; // NaN位置で音声側が壊れないように(v0.39.1)
         const double dur = playerDurationSec();
         playerPos.store (juce::jlimit (0.0, dur, sec) * playerFileRate);
         playerEnded.store (false);
@@ -7345,14 +7386,19 @@ private:
         if (! lock.isLocked()) return; // 曲差し替え中は無音で繋ぐ
         const int len = playerBuffer.getNumSamples();
         if (len <= 0) { playerPlaying.store (false); return; }
-        const double step = (double) playerSpeed.load() * playerFileRate / sr;
-        const float gain = playerGain.load();
+        const float spd = playerSpeed.load();
+        const double step = (std::isfinite (spd)
+                                 ? (double) juce::jlimit (0.25f, 2.0f, spd) : 1.0)
+                            * playerFileRate / sr;
+        const float gn = playerGain.load();
+        const float gain = std::isfinite (gn) ? juce::jlimit (0.0f, 1.5f, gn) : 0.0f;
         const double aSamp = playerLoopA.load() >= 0.0
                                  ? playerLoopA.load() * playerFileRate : -1.0;
         const double bSamp = playerLoopB.load() >= 0.0
                                  ? playerLoopB.load() * playerFileRate : -1.0;
         const bool abValid = aSamp >= 0.0 && bSamp > aSamp;
         double pos = playerPos.load();
+        if (! std::isfinite (pos) || pos < 0.0) pos = 0.0; // 念のため(v0.39.1)
         auto* outL = fileBuf.getWritePointer (0);
         auto* outR = fileBuf.getWritePointer (1);
         const auto* inL = playerBuffer.getReadPointer (0);
@@ -7462,10 +7508,12 @@ private:
                     {
                         owner.playerStop();
                         owner.playlistIndex = -1;
-                        if (! owner.playlist.empty())
-                            owner.playerLoadIndex (
-                                juce::jmin (row, (int) owner.playlist.size() - 1),
-                                false);
+                        // 次の曲が読めない/無い時は消した曲を残さない(v0.39.1)
+                        if (owner.playlist.empty()
+                            || ! owner.playerLoadIndex (
+                                   juce::jmin (row, (int) owner.playlist.size() - 1),
+                                   false))
+                            owner.playerClearLoaded();
                     }
                     refresh();
                 };
@@ -7475,11 +7523,7 @@ private:
                     owner.playerStop();
                     owner.playlist.clear();
                     owner.playlistIndex = -1;
-                    {
-                        const juce::ScopedLock lock (owner.playerLock);
-                        owner.playerBuffer.setSize (0, 0);
-                    }
-                    owner.playerLoadedName.clear();
+                    owner.playerClearLoaded();
                     refresh();
                 };
                 addAndMakeVisible (clearButton);
@@ -7722,7 +7766,8 @@ private:
     static juce::String jsonEscape (juce::String t)
     {
         return t.replace ("\\", "\\\\").replace ("\"", "\\\"")
-                .replace ("\n", "\\n").replace ("\r", "");
+                .replace ("\n", "\\n").replace ("\r", "")
+                .replace ("\t", "\\t"); // タブ入り名前でJSONが壊れないように(v0.39.1)
     }
     juce::String remoteStateJson()
     {
@@ -7760,6 +7805,7 @@ private:
     void setRemoteFader (int c, int layer, float value)
     {
         if (c < 0 || c >= channelCount()) return;
+        if (layer < 0 || layer > 2 || ! std::isfinite (value)) return; // 不正値で別レイヤーを触らない(v0.39.1)
         value = juce::jlimit (0.0f, 1.5f, value);
         auto& ch = channels[(size_t) c];
         if (layer == 0)
@@ -7774,7 +7820,7 @@ private:
         }
         else
             ch.streamGain.store (value);
-        if (faderLayer.load() == juce::jlimit (0, 2, layer))
+        if (faderLayer.load() == layer)
             ch.streamSlider.setValue (value, juce::dontSendNotification);
         repaint();
         updateRemoteSnapshot();
@@ -7793,9 +7839,9 @@ private:
         else if (action == "setA")    playerLoopA.store (playerPositionSec());
         else if (action == "setB")    playerLoopB.store (playerPositionSec());
         else if (action == "clearAB") { playerLoopA.store (-1.0); playerLoopB.store (-1.0); }
-        else if (action == "speed")
+        else if (action == "speed" && std::isfinite (value))
             playerSpeed.store (juce::jlimit (0.25f, 2.0f, (float) value));
-        else if (action == "seek")
+        else if (action == "seek" && std::isfinite (value))
             playerSeekSec (juce::jlimit (0.0, 1.0, value) * playerDurationSec());
         updateRemoteSnapshot();
     }
@@ -7858,8 +7904,9 @@ private:
         if (chans.empty())
             html += juce::String::fromUTF8 ("<p>チャンネルがありません。</p>");
         for (size_t i = 0; i < chans.size(); ++i)
-            html += "<div class=\"frow\"><div class=\"nm\">"
-                  + htmlEscape (chans[i].name)
+            html += "<div class=\"frow\"><div class=\"nm\"><span id=\"fn"
+                  + juce::String ((int) i) + "\">"
+                  + htmlEscape (chans[i].name) + "</span>"
                   + "<span class=\"val\" id=\"fv" + juce::String ((int) i)
                   + "\"></span></div>"
                   + "<input type=\"range\" class=\"fader\" data-c=\""
@@ -7889,9 +7936,12 @@ private:
             "const t=new URLSearchParams(location.search).get('token');"
             "const post=u=>fetch(u+'&token='+encodeURIComponent(t),{method:'POST',keepalive:true}).catch(()=>{});"
             // タブ切替(v0.39)
-            "document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{"
-            "document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('on',x===b));"
-            "['pad','fader','player'].forEach(n=>document.getElementById('tab-'+n).hidden=n!==b.dataset.tab);});"
+            "const showTab=n=>{document.querySelectorAll('.tab').forEach(x=>"
+            "x.classList.toggle('on',x.dataset.tab===n));"
+            "['pad','fader','player'].forEach(m=>document.getElementById('tab-'+m).hidden=m!==n);"
+            "try{sessionStorage.setItem('padtab',n)}catch(_){}};"
+            "document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));"
+            "try{const sv=sessionStorage.getItem('padtab');if(sv)showTab(sv)}catch(_){}"
             // クイックボタン(v0.38: 再読み込みせずその場で切り替え、アンラッチ生存信号)
             "document.querySelectorAll('.padbtn').forEach(b=>{"
             "let timer=null,pid=null;"
@@ -7915,42 +7965,65 @@ private:
             "let layer=0,lastState=null;"
             "const faders=[...document.querySelectorAll('.fader')];"
             "const layerKey=['ear','stream','vc'];"
+            // v0.39.1: 操作直後はポーリングで値を戻さない(hold)。
+            // 送信値は入力時点のレイヤー/値で固定する(切替直後の混線防止)。
             "function showFaders(){if(!lastState)return;"
             "faders.forEach((f,i)=>{const ch=lastState.channels[i];if(!ch)return;"
-            "if(!f.dataset.drag)f.value=ch[layerKey[layer]];"
+            "const nm=document.getElementById('fn'+i);if(nm)nm.textContent=ch.name;"
+            "if(!f.dataset.drag&&!(Number(f.dataset.hold||0)>Date.now()))"
+            "f.value=ch[layerKey[layer]];"
             "document.getElementById('fv'+i).textContent="
             "Number(f.value).toFixed(2)+(ch.muted?' (M中)':'');});}"
-            "document.querySelectorAll('.layer').forEach(b=>b.onclick=()=>{"
-            "layer=Number(b.dataset.layer);"
-            "document.querySelectorAll('.layer').forEach(x=>x.classList.toggle('on',x===b));"
-            "showFaders();});"
+            "const showLayer=n=>{layer=n;"
+            "document.querySelectorAll('.layer').forEach(x=>"
+            "x.classList.toggle('on',Number(x.dataset.layer)===n));"
+            "try{sessionStorage.setItem('padlayer',String(n))}catch(_){}"
+            "showFaders();};"
+            "document.querySelectorAll('.layer').forEach(b=>b.onclick=()=>"
+            "showLayer(Number(b.dataset.layer)));"
+            "try{const sl=sessionStorage.getItem('padlayer');"
+            "if(sl!==null)showLayer(Number(sl))}catch(_){}"
             "faders.forEach(f=>{let deb=null;"
             "f.addEventListener('pointerdown',()=>f.dataset.drag='1');"
-            "f.addEventListener('pointerup',()=>delete f.dataset.drag);"
-            "f.addEventListener('pointercancel',()=>delete f.dataset.drag);"
-            "f.addEventListener('input',()=>{"
-            "document.getElementById('fv'+f.dataset.c).textContent=Number(f.value).toFixed(2);"
+            "const rel=()=>delete f.dataset.drag;"
+            "f.addEventListener('pointerup',rel);"
+            "f.addEventListener('pointercancel',rel);"
+            "f.addEventListener('lostpointercapture',rel);"
+            "f.addEventListener('input',()=>{const v=f.value,lay=layer;"
+            "f.dataset.hold=String(Date.now()+1200);"
+            "document.getElementById('fv'+f.dataset.c).textContent=Number(v).toFixed(2);"
             "clearTimeout(deb);deb=setTimeout(()=>post('/fader?c='+f.dataset.c"
-            "+'&layer='+layer+'&v='+f.value),60);});});"
+            "+'&layer='+lay+'&v='+v),60);});});"
             // 再生操作(v0.39)
             "document.querySelectorAll('.pbtn').forEach(b=>"
             "b.onclick=()=>post('/player?a='+b.dataset.a));"
             "const pseek=document.getElementById('pseek');"
             "pseek.addEventListener('pointerdown',()=>pseek.dataset.drag='1');"
-            "pseek.addEventListener('pointerup',()=>delete pseek.dataset.drag);"
-            "pseek.addEventListener('change',()=>post('/player?a=seek&v='+(pseek.value/1000)));"
+            "const srel=()=>delete pseek.dataset.drag;"
+            "pseek.addEventListener('pointerup',srel);"
+            "pseek.addEventListener('pointercancel',srel);"
+            "pseek.addEventListener('lostpointercapture',srel);"
+            "pseek.addEventListener('change',()=>{const v=pseek.value/1000;"
+            "pseek.dataset.hold=String(Date.now()+1200);"
+            "post('/player?a=seek&v='+v)});"
             "const pspeed=document.getElementById('pspeed');"
             "pspeed.addEventListener('pointerdown',()=>pspeed.dataset.drag='1');"
-            "pspeed.addEventListener('pointerup',()=>delete pspeed.dataset.drag);"
+            "const prel=()=>delete pspeed.dataset.drag;"
+            "pspeed.addEventListener('pointerup',prel);"
+            "pspeed.addEventListener('pointercancel',prel);"
+            "pspeed.addEventListener('lostpointercapture',prel);"
             "let sdeb=null;"
-            "pspeed.addEventListener('input',()=>{"
-            "document.getElementById('pspeedv').textContent=Number(pspeed.value).toFixed(2)+'x';"
-            "clearTimeout(sdeb);sdeb=setTimeout(()=>post('/player?a=speed&v='+pspeed.value),80);});"
+            "pspeed.addEventListener('input',()=>{const v=pspeed.value;"
+            "pspeed.dataset.hold=String(Date.now()+1200);"
+            "document.getElementById('pspeedv').textContent=Number(v).toFixed(2)+'x';"
+            "clearTimeout(sdeb);sdeb=setTimeout(()=>post('/player?a=speed&v='+v),80);});"
             "const fmt=s=>{s=Math.max(0,Math.floor(s));"
             "return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};"
             "async function poll(){try{"
             "const r=await fetch('/state?token='+encodeURIComponent(t));"
             "if(!r.ok)return;const st=await r.json();lastState=st;"
+            // ch増減で名前と操作先がずれるため作り直す(v0.39.1。タブ/レイヤーは保持)
+            "if(st.channels.length!==faders.length){location.reload();return;}"
             "st.buttons.forEach(x=>{const b=document.querySelector('.padbtn[data-i=\"'+x.i+'\"]');"
             "if(b&&b.dataset.m!=='1')b.classList.toggle('on',!!x.on);});"
             "showFaders();"
@@ -7966,8 +8039,10 @@ private:
             "'シャッフル: '+(p.shuffle?'ON':'OFF');"
             "document.getElementById('pa').textContent='A'+(p.loopA>=0?' '+fmt(p.loopA):'');"
             "document.getElementById('pb').textContent='B'+(p.loopB>=0?' '+fmt(p.loopB):'');"
-            "if(!pseek.dataset.drag&&p.dur>0)pseek.value=p.pos/p.dur*1000;"
-            "if(!pspeed.dataset.drag){pspeed.value=p.speed;"
+            "if(!pseek.dataset.drag&&!(Number(pseek.dataset.hold||0)>Date.now())"
+            "&&p.dur>0)pseek.value=p.pos/p.dur*1000;"
+            "if(!pspeed.dataset.drag&&!(Number(pspeed.dataset.hold||0)>Date.now()))"
+            "{pspeed.value=p.speed;"
             "document.getElementById('pspeedv').textContent=Number(p.speed).toFixed(2)+'x';}"
             "}catch(_){}}"
             "poll();setInterval(poll,700);"
@@ -10312,7 +10387,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.39.0"; }
+    const juce::String getApplicationVersion() override { return "0.39.1"; }
     void initialise (const juce::String&) override
     {
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)
