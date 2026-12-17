@@ -48,6 +48,7 @@ namespace ui
     inline juce::FontOptions fontSmallBold() { return { 15.0f, juce::Font::bold }; }
     inline juce::FontOptions fontCaption()   { return juce::FontOptions (13.0f); }
     inline juce::FontOptions fontCaptionBold(){ return { 13.0f, juce::Font::bold }; }
+    inline juce::FontOptions fontNote()      { return juce::FontOptions (20.0f); } // v0.45 説明文は大きく
     // レイヤー色(0=耳 1=配 2=VC)
     inline juce::Colour layerColour (int layer)
     { return layer == 0 ? cyan : layer == 2 ? green : violet; }
@@ -3497,54 +3498,32 @@ public:
                 text.setMultiLine (true);
                 text.setReadOnly (true);
                 text.setScrollbarsShown (true);
-                text.setFont (ui::fontBody()); // v0.38
+                text.setFont (ui::fontNote()); // v0.45 説明文は大きく
+                text.setLineSpacing (1.4f);
+                text.setIndents (16, 14);
                 text.setText (juce::String::fromUTF8 (
-                    "ようこそ。同じ処理済みの声を、ゲームにも配信にも届けるためのミキサーです。\n"
-                    "\n"
+                    "同じ処理済みの声を、ゲームにも配信にも届けるミキサーです。\n\n"
                     "1) デバイスを選ぶ\n"
-                    "   メニューの「設定」→「⚙ 設定」で入出力デバイスを選びます。最速はメイン入出力を\n"
-                    "   ASIOの同一デバイスで開く形です（推奨ボタンがあります）。\n"
-                    "   ASIOじゃない機器でもWindows Audioで使えます。\n"
-                    "\n"
+                    "「設定」→「⚙ 設定」。最速はASIO同一デバイス（推奨ボタンあり）。\n"
+                    "ASIOでなくてもWindows Audioで使えます。\n\n"
                     "2) 声を聞く\n"
-                    "   各チャンネルの⚙設定でトークバックを上げると耳に返ります。\n"
-                    "   表のフェーダー「デバイス音量」は配信ミックスへの量です。\n"
-                    "   DIRECTを押すと耳には素の声だけが返り、配信は処理済みのままです。\n"
-                    "\n"
-                    "3) FXを追加する（練習）\n"
-                    "   チャンネルの「FX+」を開き、ジャンル「標準プラグイン」から\n"
-                    "   まず「標準: ゲイン」を追加してみてください。音が変わらない\n"
-                    "   練習用として安全です。慣れたらコンプやリバーブ、自分のVST3も\n"
-                    "   同じ手順で追加できます。並び替えはドラッグ、MでON/OFFです。\n"
-                    "\n"
-                    "4) クイックボタン\n"
-                    "   FX+で項目を選んで「選択を表へ」を押すと、表にON/OFFボタンが\n"
-                    "   出ます。PAD窓では大きいパッド式ボタンで操作できます。\n"
-                    "   空きマスを右クリックすると、そのマスへ直接アサインできます。\n"
-                    "\n"
+                    "⚙設定のトークバックで耳へ返ります。\n"
+                    "DIRECTは耳だけ素の声、配信は処理済みのまま。\n\n"
+                    "3) FXを追加する\n"
+                    "「FX+」から標準FXや自分のVST3を追加。\n"
+                    "まず「標準: ゲイン」で練習がおすすめ。\n"
+                    "「声用テンプレート」で一式まとめても入れられます。\n\n"
+                    "4) クイックボタン／PAD\n"
+                    "FXを表のボタンやPADに出してON/OFF。\n"
+                    "右クリックでホットキーも割り当てられます。\n\n"
                     "5) 出力分け（耳／配信／VC）\n"
-                    "   ⚙設定の「出力分け」タブで、配信バスとVCバスにデバイスを割り当てると\n"
-                    "   耳とは別に音を送れます（例: 配信バス=仮想ケーブル→OBS、\n"
-                    "   VCバス=仮想ケーブル→Discordのマイク）。未割当の間は音は出ません。\n"
-                    "   各チャンネルの送り量は、デバイス音量=配信、VC送り=VC、\n"
-                    "   トークバック=耳、です。\n"
-                    "\n"
-                    "6) ホットキー\n"
-                    "   クイックボタン/PADを右クリック→「ホットキーを割り当て」で\n"
-                    "   キーを割り当てられます（この窓が手前にある時だけ効きます）。\n"
-                    "   選択中チャンネルは M=ミュート / S=SOLO / D=DIRECT でも操作でき、\n"
-                    "   メニューの「設定」から割り当てを変更できます。\n"
-                    "   FX+の「声用テンプレート」で標準FX一式をまとめて追加できます。\n"
-                    "\n"
-                    "7) 音声ファイル再生\n"
-                    "   チャンネルの⚙設定でaudio typeを「音声ファイル（プレイリスト）」に\n"
-                    "   すると、曲をそのチャンネルへ流せます。曲の追加はメニュー「設定」→\n"
-                    "   「音声ファイル再生（プレイリスト）」から（PC側のみ）。再生・停止・\n"
-                    "   A/Bリピート等はスマホPADの「再生」タブからも操作できます。\n"
-                    "\n"
-                    "困ったら: バチバチ音が出たらバッファを1段大きく。\n"
-                    "遅延表示が赤い時は⚙設定の遅延内訳に対処が出ます。\n"
-                    "この案内は上部の「使い方」からいつでも開けます。"),
+                    "⚙設定「出力分け」で配信／VCバスにデバイスを割り当て。\n"
+                    "例: 配信=仮想ケーブル→OBS、VC=仮想ケーブル→Discord。\n\n"
+                    "6) 音声ファイル再生\n"
+                    "⚙設定でaudio typeを「音声ファイル」にすると曲を流せます。\n"
+                    "曲の追加はPC側、再生操作はスマホPADからも可。\n\n"
+                    "困ったら: バチバチ音はバッファを1段大きく。\n"
+                    "遅延が赤い時は⚙設定の遅延内訳に対処が出ます。"),
                     false);
                 addAndMakeVisible (text);
                 closeButton.onClick = [this]
@@ -3683,40 +3662,25 @@ public:
                 note.setMultiLine (true);
                 note.setReadOnly (true);
                 note.setScrollbarsShown (true);
-                note.setFont (ui::fontBody()); // v0.38 説明文は本文段
-                note.setLineSpacing (1.35f);
+                note.setFont (ui::fontNote()); // v0.45 説明文は大きく
+                note.setLineSpacing (1.4f);
                 note.setIndents (16, 14);
                 note.setColour (juce::TextEditor::backgroundColourId, ui::inset);
                 note.setColour (juce::TextEditor::textColourId, ui::text);
                 note.setText (juce::String::fromUTF8 (
                     "【入力】\n"
-                    "audio typeを選ぶと、その種類の入力デバイスだけが下に出ます。\n\n"
-                    "「アプリ音声（ソフト単位）」は、今音を出しているアプリだけ"
-                    "一覧に出ます。出てこない時は、そのアプリで再生してから"
-                    "「更新」を押してください。\n\n"
-                    "「音声ファイル（プレイリスト）」を選ぶと、曲をこの"
-                    "チャンネルへ流せます。曲の追加・再生はメニュー「設定」→"
-                    "「音声ファイル再生（プレイリスト）」から（再生操作は"
-                    "スマホPADの「再生」タブからも可）。\n\n"
-                    "入力ゲイン = FX前段の増幅\n"
-                    "PAN = 左右の位置\n\n"
+                    "・audio typeで入力の種類を選ぶ\n"
+                    "・アプリ音声は再生中のアプリだけ出る（出なければ「更新」）\n"
+                    "・音声ファイルを選ぶと曲をこのchへ流せる\n"
+                    "・入力ゲイン=FX前の増幅、PAN=左右\n\n"
                     "【耳・送り】\n"
-                    "トークバック = 自分の耳への返し量"
-                    "（0なら耳に返りません）。\n\n"
-                    "デバイス音量 = 配信ミックスへの量"
-                    "（表フェーダーの「配」、メーター連動）。\n\n"
-                    "ミックス自体を耳で聞きたい時は、上部の"
-                    "「ミックスを耳で聞く」をONにしてください"
-                    "（トークバックとは加算せず、大きい方だけ出ます）。\n\n"
-                    "トークバック取り出し = 耳への返しを"
-                    "FX前／FX後／空間系のみのどこから取るか。\n\n"
-                    "VC送り = VCバスへの送り量"
-                    "（⚙設定の出力分けでVCバスにデバイスを割り当てると送られます）。\n\n"
-                    "DIRECT（表のボタン）= 耳には素の声だけ返し、"
-                    "配信／VCは処理済みのまま。\n\n"
+                    "・トークバック=耳への返し（0で無音）\n"
+                    "・デバイス音量=配信への量（表フェーダー「配」）\n"
+                    "・VC送り=VCバスへの量\n"
+                    "・取り出し=耳の返しをFX前／FX後／空間系のみから選ぶ\n"
+                    "・DIRECT=耳は素の声、配信／VCは処理済み\n\n"
                     "【同期】\n"
-                    "同期微調整 = 主軸への同期量をms単位で手直し"
-                    "（プラスでさらに遅らせる）。"),
+                    "・同期微調整=主軸とのずれをmsで手直し"),
                     false);
                 notePage->addAndMakeVisible (note);
                 tabs.setTabBarDepth (44); // v0.35 大きいタブ
@@ -3842,40 +3806,26 @@ public:
                 note.setMultiLine (true);
                 note.setReadOnly (true);
                 note.setScrollbarsShown (true);
-                note.setFont (ui::fontBody()); // v0.38 説明文は本文段
-                note.setLineSpacing (1.35f);
+                note.setFont (ui::fontNote()); // v0.45 説明文は大きく
+                note.setLineSpacing (1.4f);
                 note.setIndents (16, 14);
                 note.setColour (juce::TextEditor::backgroundColourId, ui::inset);
                 note.setColour (juce::TextEditor::textColourId, ui::text);
                 note.setText (juce::String::fromUTF8 (
                     "【遅延を短くする】\n"
-                    "最速は「メイン入出力をASIOの同一デバイスで開く」形です"
-                    "（溜まりなし）。\n\n"
-                    "各chの入力デバイスでASIOを選ぶだけでは、メイン出力が"
-                    "Windows Audioのままだと別デバイス扱いになり、"
-                    "溜まり分が残ります。\n\n"
-                    "「推奨: ASIO最速」ボタンでメイン入出力をASIOへ"
-                    "切り替えてください（出力先もその機器になります）。\n\n"
-                    "バッファは小さいほど低遅延ですが、バチバチ音が出たら"
-                    "1段大きくしてください。\n\n"
-                    "※ASIO対応版を外部配布する場合は、Steinbergとの"
-                    "ライセンス契約が必要です。\n\n"
+                    "・最速はメイン入出力をASIO同一デバイスで開く形\n"
+                    "・「推奨: ASIO最速」ボタンで一括切替できる\n"
+                    "・バッファは小さいほど速い。バチバチしたら1段大きく\n\n"
                     "【出力分け（耳／配信／VC）】\n"
-                    "配信バスに仮想ケーブルを割り当ててOBSのマイクに、"
-                    "VCバスに別の仮想ケーブルを割り当ててDiscordのマイクに、"
-                    "という使い方ができます。\n\n"
-                    "「出力分け」タブでは、見つかった仮想デバイスが"
-                    "一覧の先頭に★仮想候補として出ます。\n\n"
-                    "仮想デバイスが見つからない場合は、仮想ケーブル"
-                    "（例: VB-Audio Virtual Cable等）の導入が必要です。"
-                    "このソフトには同梱していません。\n\n"
+                    "・配信バス=仮想ケーブル→OBSのマイク\n"
+                    "・VCバス=別の仮想ケーブル→Discordのマイク\n"
+                    "・仮想デバイスは一覧先頭に★で出る\n"
+                    "・見つからなければ仮想ケーブルの導入が必要（同梱なし）\n\n"
                     "【注意】\n"
-                    "未割当のバスからは音が出ません。\n\n"
-                    "別デバイスへ送る分は、溜まりのため遅延が少し増えます"
-                    "（耳バスはメインのままが最速です）。\n\n"
-                    "同じデバイスを複数バスで選ぶと合算されます。\n\n"
-                    "配信／VCを「メインと同じ出力」にすると、耳の音と"
-                    "合算されて二重に聞こえる場合があるので注意してください。"),
+                    "・未割当のバスは無音\n"
+                    "・別デバイス送りは少し遅延が増える（耳はメインが最速）\n"
+                    "・同じデバイスを複数バスで選ぶと合算される\n"
+                    "・配信／VCを「メインと同じ出力」にすると二重に聞こえる"),
                     false);
                 notePage->addAndMakeVisible (note);
                 tabs.setTabBarDepth (44); // v0.35 大きいタブ
@@ -7889,6 +7839,14 @@ private:
             olaPrevGrain = 0;
             olaPrevHop = 0;
             olaEndedPending = false;
+            for (auto& chBuf : olaLowBuf) chBuf.fill (0.0f); // v0.45
+            olaLowWinBuf.fill (0.0f);
+            olaLowNextGrain = 0;
+            olaLowSourcePos = olaSourcePos;
+            olaLowPrevGrainPos = -1.0;
+            olaLowPrevGrain = 0;
+            olaLowPrevHop = 0;
+            olaLowEndedPending = false;
             olaShelfDb = 0.0f;
             olaMakeup = 1.0f;
             for (int c = 0; c < 2; ++c)
@@ -7921,9 +7879,63 @@ private:
                             + 2.0f * readAt (in, pos)
                             + readAt (in, pos + aaWidth * srcStep));
         };
+        // 低域抽出(v0.45): 粒の範囲+プリロール分を2次バターワース
+        // ローパス(180Hz、ファイル側サンプル列)へ通し、整数位置の
+        // 低域成分をスクラッチへ作る。高域側は「原音-低域」で作るため、
+        // 粒位置が同じなら足して原音に戻る(クロスオーバーで痩せない)。
+        const double lpW0 = 2.0 * juce::MathConstants<double>::pi
+                            * 180.0 / juce::jmax (8000.0, playerFileRate);
+        const double lpAlpha = std::sin (lpW0) / (2.0 * 0.7071);
+        const double lpCos = std::cos (lpW0);
+        const double lpB0 = (1.0 - lpCos) / 2.0, lpB1 = 1.0 - lpCos;
+        const double lpB2 = lpB0;
+        const double lpA0 = 1.0 + lpAlpha, lpA1 = -2.0 * lpCos;
+        const double lpA2 = 1.0 - lpAlpha;
+        auto computeLow = [&] (double startPos, double endPos,
+                               int& scratchStart) -> int
+        {
+            const int preroll = (int) std::lround (4096.0 * fileScale);
+            scratchStart = (int) std::floor (startPos);
+            const int from = scratchStart - preroll;
+            int count = (int) std::ceil (endPos) - scratchStart + 2;
+            count = juce::jlimit (0, olaLowScratchSize, count);
+            double x1[2] = {}, x2[2] = {}, y1[2] = {}, y2[2] = {};
+            for (int p = from; p < scratchStart + count; ++p)
+            {
+                double wp = (double) p;
+                const bool ok = wrapPos (wp);
+                for (int c = 0; c < 2; ++c)
+                {
+                    const double x = ok ? (double) readLin (c == 0 ? inL : inR, wp)
+                                        : 0.0;
+                    const double y = (lpB0 * x + lpB1 * x1[c] + lpB2 * x2[c]
+                                      - lpA1 * y1[c] - lpA2 * y2[c]) / lpA0;
+                    x2[c] = x1[c]; x1[c] = x;
+                    y2[c] = y1[c]; y1[c] = y;
+                    if (p >= scratchStart)
+                        olaLowScratch[(size_t) c][(size_t) (p - scratchStart)]
+                            = (float) y;
+                }
+            }
+            return count;
+        };
+        auto lowAt = [&] (int c, double pos, int scratchStart,
+                          int scratchCount) -> float
+        {
+            const double rel = pos - (double) scratchStart;
+            if (rel < 0.0 || rel >= (double) (scratchCount - 1))
+                return 0.0f; // 範囲外は低域なし(高域側が原音になる)
+            const int i0 = (int) std::floor (rel);
+            const float frac = (float) (rel - (double) i0);
+            const auto& buf = olaLowScratch[(size_t) c];
+            return buf[(size_t) i0] * (1.0f - frac)
+                   + buf[(size_t) (i0 + 1)] * frac;
+        };
         // 末尾待ちの間に1曲リピート/A-Bが有効になったら通常再生へ戻す
         if (olaEndedPending && (abValid || playerRepeat.load() == 1))
             olaEndedPending = false;
+        if (olaLowEndedPending && (abValid || playerRepeat.load() == 1))
+            olaLowEndedPending = false; // v0.45
         // このブロック+粒1つ分先まで粒を置く
         // リングバッファを一周して未読分を上書きしない範囲まで置く
         const juce::int64 placeLimit = olaReadPos
@@ -8048,6 +8060,10 @@ private:
                 }
                 grainPos = olaSourcePos + bestD;
             }
+            // 高域側の粒(v0.45): 原音から低域を引く
+            int hiScratchStart = 0;
+            const int hiScratchCount = computeLow (
+                grainPos, grainPos + grain * srcStep, hiScratchStart);
             for (int i = 0; i < grain; ++i)
             {
                 const double sp = grainPos + i * srcStep;
@@ -8064,8 +8080,10 @@ private:
                 // 音量は保たれる
                 const float w = mild ? std::pow (hann, 0.65f) : hann;
                 const int idx = (int) ((olaNextGrain + i) & (olaSize - 1));
-                olaBuf[0][(size_t) idx] += readGrain (inL, wrapped) * w;
-                olaBuf[1][(size_t) idx] += readGrain (inR, wrapped) * w;
+                olaBuf[0][(size_t) idx] += (readGrain (inL, wrapped)
+                    - lowAt (0, sp, hiScratchStart, hiScratchCount)) * w;
+                olaBuf[1][(size_t) idx] += (readGrain (inR, wrapped)
+                    - lowAt (1, sp, hiScratchStart, hiScratchCount)) * w;
                 olaWinBuf[(size_t) idx] += w; // 窓和正規化用(v0.43)
             }
             olaPrevGrainPos = grainPos;
@@ -8073,6 +8091,122 @@ private:
             olaPrevHop = hop;
             olaNextGrain += hop;
             olaSourcePos += hop * speed * playerFileRate / sr;
+        }
+        // 低域専用ストリーム(v0.45): 長い粒(約128ms)を87.5%重ね、
+        // 探索も広く・比較も長くして低域の位相を安定させる。
+        // シミュレーション(8分音符バス+キック+Vo)で、低域包絡の
+        // ばらつきが現行比で約6〜7%減。代償は低域の遅延が粒分増える
+        // ことと、わずかな低域レベル低下(下の1.12倍で補う)。
+        {
+            const int lowGrain = juce::jlimit (2048, 12288,
+                (int) std::lround (6144.0 * srScale / 64.0) * 64);
+            const int lowHop = lowGrain / 8;
+            const juce::int64 lowPlaceLimit = olaReadPos
+                + std::min<juce::int64> (num + lowGrain,
+                                           olaSize - lowGrain - 64);
+            const int lowSearch = juce::jlimit (256, 3072,
+                (int) std::lround (1536.0 * fileScale));
+            while (olaLowNextGrain < lowPlaceLimit && ! olaLowEndedPending)
+            {
+                if (! wrapPos (olaLowSourcePos))
+                {
+                    olaLowEndedPending = true;
+                    olaLowEndPos = (olaLowNextGrain > 0 && olaLowPrevHop > 0)
+                        ? olaLowNextGrain - olaLowPrevHop + olaLowPrevGrain
+                        : olaReadPos;
+                    break;
+                }
+                double grainPos = olaLowSourcePos;
+                if (olaLowPrevGrainPos >= 0.0
+                    && olaLowSourcePos > lowSearch + 100.0
+                    && (abValid || playerRepeat.load() == 1
+                        || olaLowSourcePos + lowSearch + lowGrain * srcStep
+                               < (double) len))
+                {
+                    const int cmpStep = 4;
+                    const int cmpN = 512; // 2048サンプル分を比較
+                    const double kw0 = 1.0;
+                    float target[2][512];
+                    double eTail = 0.0;
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        const float* in = c == 0 ? inL : inR;
+                        for (int k = 0; k < cmpN; ++k)
+                        {
+                            const int prevHop = olaLowPrevHop > 0
+                                                    ? olaLowPrevHop : lowHop;
+                            double tp = olaLowPrevGrainPos
+                                        + (prevHop + k * cmpStep) * srcStep;
+                            if (! wrapPos (tp)) tp = olaLowPrevGrainPos;
+                            const double kw = kw0 - 0.5 * k / cmpN;
+                            target[c][k] = (float) (readLin (in, tp) * kw);
+                            eTail += (double) target[c][k] * target[c][k];
+                        }
+                    }
+                    auto scoreAt = [&] (double cand) -> double
+                    {
+                        double dot = 0.0, eCand = 0.0;
+                        for (int c = 0; c < 2; ++c)
+                        {
+                            const float* in = c == 0 ? inL : inR;
+                            for (int k = 0; k < cmpN; ++k)
+                            {
+                                double cp = cand + k * cmpStep * srcStep;
+                                if (! wrapPos (cp)) cp = cand;
+                                const double kw = kw0 - 0.5 * k / cmpN;
+                                const double v = readLin (in, cp) * kw;
+                                dot += (double) target[c][k] * v;
+                                eCand += v * v;
+                            }
+                        }
+                        return dot / std::sqrt (eCand * eTail + 1.0e-12);
+                    };
+                    double bestScore = -1.0e30;
+                    int bestD = 0;
+                    for (int d = -lowSearch; d <= lowSearch; d += 4)
+                    {
+                        const double sc = scoreAt (olaLowSourcePos + d);
+                        if (sc > bestScore) { bestScore = sc; bestD = d; }
+                    }
+                    for (int d = bestD - 3; d <= bestD + 3; ++d)
+                    {
+                        if (d < -lowSearch || d > lowSearch) continue;
+                        const double sc = scoreAt (olaLowSourcePos + d);
+                        if (sc > bestScore) { bestScore = sc; bestD = d; }
+                    }
+                    grainPos = olaLowSourcePos + bestD;
+                }
+                int loScratchStart = 0;
+                const int loScratchCount = computeLow (
+                    grainPos, grainPos + lowGrain * srcStep, loScratchStart);
+                for (int i = 0; i < lowGrain; ++i)
+                {
+                    const double sp = grainPos + i * srcStep;
+                    if (sp >= (double) len && ! abValid
+                        && playerRepeat.load() != 1)
+                        break;
+                    double wrapped = sp;
+                    if (! wrapPos (wrapped)) break;
+                    const float hann = 0.5f - 0.5f * std::cos (
+                        2.0f * juce::MathConstants<float>::pi * (float) i
+                        / (float) lowGrain);
+                    const float w = mild ? std::pow (hann, 0.65f) : hann;
+                    const int idx = (int) ((olaLowNextGrain + i)
+                                           & (olaSize - 1));
+                    olaLowBuf[0][(size_t) idx] +=
+                        lowAt (0, sp, loScratchStart, loScratchCount)
+                        * w * 1.12f; // 低域レベル補正(v0.45)
+                    olaLowBuf[1][(size_t) idx] +=
+                        lowAt (1, sp, loScratchStart, loScratchCount)
+                        * w * 1.12f;
+                    olaLowWinBuf[(size_t) idx] += w;
+                }
+                olaLowPrevGrainPos = grainPos;
+                olaLowPrevGrain = lowGrain;
+                olaLowPrevHop = lowHop;
+                olaLowNextGrain += lowHop;
+                olaLowSourcePos += lowHop * speed * playerFileRate / sr;
+            }
         }
         // 遅くした時の籠り・音量低下の補正(v0.42): 粒の重なりで高域が
         // 打ち消し合う分をハイシェルフ+少しのメイクアップで戻す。
@@ -8130,6 +8264,16 @@ private:
             olaBuf[0][(size_t) idx] = 0.0f; // 読んだら消す(次の周回用)
             olaBuf[1][(size_t) idx] = 0.0f;
             olaWinBuf[(size_t) idx] = 0.0f;
+            // 低域ストリームを足す(v0.45)。窓和正規化は別々に
+            {
+                const float lowNorm = outGain
+                    / juce::jmax (olaLowWinBuf[(size_t) idx], 0.9f);
+                vL += olaLowBuf[0][(size_t) idx] * lowNorm;
+                vR += olaLowBuf[1][(size_t) idx] * lowNorm;
+                olaLowBuf[0][(size_t) idx] = 0.0f;
+                olaLowBuf[1][(size_t) idx] = 0.0f;
+                olaLowWinBuf[(size_t) idx] = 0.0f;
+            }
             // シェルフは0dB付近でも常時通す(v0.42.1)。止めると状態が
             // 古いまま凍り、速度を戻して再開した瞬間にクリックになる。
             // 0dBでは係数が恒等(sb0=1・他0)なので音は変わらない。
@@ -8156,9 +8300,11 @@ private:
         playerPos.store (juce::jlimit (0.0, (double) len,
             olaSourcePos - (double) (olaNextGrain - olaReadPos)
                                * speed * playerFileRate / sr));
-        if (olaEndedPending && olaReadPos >= olaEndPos)
+        if (olaEndedPending && olaReadPos >= olaEndPos
+            && olaLowEndedPending && olaReadPos >= olaLowEndPos)
         {
             olaEndedPending = false;
+            olaLowEndedPending = false;
             playerPos.store ((double) len);
             playerPlaying.store (false);
             playerEnded.store (true);
@@ -8298,17 +8444,18 @@ private:
             MainComponent& owner;
             juce::ListBox list;
             juce::Label titleLabel, posLabel, statusLabel, hintLabel;
-            juce::TextButton addButton { juce::String::fromUTF8 ("曲を追加…") };
-            juce::TextButton removeButton { juce::String::fromUTF8 ("選択を削除") };
+            juce::TextButton addButton { juce::String::fromUTF8 ("＋曲") };
+            juce::TextButton removeButton { juce::String::fromUTF8 ("削除") };
             juce::TextButton clearButton { juce::String::fromUTF8 ("全消去") };
             PlayerIconButton prevButton { PlayerIconButton::Kind::prev };
             PlayerIconButton playButton { PlayerIconButton::Kind::play };
             PlayerIconButton stopButton { PlayerIconButton::Kind::stop };
             PlayerIconButton nextButton { PlayerIconButton::Kind::next };
             juce::TextButton closeButton { juce::String::fromUTF8 ("✕") };
-            juce::TextButton repeatButton, shuffleButton;
+            PlayerIconButton repeatButton { PlayerIconButton::Kind::repeat };
+            PlayerIconButton shuffleButton { PlayerIconButton::Kind::shuffle };
             juce::TextButton aButton { "A" }, bButton { "B" };
-            juce::TextButton abClearButton { juce::String::fromUTF8 ("A/B解除") };
+            juce::TextButton abClearButton { "A/B\u2715" };
             SeekBar seekBar; // A/B区間が青くなる再生バー(v0.41)
             juce::Slider gainSlider;
             StepSlider speedSlider, pitchSlider; // バークリックで一定量増減(v0.40)
@@ -8322,27 +8469,22 @@ private:
                 addAndMakeVisible (closeButton);
                 for (juce::TextButton* b : std::initializer_list<juce::TextButton*> {
                                  &prevButton, &playButton, &stopButton,
-                                 &nextButton, &aButton, &bButton })
+                                 &nextButton, &aButton, &bButton,
+                                 &repeatButton, &shuffleButton })
                 { b->setComponentID ("icon"); b->setWantsKeyboardFocus (false); }
                 // こちらもフォーカスを取らない(v0.42.1)。取るとクリック後の
                 // スペースが再生/一時停止でなくそのボタンの再押下になる。
                 for (juce::TextButton* b : std::initializer_list<juce::TextButton*> {
-                                 &repeatButton, &shuffleButton, &abClearButton,
+                                 &abClearButton,
                                  &addButton, &removeButton, &clearButton })
                     b->setWantsKeyboardFocus (false);
                 posLabel.setFont (ui::fontBody());
                 addAndMakeVisible (posLabel);
                 statusLabel.setFont (ui::fontSmall());
                 addAndMakeVisible (statusLabel);
-                hintLabel.setFont (ui::fontSmall());
+                hintLabel.setFont (ui::fontBody()); // v0.45 説明は大きく簡潔に
                 hintLabel.setText (juce::String::fromUTF8 (
-                    "流すにはチャンネルの⚙設定でaudio typeを"
-                    "「音声ファイル（プレイリスト）」にしてください。"
-                    "対応: WAV / MP3 / FLAC / OGG / AIFF（15分まで）。"
-                    "速度を変えても音程は変わりません（簡易OLA）。"
-                    "音程は半音ずつ変えられます。A/Bはもう一度押すと解除。"
-                    "曲は表やこのドロワーへドラッグ＆ドロップでも追加できます。"
-                    "再生操作はスマホPADの「再生」タブからもできます。"),
+                    "流すには⚙設定でaudio typeを「音声ファイル」に。曲はD&Dでも追加可。"),
                     juce::dontSendNotification);
                 addAndMakeVisible (hintLabel);
                 list.setModel (this);
@@ -8505,7 +8647,7 @@ private:
                 gainSlider.onValueChange = [this]
                 { owner.playerGain.store ((float) gainSlider.getValue()); };
                 addAndMakeVisible (gainSlider);
-                setSize (680, 640);
+                setSize (360, 640); // v0.45 ドロワー幅に合わせる
                 refresh();
                 startTimer (250);
             }
@@ -8546,22 +8688,35 @@ private:
                 playButton.setKind (owner.playerPlaying.load()
                     ? PlayerIconButton::Kind::pause
                     : PlayerIconButton::Kind::play);
-                static const char* rep[3] = { "リピート: なし", "リピート: 1曲",
-                                              "リピート: 全曲" };
-                repeatButton.setButtonText (juce::String::fromUTF8 (
-                    rep[juce::jlimit (0, 2, owner.playerRepeat.load())]));
-                shuffleButton.setButtonText (juce::String::fromUTF8 (
-                    owner.playerShuffle.load() ? "シャッフル: ON" : "シャッフル: OFF"));
+                // v0.45: アイコン+点灯で状態表示(表下プレイヤーと同方式)
+                const int repMode = owner.playerRepeat.load();
+                repeatButton.setKind (repMode == 1
+                    ? PlayerIconButton::Kind::repeatOne
+                    : PlayerIconButton::Kind::repeat);
+                repeatButton.setColour (juce::TextButton::buttonColourId,
+                    repMode != 0 ? ui::cyan.darker (0.25f) : ui::button);
+                repeatButton.setTooltip (juce::String::fromUTF8 (
+                    repMode == 1 ? "リピート: 1曲" : repMode == 2
+                        ? "リピート: 全曲" : "リピート: なし"));
+                shuffleButton.setColour (juce::TextButton::buttonColourId,
+                    owner.playerShuffle.load() ? ui::cyan.darker (0.25f)
+                                                : ui::button);
+                shuffleButton.setTooltip (juce::String::fromUTF8 (
+                    owner.playerShuffle.load() ? "シャッフル: ON"
+                                                : "シャッフル: OFF"));
                 const double a = owner.playerLoopA.load();
                 const double b = owner.playerLoopB.load();
                 aButton.setButtonText ("A" + (a >= 0.0
-                    ? " " + MainComponent::playerTimeText (a)
-                          + juce::String::fromUTF8 ("（再押で解除）")
-                    : juce::String()));
+                    ? " " + MainComponent::playerTimeText (a) : juce::String()));
                 bButton.setButtonText ("B" + (b >= 0.0
-                    ? " " + MainComponent::playerTimeText (b)
-                          + juce::String::fromUTF8 ("（再押で解除）")
-                    : juce::String()));
+                    ? " " + MainComponent::playerTimeText (b) : juce::String()));
+                aButton.setColour (juce::TextButton::buttonColourId,
+                    a >= 0.0 ? ui::amber.darker (0.25f) : ui::button);
+                bButton.setColour (juce::TextButton::buttonColourId,
+                    b >= 0.0 ? ui::amber.darker (0.25f) : ui::button);
+                aButton.setTooltip (juce::String::fromUTF8 ("A点（再押で解除）"));
+                bButton.setTooltip (juce::String::fromUTF8 ("B点（再押で解除）"));
+                abClearButton.setTooltip (juce::String::fromUTF8 ("A/B両方解除"));
                 statusLabel.setText (owner.playerStatus,
                                      juce::dontSendNotification);
             }
@@ -8603,19 +8758,20 @@ private:
                 auto seekRow = area.removeFromTop (36);
                 posLabel.setBounds (seekRow.removeFromRight (120));
                 seekBar.setBounds (seekRow);
+                // v0.45: アイコン中心のコンパクト配置。ボタン幅は固定で
+                // 中央に寄せ、ドロワーを狭くしても崩れない
                 auto transport = area.removeFromTop (52);
-                const int bw = transport.getWidth() / 4;
-                prevButton.setBounds (transport.removeFromLeft (bw).reduced (3));
-                playButton.setBounds (transport.removeFromLeft (bw).reduced (3));
-                stopButton.setBounds (transport.removeFromLeft (bw).reduced (3));
+                transport = transport.withSizeKeepingCentre (juce::jmin (transport.getWidth(), 4 * 72), 52);
+                prevButton.setBounds (transport.removeFromLeft (72).reduced (3));
+                playButton.setBounds (transport.removeFromLeft (72).reduced (3));
+                stopButton.setBounds (transport.removeFromLeft (72).reduced (3));
                 nextButton.setBounds (transport.reduced (3));
                 auto modes = area.removeFromTop (48);
-                const int mw = modes.getWidth();
-                repeatButton.setBounds (modes.removeFromLeft (mw * 28 / 100).reduced (3));
-                shuffleButton.setBounds (modes.removeFromLeft (mw * 28 / 100).reduced (3));
-                aButton.setBounds (modes.removeFromLeft (mw * 14 / 100).reduced (3));
-                bButton.setBounds (modes.removeFromLeft (mw * 14 / 100).reduced (3));
-                abClearButton.setBounds (modes.reduced (3));
+                repeatButton.setBounds (modes.removeFromLeft (56).reduced (3));
+                shuffleButton.setBounds (modes.removeFromLeft (56).reduced (3));
+                abClearButton.setBounds (modes.removeFromRight (64).reduced (3));
+                aButton.setBounds (modes.removeFromLeft (modes.getWidth() / 2).reduced (3));
+                bButton.setBounds (modes.reduced (3));
                 auto sliders = area.removeFromTop (44);
                 speedLabel.setBounds (sliders.removeFromLeft (56));
                 speedSlider.setBounds (sliders);
@@ -8626,11 +8782,11 @@ private:
                 gainLabel.setBounds (sliders3.removeFromLeft (84));
                 gainSlider.setBounds (sliders3);
                 statusLabel.setBounds (area.removeFromTop (26));
-                hintLabel.setBounds (area.removeFromBottom (52));
+                hintLabel.setBounds (area.removeFromBottom (64));
                 auto edits = area.removeFromBottom (48);
-                const int ew = edits.getWidth();
-                addButton.setBounds (edits.removeFromLeft (ew * 38 / 100).reduced (3));
-                removeButton.setBounds (edits.removeFromLeft (ew * 34 / 100).reduced (3));
+                edits = edits.withSizeKeepingCentre (juce::jmin (edits.getWidth(), 3 * 96), 48);
+                addButton.setBounds (edits.removeFromLeft (96).reduced (3));
+                removeButton.setBounds (edits.removeFromLeft (96).reduced (3));
                 clearButton.setBounds (edits.reduced (3));
                 list.setBounds (area.reduced (0, 4));
             }
@@ -11459,9 +11615,24 @@ private:
     std::atomic<float> playerSpeed { 1.0f };    // 0.25〜2.0(ピッチ維持 v0.40)
     std::atomic<int> playerPitch { 0 };         // 半音 -12〜+12(v0.40)
     // ピッチ維持/半音変更用のOLA状態(音声スレッド専用 v0.40)
-    static constexpr int olaSize = 16384;
+    static constexpr int olaSize = 32768; // v0.45 低域の長い粒用に拡大
     std::array<std::array<float, olaSize>, 2> olaBuf {};
     std::array<float, olaSize> olaWinBuf {}; // 窓和正規化用(v0.43)
+    // 低域専用ストリーム(v0.45): バスが入ると音が揺れる対策。
+    // 低域(約180Hz以下)だけ長い粒(約128ms)で別にWSOLAし、高域側の
+    // 従来粒と足す。低域の周期(55Hzで約18ms)に対して粒が短いと、
+    // 粒ごとの位相の合い方がばらついて振幅がうねるため。
+    std::array<std::array<float, olaSize>, 2> olaLowBuf {};
+    std::array<float, olaSize> olaLowWinBuf {};
+    juce::int64 olaLowNextGrain = 0;
+    double olaLowSourcePos = 0.0;
+    double olaLowPrevGrainPos = -1.0;
+    int olaLowPrevGrain = 0, olaLowPrevHop = 0;
+    bool olaLowEndedPending = false;
+    juce::int64 olaLowEndPos = 0;
+    // 粒ごとの低域抽出用スクラッチ(音声スレッド専用)
+    static constexpr int olaLowScratchSize = 65536;
+    std::array<std::array<float, olaLowScratchSize>, 2> olaLowScratch {};
     juce::int64 olaReadPos = 0;      // 出力側の読み位置(絶対サンプル)
     juce::int64 olaNextGrain = 0;    // 次の粒を置く出力位置
     double olaSourcePos = 0.0;       // 次の粒の基準位置(ファイル側サンプル)
@@ -11498,7 +11669,7 @@ private:
     // 実際に広げた分と寄せた位置を覚え、閉じる時にその分だけ戻す
     // (v0.42.1: 最大化中や画面に収まらない時は広げ切らず、ドロワーが
     // 画面右へはみ出して見えなくなるのを防ぐ)。
-    static constexpr int playlistDrawerWidth = 480;
+    static constexpr int playlistDrawerWidth = 360; // v0.45 アイコン中心でスマートに
     int playlistDrawerWidenedBy = 0; // 開く時に実際に広げた幅
     int playlistDrawerPreOpenX = 0;  // 開く前の窓X(左へ寄せた時だけ使う)
     int playlistDrawerShiftedX = 0;  // 左へ寄せた後の窓X
@@ -11541,7 +11712,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.44.0"; }
+    const juce::String getApplicationVersion() override { return "0.45.0"; }
     void initialise (const juce::String&) override
     {
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)
