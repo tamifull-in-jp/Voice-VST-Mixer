@@ -736,7 +736,7 @@ namespace qr
             std::vector<bool> col ((size_t) n);
             for (int x = 0; x < n; ++x)
             {
-                col[(size_t) x] = m[(size_t) y][(size_t) x];
+                col[(size_t) x] = m[(size_t) x][(size_t) y]; // 列(v0.38.1: 行の二重数えだった)
                 if (m[(size_t) y][(size_t) x]) ++dark;
                 if (x + 1 < n && y + 1 < n
                     && m[(size_t) y][(size_t) x] == m[(size_t) y][(size_t) x + 1]
@@ -1745,6 +1745,7 @@ struct ChannelStrip
     std::atomic<float> meterPeak { 0.0f };   // フェーダー後(デバイス音量連動 v0.31)
     std::atomic<float> detectPeak { 0.0f };  // FX後・フェーダー前(ダッキング検出用)
     std::atomic<int> inputSource { 0 }; // 0=IN1 1=IN2 2=両方ミックス 3=ステレオ
+    std::atomic<bool> fileInput { false }; // 音声ファイル(プレイリスト)入力(v0.39)
     std::atomic<float> inGainDb { 0.0f }, streamGain { 1.0f },
                        talkbackGain { 0.0f }, panValue { 0.0f };
     std::atomic<bool> muted { false }, solo { false };
@@ -1782,6 +1783,7 @@ public:
     MainComponent()
     {
         juce::addDefaultFormatsToManager (formatManager);
+        playerFormats.registerBasicFormats(); // 音声ファイル再生(v0.39)
 
         // デバイス設定(selector)は上部「⚙ 設定」窓の中へ移した(v0.30)。
         // 一度設定したら常時表示は邪魔なため、表には出さない。
@@ -1999,12 +2001,13 @@ public:
         layoutButton.onClick = [this]
         {
             verticalLayout = layoutButton.getToggleState();
-            stripsViewport.setViewPosition (0, 0); // 向きが変わったら先頭へ(v0.38)
             refreshChannelVisibility();
             layoutButton.setButtonText (verticalLayout
                 ? juce::String::fromUTF8 ("縦表示（クリックで横）")
                 : juce::String::fromUTF8 ("横表示（クリックで縦）"));
-            resized(); repaint();
+            resized();
+            stripsViewport.setViewPosition (0, 0); // 向きが変わったら先頭へ(v0.38.1)
+            repaint();
         };
         addAndMakeVisible (layoutButton);
         soloStatusLabel.setJustificationType (juce::Justification::centredLeft);
@@ -2431,6 +2434,10 @@ public:
     struct InputChoice { juce::String type, name, label; int pid = 0; }; // pid>0はアプリ音声(v0.30)
     static juce::String appAudioTypeName()
     { return juce::String::fromUTF8 ("アプリ音声（ソフト単位）"); }
+    static juce::String fileAudioTypeName() // 音声ファイル入力(v0.39)
+    { return juce::String::fromUTF8 ("音声ファイル（プレイリスト）"); }
+    static juce::String fileAudioChoiceName()
+    { return juce::String::fromUTF8 ("プレイリスト再生"); }
     // 選択の同一性(v0.30.1): アプリ音声は同じexeでもPIDが違えば別物。
     // exe名だけで比べるとChrome等の複数プロセスで選択が勝手に移る。
     static juce::String choiceIdentity (const InputChoice& choice)
@@ -2441,6 +2448,7 @@ public:
     {
         const auto& ch = channels[(size_t) c];
         if (ch.desiredName.isEmpty()) return false;
+        if (ch.desiredType == fileAudioTypeName()) return false; // v0.39
         if (auto* main = deviceManager.getCurrentAudioDevice();
             main != nullptr && main->getTypeName() == ch.desiredType
             && main->getName() == ch.desiredName)
@@ -2508,6 +2516,12 @@ public:
                     break;
                 }
         }
+        // 音声ファイル入力(v0.39): デバイスではなくプレイリスト再生を
+        // 入力にできる。pid=-2が目印。曲の追加はPC側のプレイリスト窓から。
+        typeNames.add (fileAudioTypeName());
+        inputChoices.push_back ({ fileAudioTypeName(), fileAudioChoiceName(),
+                                  juce::String::fromUTF8 ("プレイリスト再生（曲はPC側で追加）"),
+                                  -2 });
         auto* main = deviceManager.getCurrentAudioDevice();
         for (int c = 0; c < channelCount(); ++c)
         {
@@ -2625,6 +2639,12 @@ public:
             && openedIdentity[c] == choiceIdentity (inputChoices[(size_t) (id - 2)]))
         {
             const int feed = feedForChannel[c].load();
+            if (inputChoices[(size_t) (id - 2)].pid == -2
+                && channels[(size_t) c].fileInput.load())
+            {
+                selectedChoice[c] = id - 2;
+                return;
+            }
             if (feed >= 0 && feed < maxChannels
                 && (externalDevices[(size_t) feed] != nullptr
                     || appCaptures[(size_t) feed].isRunning())
@@ -2635,6 +2655,7 @@ public:
             }
         }
         closeExternalInput (c);
+        channels[(size_t) c].fileInput.store (false); // v0.39 下で必要なら立て直す
         if (id <= 1 || id - 2 >= (int) inputChoices.size())
         {
             selectedChoice[c] = -1;
@@ -2654,6 +2675,15 @@ public:
         }
         const auto choice = inputChoices[(size_t) (id - 2)];
         selectedChoice[c] = id - 2;
+        if (choice.pid == -2) // 音声ファイル入力(v0.39)
+        {
+            channels[(size_t) c].fileInput.store (true);
+            openedIdentity[c] = choiceIdentity (choice);
+            inputStatus[c] = juce::String::fromUTF8 (
+                "音声ファイル（プレイリスト）: メニュー「設定」→"
+                "「音声ファイル再生（プレイリスト）」で曲を追加・再生");
+            return;
+        }
         if (auto* main = deviceManager.getCurrentAudioDevice();
             main != nullptr && main->getTypeName() == choice.type
             && main->getName() == choice.name)
@@ -3056,6 +3086,10 @@ public:
         refreshFaderLayer();
     }
 
+    // 窓タイトル用バージョン表記(v0.38.1: 全窓で揃える)
+    static juce::String versionSuffix()
+    { return " v" + juce::JUCEApplication::getInstance()->getApplicationVersion(); }
+
     // ===== メニューバー(v0.35) =====
     juce::StringArray getMenuBarNames() override
     {
@@ -3084,6 +3118,12 @@ public:
             menu.addSeparator();
             menu.addItem (17, juce::String::fromUTF8 ("スマホPAD操作（同一Wi-Fi・トークン付きURL）"),
                           true, remoteRunning.load());
+            // QR窓を閉じても、止めずに再表示できる(v0.38.1。以前は
+            // 止めて開始し直すしかなく、トークンが変わって再読取が必要だった)
+            menu.addItem (18, juce::String::fromUTF8 ("スマホPADのQR/URLを表示"),
+                          remoteRunning.load());
+            menu.addSeparator();
+            menu.addItem (19, juce::String::fromUTF8 ("音声ファイル再生（プレイリスト）"));
             menu.addSeparator();
             menu.addItem (15, juce::String::fromUTF8 ("設定をファイルへ書き出す（別PCへ持ち運び）"));
             menu.addItem (16, juce::String::fromUTF8 ("設定ファイルを読み込む"));
@@ -3112,7 +3152,11 @@ public:
             layoutButton.setButtonText (verticalLayout
                 ? juce::String::fromUTF8 ("縦表示（クリックで横）")
                 : juce::String::fromUTF8 ("横表示（クリックで縦）"));
-            refreshChannelVisibility(); resized(); repaint();
+            refreshChannelVisibility(); resized();
+            // 向きが変わったら先頭へ(v0.38.1。メニュー経由で位置が残り、
+            // 中身の外を指してストリップが空白になるのを防ぐ)
+            stripsViewport.setViewPosition (0, 0);
+            repaint();
         }
         else if (id == 3) openPadWindow();
         else if (id == 4) scanPlugins();
@@ -3122,6 +3166,8 @@ public:
         else if (id == 15) exportSettingsFile();
         else if (id == 16) importSettingsFile();
         else if (id == 17) { if (remoteRunning.load()) stopRemotePad(); else startRemotePad(); }
+        else if (id == 18) { if (remoteRunning.load()) openRemotePadWindow (remoteUrlText); }
+        else if (id == 19) openPlaylistWindow(); // v0.39
     }
 
     // ===== 初回チュートリアル(v0.34) =====
@@ -3182,6 +3228,12 @@ public:
                     "   メニューの「設定」から割り当てを変更できます。\n"
                     "   FX+の「声用テンプレート」で標準FX一式をまとめて追加できます。\n"
                     "\n"
+                    "7) 音声ファイル再生\n"
+                    "   チャンネルの⚙設定でaudio typeを「音声ファイル（プレイリスト）」に\n"
+                    "   すると、曲をそのチャンネルへ流せます。曲の追加はメニュー「設定」→\n"
+                    "   「音声ファイル再生（プレイリスト）」から（PC側のみ）。再生・停止・\n"
+                    "   A/Bリピート等はスマホPADの「再生」タブからも操作できます。\n"
+                    "\n"
                     "困ったら: バチバチ音が出たらバッファを1段大きく。\n"
                     "遅延表示が赤い時は⚙設定の遅延内訳に対処が出ます。\n"
                     "この案内は上部の「使い方」からいつでも開けます。"),
@@ -3208,7 +3260,7 @@ public:
         struct Window : public juce::DocumentWindow
         {
             explicit Window (MainComponent& o)
-                : DocumentWindow (juce::String::fromUTF8 ("使い方（チュートリアル）"),
+                : DocumentWindow (juce::String::fromUTF8 ("使い方（チュートリアル）") + MainComponent::versionSuffix(),
                                   ui::bg, DocumentWindow::closeButton)
             {
                 setUsingNativeTitleBar (true);
@@ -3241,7 +3293,7 @@ public:
         {
             win->setName (juce::String::fromUTF8 ("⚙ ")
                           + channels[(size_t) c].nameEditor.getText()
-                          + juce::String::fromUTF8 (" 設定"));
+                          + juce::String::fromUTF8 (" 設定") + versionSuffix());
             win->setVisible (true);
             win->toFront (true);
             return;
@@ -3332,6 +3384,10 @@ public:
                     "「アプリ音声（ソフト単位）」は、今音を出しているアプリだけ"
                     "一覧に出ます。出てこない時は、そのアプリで再生してから"
                     "「更新」を押してください。\n\n"
+                    "「音声ファイル（プレイリスト）」を選ぶと、曲をこの"
+                    "チャンネルへ流せます。曲の追加・再生はメニュー「設定」→"
+                    "「音声ファイル再生（プレイリスト）」から（再生操作は"
+                    "スマホPADの「再生」タブからも可）。\n\n"
                     "入力ゲイン = FX前段の増幅\n"
                     "PAN = 左右の位置\n\n"
                     "【耳・送り】\n"
@@ -3370,7 +3426,7 @@ public:
             SettingsWindow (MainComponent& o, int c)
                 : DocumentWindow (juce::String::fromUTF8 ("⚙ ")
                                       + o.channels[(size_t) c].nameEditor.getText()
-                                      + juce::String::fromUTF8 (" 設定"),
+                                      + juce::String::fromUTF8 (" 設定") + MainComponent::versionSuffix(),
                                   ui::bg, DocumentWindow::closeButton)
             {
                 setUsingNativeTitleBar (true);
@@ -3527,7 +3583,7 @@ public:
         struct Window : public juce::DocumentWindow
         {
             explicit Window (MainComponent& o)
-                : DocumentWindow (juce::String::fromUTF8 ("⚙ 設定（デバイス・遅延）"),
+                : DocumentWindow (juce::String::fromUTF8 ("⚙ 設定（デバイス・遅延）") + MainComponent::versionSuffix(),
                                   ui::bg, DocumentWindow::closeButton)
             {
                 setUsingNativeTitleBar (true);
@@ -3723,7 +3779,8 @@ public:
             chainList.deselectAllRows();
             if (fxWindow != nullptr && fxWindow->isVisible())
                 fxWindow->setName (juce::String::fromUTF8 ("FX+ ")
-                                   + channels[(size_t) c].nameEditor.getText());
+                                   + channels[(size_t) c].nameEditor.getText()
+                                   + versionSuffix());
         }
         repaint();
     }
@@ -3827,6 +3884,7 @@ public:
         ch.nameEditor.setText ("ch" + juce::String (c + 1), false);
         ch.desiredType.clear();
         ch.desiredName.clear();
+        ch.fileInput.store (false); // v0.39
         ch.inputSource.store (0);
         ch.inputBox.setSelectedId (1, juce::dontSendNotification);
         auto setSlider = [] (juce::Slider& sl, std::atomic<float>& target, double v)
@@ -3977,6 +4035,7 @@ public:
             dst.nameEditor.setText (src.nameEditor.getText(), false);
             dst.desiredType = src.desiredType;
             dst.desiredName = src.desiredName;
+            dst.fileInput.store (src.fileInput.load()); // v0.39
             dst.inputSource.store (src.inputSource.load());
             dst.inputBox.setSelectedId (src.inputBox.getSelectedId(), juce::dontSendNotification);
             auto copySlider = [] (juce::Slider& d, std::atomic<float>& dt,
@@ -4836,6 +4895,7 @@ public:
                 feeds[(size_t) f].readInto (extBufs[(size_t) f], num, currentSampleRate);
             }
         }
+        renderFilePlayer (num, currentSampleRate); // 音声ファイル再生(v0.39)
         bool anySolo = false;
         for (int c = 0; c < nCh; ++c)
             if (channels[(size_t) c].solo.load()) anySolo = true;
@@ -4854,9 +4914,11 @@ public:
         {
             auto& ch = channels[(size_t) c];
             auto& work = chanBufs[(size_t) c];
-            const int src = ch.inputSource.load();
+            const bool isFile = ch.fileInput.load(); // v0.39
+            const int src = isFile ? 3 : ch.inputSource.load(); // 曲はステレオのまま
             const int feedIdx = feedForChannel[c].load();
-            const auto& srcBuf = (feedIdx >= 0 && feedIdx < maxChannels)
+            const auto& srcBuf = isFile ? fileBuf
+                                 : (feedIdx >= 0 && feedIdx < maxChannels)
                                      ? extBufs[(size_t) feedIdx] : inBuf;
             for (int i = 0; i < num; ++i)
             {
@@ -5503,7 +5565,10 @@ public:
                 ch.streamSlider.setBounds (faderRow);
                 auto meterRow = inner.removeFromTop (meterH);
                 meterRow.removeFromLeft (190);
-                ch.meterBounds = meterRow.withTrimmedRight (80); // 右にdB表示
+                // 右にdB表示、下に目盛り文字の場所を残す(v0.38.1。以前は
+                // 目盛りがカードの下へはみ出して次のストリップに隠れていた)
+                ch.meterBounds = meterRow.withTrimmedRight (80)
+                                         .withTrimmedBottom (juce::jmin (12, meterH / 3));
             }
             // 他の部品に覆われてドラッグできない状態を防ぐ(v0.30.2)
             ch.streamSlider.toFront (false);
@@ -5515,6 +5580,9 @@ public:
                 &chainList, &spectrum, &gainSlider })
             if (c->getParentComponent() == this)
                 c->setBounds ({});
+        // スクロール位置を中身の範囲へ丸める(v0.38.1)。削除・窓拡大・
+        // 設定読込で中身が縮むと、位置が外を指して空白になるため。
+        stripsViewport.setViewPosition (stripsViewport.getViewPosition());
     }
 
     void paint (juce::Graphics& g) override
@@ -5941,6 +6009,19 @@ private:
             bel->setAttribute ("name", outputBuses[(size_t) b].desiredName);
             bel->setAttribute ("gain", (double) outputBuses[(size_t) b].gain.load());
         }
+        {   // 音声ファイル再生(v0.39): 曲一覧と再生設定。再生位置は保存しない
+            auto* pel = root->createNewChildElement ("filePlayer");
+            pel->setAttribute ("index", playlistIndex);
+            pel->setAttribute ("repeat", playerRepeat.load());
+            pel->setAttribute ("shuffle", playerShuffle.load());
+            pel->setAttribute ("speed", (double) playerSpeed.load());
+            pel->setAttribute ("gain", (double) playerGain.load());
+            pel->setAttribute ("loopA", playerLoopA.load());
+            pel->setAttribute ("loopB", playerLoopB.load());
+            for (auto& f : playlist)
+                pel->createNewChildElement ("track")
+                   ->setAttribute ("path", f.getFullPathName());
+        }
         auto* duck = root->createNewChildElement ("ducking");
         duck->setAttribute ("enabled", duckEnabled.load());
         duck->setAttribute ("amountDb", (double) duckAmountDb.load());
@@ -6076,6 +6157,16 @@ private:
         int failures = 0;
         preservedFailedFx.clear(); // 前の構成の保持分を持ち越さない
         quickEditWindow.reset(); // 対象が入れ替わるため編集窓は閉じる
+        // 押下中のアンラッチは旧定義へ解除してから持ち越さない
+        // (v0.38.1: スマホ分も。残すと新定義の別ボタンへ解除がかかる)
+        if (pressedQuickIndex >= 0
+            && pressedQuickIndex < (int) quickButtons.size())
+            setQuickTargets (quickButtons[(size_t) pressedQuickIndex], false, true);
+        for (int idx : remotePressedIndices)
+            if (idx >= 0 && idx < (int) quickButtons.size())
+                setQuickTargets (quickButtons[(size_t) idx], false, true);
+        remotePressedIndices.clear();
+        remotePressedAtMs.clear();
         pressedQuickIndex = -1; dragQuickIndex = -1; momentarySlotId = -1;
         // ホットキーの一時状態も持ち越さない(v0.36.1。押下中・割り当て
         // 待ちのまま切替すると新しい定義へ解除/割り当てがかかる)
@@ -6116,6 +6207,30 @@ private:
         soloHotkey   = root.getStringAttribute ("soloHotkey", "S");
         directHotkey = root.getStringAttribute ("directHotkey", "D");
         globalHotkeys = root.getBoolAttribute ("globalHotkeys", false); // v0.37
+        {   // 音声ファイル再生(v0.39)。旧設定に無ければ空のまま。
+            // 復元時は自動再生しない（開いた瞬間に鳴らさない）。
+            playerPlaying.store (false);
+            playerEnded.store (false);
+            playlist.clear();
+            playlistIndex = -1;
+            if (auto* pel = root.getChildByName ("filePlayer"))
+            {
+                playerRepeat.store (juce::jlimit (0, 2, pel->getIntAttribute ("repeat", 0)));
+                playerShuffle.store (pel->getBoolAttribute ("shuffle", false));
+                playerSpeed.store (juce::jlimit (0.25f, 2.0f,
+                    (float) pel->getDoubleAttribute ("speed", 1.0)));
+                playerGain.store (juce::jlimit (0.0f, 1.5f,
+                    (float) pel->getDoubleAttribute ("gain", 0.7)));
+                playerLoopA.store (pel->getDoubleAttribute ("loopA", -1.0));
+                playerLoopB.store (pel->getDoubleAttribute ("loopB", -1.0));
+                for (auto* tel : pel->getChildIterator())
+                    if (tel->hasTagName ("track"))
+                        playlist.push_back (juce::File (tel->getStringAttribute ("path")));
+                const int idx = pel->getIntAttribute ("index", -1);
+                if (idx >= 0 && idx < (int) playlist.size())
+                    playerLoadIndex (idx, false);
+            }
+        }
         if (! fromProfile)
             tutorialSeen = root.getBoolAttribute ("tutorialSeen", false);
         // 出力分け(v0.34)。旧設定は耳=メイン、配信/VC=未割当が既定。
@@ -6365,7 +6480,8 @@ private:
         repaint();
         if (fxWindow != nullptr && fxWindow->isVisible())
             fxWindow->setName (juce::String::fromUTF8 ("FX+ ")
-                               + channels[(size_t) fxChannel].nameEditor.getText());
+                               + channels[(size_t) fxChannel].nameEditor.getText()
+                               + versionSuffix());
         chainList.deselectAllRows(); // 旧チェーンの選択行を持ち越さない(v0.29.1)
         if (syncPadUi) syncPadUi(); // PAD窓の表示を設定に合わせる(v0.29.1)
         lastAutosavedText.clear(); // 次の自動保存でこの状態を書き込む
@@ -6972,17 +7088,15 @@ private:
         {
             const int idx = pressedHotkeyIndices[(size_t) i];
             const bool valid = idx >= 0 && idx < (int) quickButtons.size();
-            if (valid && std::find (remotePressedIndices.begin(),
-                                    remotePressedIndices.end(), idx)
-                             != remotePressedIndices.end())
-                continue; // スマホPADで押している間は離さない(v0.37)
             if (! valid
                 || quickButtons[(size_t) idx].hotkey.isEmpty()
                 || ! juce::KeyPress::createFromDescription (
                         quickButtons[(size_t) idx].hotkey).isCurrentlyDown())
             {
-                if (valid) setQuickTargets (quickButtons[(size_t) idx], false, true);
+                // キーの保持は外すが、スマホ/マウスが押している間は
+                // OFFにしない(v0.38.1)
                 pressedHotkeyIndices.erase (pressedHotkeyIndices.begin() + i);
+                if (valid) releaseQuickMomentary (idx, 1);
                 changed = true;
             }
         }
@@ -7084,11 +7198,490 @@ private:
         globalDownDescs = downNow;
     }
 
+    // ===== 音声ファイル再生(v0.39) =====
+    // チャンネルのaudio type「音声ファイル（プレイリスト）」で曲を流す。
+    // 曲の追加はPC側のプレイリスト窓のみ。再生操作はスマホPADからも可。
+    // 曲はメモリへ全読み込みし、音声スレッドではファイルI/Oをしない。
+    // 速度変更はピッチも連動する（聞きハヤえもん式の分離は未実装）。
+    double playerDurationSec() const
+    {
+        return playerFileRate > 0.0
+            ? (double) playerBuffer.getNumSamples() / playerFileRate : 0.0;
+    }
+    double playerPositionSec() const
+    {
+        return playerFileRate > 0.0 ? playerPos.load() / playerFileRate : 0.0;
+    }
+    static juce::String playerTimeText (double sec)
+    {
+        sec = juce::jmax (0.0, sec);
+        const int m = (int) (sec / 60.0);
+        const int ss = (int) sec % 60;
+        return juce::String (m) + ":" + juce::String (ss).paddedLeft ('0', 2);
+    }
+    bool playerLoadIndex (int index, bool autoplay)
+    {
+        if (index < 0 || index >= (int) playlist.size()) return false;
+        const auto file = playlist[(size_t) index];
+        std::unique_ptr<juce::AudioFormatReader> reader (
+            playerFormats.createReaderFor (file));
+        if (reader == nullptr || reader->lengthInSamples <= 0
+            || reader->sampleRate <= 0.0)
+        {
+            playerStatus = juce::String::fromUTF8 ("⚠ 読めませんでした: ")
+                         + file.getFileName();
+            return false;
+        }
+        const double durSec = (double) reader->lengthInSamples / reader->sampleRate;
+        if (durSec > 15.0 * 60.0) // 全読み込みのため上限を設ける
+        {
+            playerStatus = juce::String::fromUTF8 (
+                "⚠ 15分を超える曲は読み込めません（メモリ全読み込みのため）: ")
+                + file.getFileName();
+            return false;
+        }
+        juce::AudioBuffer<float> buf (2, (int) reader->lengthInSamples);
+        reader->read (&buf, 0, (int) reader->lengthInSamples, 0, true,
+                      reader->numChannels > 1);
+        if (reader->numChannels == 1)
+            buf.copyFrom (1, 0, buf, 0, 0, buf.getNumSamples());
+        {
+            const juce::ScopedLock lock (playerLock);
+            playerBuffer = std::move (buf);
+            playerFileRate = reader->sampleRate;
+        }
+        playlistIndex = index;
+        playerLoadedName = file.getFileName();
+        playerPos.store (0.0);
+        playerEnded.store (false);
+        playerPlaying.store (autoplay);
+        playerStatus = juce::String();
+        updateRemoteSnapshot();
+        return true;
+    }
+    void playerPlay()
+    {
+        if (playerBuffer.getNumSamples() <= 0)
+        {
+            if (! playlist.empty())
+                playerLoadIndex (playlistIndex >= 0 ? playlistIndex : 0, true);
+            return;
+        }
+        if (playerPos.load() >= (double) playerBuffer.getNumSamples() - 1.0)
+            playerPos.store (0.0); // 終わりまで行っていたら頭から
+        playerEnded.store (false);
+        playerPlaying.store (true);
+        updateRemoteSnapshot();
+    }
+    void playerPause() { playerPlaying.store (false); updateRemoteSnapshot(); }
+    void playerStop()
+    {
+        playerPlaying.store (false);
+        playerPos.store (0.0);
+        playerEnded.store (false);
+        updateRemoteSnapshot();
+    }
+    void playerNext (bool manual)
+    {
+        if (playlist.empty()) return;
+        int next = -1;
+        if (playerShuffle.load() && playlist.size() > 1)
+        {
+            auto& rng = juce::Random::getSystemRandom();
+            do { next = rng.nextInt ((int) playlist.size()); }
+            while (next == playlistIndex);
+        }
+        else
+            next = playlistIndex + 1;
+        if (next >= (int) playlist.size())
+        {
+            if (! manual && playerRepeat.load() != 2)
+            {   // 全曲リピートでなければ最後で止まる
+                playerStop();
+                return;
+            }
+            next = 0;
+        }
+        // 読めない曲は飛ばす（全滅したら止める）
+        for (int tries = 0; tries < (int) playlist.size(); ++tries)
+        {
+            if (playerLoadIndex (next, true)) return;
+            next = (next + 1) % (int) playlist.size();
+        }
+        playerPlaying.store (false);
+    }
+    void playerPrev()
+    {
+        if (playlist.empty()) return;
+        if (playerPositionSec() > 3.0) // 3秒以上進んでいたら頭出し
+        {
+            playerPos.store (0.0);
+            return;
+        }
+        int prev = playlistIndex - 1;
+        if (prev < 0) prev = (int) playlist.size() - 1;
+        playerLoadIndex (prev, playerPlaying.load());
+    }
+    void playerHandleEnded() // タイマー(UI)から。1曲/A-Bは音声側で完結済み
+    {
+        playerNext (false);
+        updateRemoteSnapshot();
+    }
+    void playerSeekSec (double sec)
+    {
+        const double dur = playerDurationSec();
+        playerPos.store (juce::jlimit (0.0, dur, sec) * playerFileRate);
+        playerEnded.store (false);
+    }
+    // 音声スレッド専用。fileBufへ1ブロック分を描く（複数chで共用）。
+    void renderFilePlayer (int num, double sr)
+    {
+        if (fileBuf.getNumSamples() < num)
+            fileBuf.setSize (2, num, false, false, true);
+        fileBuf.clear (0, 0, num);
+        fileBuf.clear (1, 0, num);
+        if (! playerPlaying.load() || sr <= 0.0) return;
+        const juce::ScopedTryLock lock (playerLock);
+        if (! lock.isLocked()) return; // 曲差し替え中は無音で繋ぐ
+        const int len = playerBuffer.getNumSamples();
+        if (len <= 0) { playerPlaying.store (false); return; }
+        const double step = (double) playerSpeed.load() * playerFileRate / sr;
+        const float gain = playerGain.load();
+        const double aSamp = playerLoopA.load() >= 0.0
+                                 ? playerLoopA.load() * playerFileRate : -1.0;
+        const double bSamp = playerLoopB.load() >= 0.0
+                                 ? playerLoopB.load() * playerFileRate : -1.0;
+        const bool abValid = aSamp >= 0.0 && bSamp > aSamp;
+        double pos = playerPos.load();
+        auto* outL = fileBuf.getWritePointer (0);
+        auto* outR = fileBuf.getWritePointer (1);
+        const auto* inL = playerBuffer.getReadPointer (0);
+        const auto* inR = playerBuffer.getReadPointer (1);
+        for (int i = 0; i < num; ++i)
+        {
+            if (abValid && pos >= bSamp)
+                pos = aSamp + std::fmod (pos - aSamp, bSamp - aSamp);
+            if (pos >= (double) len)
+            {
+                if (playerRepeat.load() == 1 && ! abValid)
+                    pos = std::fmod (pos, (double) len);
+                else
+                {
+                    pos = (double) len;
+                    playerPlaying.store (false);
+                    playerEnded.store (true); // 次曲はUI側で読み込む
+                    break;
+                }
+            }
+            const int i0 = juce::jlimit (0, len - 1, (int) pos);
+            const int i1 = juce::jmin (len - 1, i0 + 1);
+            const float frac = (float) (pos - (double) i0);
+            outL[i] = (inL[i0] * (1.0f - frac) + inL[i1] * frac) * gain;
+            outR[i] = (inR[i0] * (1.0f - frac) + inR[i1] * frac) * gain;
+            pos += step;
+        }
+        playerPos.store (pos);
+    }
+    void openPlaylistWindow()
+    {
+        if (playlistWindow != nullptr)
+        {
+            playlistWindow->setVisible (true);
+            playlistWindow->toFront (true);
+            return;
+        }
+        struct Content : public juce::Component,
+                         private juce::ListBoxModel,
+                         private juce::Timer
+        {
+            MainComponent& owner;
+            juce::ListBox list;
+            juce::Label titleLabel, posLabel, statusLabel, hintLabel;
+            juce::TextButton addButton { juce::String::fromUTF8 ("曲を追加…") };
+            juce::TextButton removeButton { juce::String::fromUTF8 ("選択を削除") };
+            juce::TextButton clearButton { juce::String::fromUTF8 ("全消去") };
+            juce::TextButton prevButton { juce::String::fromUTF8 ("⏮ 前") };
+            juce::TextButton playButton { juce::String::fromUTF8 ("▶ 再生") };
+            juce::TextButton stopButton { juce::String::fromUTF8 ("⏹ 停止") };
+            juce::TextButton nextButton { juce::String::fromUTF8 ("⏭ 次") };
+            juce::TextButton repeatButton, shuffleButton;
+            juce::TextButton aButton { "A" }, bButton { "B" };
+            juce::TextButton abClearButton { juce::String::fromUTF8 ("A/B解除") };
+            juce::Slider seekSlider, speedSlider, gainSlider;
+            juce::Label speedLabel, gainLabel;
+            bool updatingSeek = false;
+            explicit Content (MainComponent& o) : owner (o)
+            {
+                titleLabel.setFont (ui::fontHeading());
+                addAndMakeVisible (titleLabel);
+                posLabel.setFont (ui::fontBody());
+                addAndMakeVisible (posLabel);
+                statusLabel.setFont (ui::fontSmall());
+                addAndMakeVisible (statusLabel);
+                hintLabel.setFont (ui::fontSmall());
+                hintLabel.setText (juce::String::fromUTF8 (
+                    "流すにはチャンネルの⚙設定でaudio typeを"
+                    "「音声ファイル（プレイリスト）」にしてください。"
+                    "対応: WAV / MP3 / FLAC / OGG / AIFF（15分まで）。"
+                    "速度はピッチも連動します。再生操作はスマホPADの"
+                    "「再生」タブからもできます。"),
+                    juce::dontSendNotification);
+                addAndMakeVisible (hintLabel);
+                list.setModel (this);
+                list.setRowHeight (34);
+                addAndMakeVisible (list);
+                addButton.onClick = [this]
+                {
+                    owner.playlistChooser = std::make_unique<juce::FileChooser> (
+                        juce::String::fromUTF8 ("曲を追加（複数選択可）"),
+                        juce::File::getSpecialLocation (
+                            juce::File::userMusicDirectory),
+                        "*.wav;*.mp3;*.flac;*.ogg;*.aif;*.aiff");
+                    owner.playlistChooser->launchAsync (
+                        juce::FileBrowserComponent::openMode
+                            | juce::FileBrowserComponent::canSelectFiles
+                            | juce::FileBrowserComponent::canSelectMultipleItems,
+                        [this] (const juce::FileChooser& fc)
+                        {
+                            for (auto& f : fc.getResults())
+                                owner.playlist.push_back (f);
+                            if (owner.playlistIndex < 0 && ! owner.playlist.empty())
+                                owner.playerLoadIndex (0, false);
+                            refresh();
+                        });
+                };
+                addAndMakeVisible (addButton);
+                removeButton.onClick = [this]
+                {
+                    const int row = list.getSelectedRow();
+                    if (row < 0 || row >= (int) owner.playlist.size()) return;
+                    const bool wasCurrent = row == owner.playlistIndex;
+                    owner.playlist.erase (owner.playlist.begin() + row);
+                    if (row < owner.playlistIndex) --owner.playlistIndex;
+                    if (wasCurrent)
+                    {
+                        owner.playerStop();
+                        owner.playlistIndex = -1;
+                        if (! owner.playlist.empty())
+                            owner.playerLoadIndex (
+                                juce::jmin (row, (int) owner.playlist.size() - 1),
+                                false);
+                    }
+                    refresh();
+                };
+                addAndMakeVisible (removeButton);
+                clearButton.onClick = [this]
+                {
+                    owner.playerStop();
+                    owner.playlist.clear();
+                    owner.playlistIndex = -1;
+                    {
+                        const juce::ScopedLock lock (owner.playerLock);
+                        owner.playerBuffer.setSize (0, 0);
+                    }
+                    owner.playerLoadedName.clear();
+                    refresh();
+                };
+                addAndMakeVisible (clearButton);
+                prevButton.onClick = [this] { owner.playerPrev(); refresh(); };
+                addAndMakeVisible (prevButton);
+                playButton.onClick = [this]
+                {
+                    if (owner.playerPlaying.load()) owner.playerPause();
+                    else owner.playerPlay();
+                    refresh();
+                };
+                addAndMakeVisible (playButton);
+                stopButton.onClick = [this] { owner.playerStop(); refresh(); };
+                addAndMakeVisible (stopButton);
+                nextButton.onClick = [this] { owner.playerNext (true); refresh(); };
+                addAndMakeVisible (nextButton);
+                repeatButton.onClick = [this]
+                {
+                    owner.playerRepeat.store ((owner.playerRepeat.load() + 1) % 3);
+                    refresh();
+                };
+                addAndMakeVisible (repeatButton);
+                shuffleButton.onClick = [this]
+                {
+                    owner.playerShuffle.store (! owner.playerShuffle.load());
+                    refresh();
+                };
+                addAndMakeVisible (shuffleButton);
+                aButton.onClick = [this]
+                { owner.playerLoopA.store (owner.playerPositionSec()); refresh(); };
+                addAndMakeVisible (aButton);
+                bButton.onClick = [this]
+                { owner.playerLoopB.store (owner.playerPositionSec()); refresh(); };
+                addAndMakeVisible (bButton);
+                abClearButton.onClick = [this]
+                {
+                    owner.playerLoopA.store (-1.0);
+                    owner.playerLoopB.store (-1.0);
+                    refresh();
+                };
+                addAndMakeVisible (abClearButton);
+                seekSlider.setRange (0.0, 1000.0, 1.0);
+                seekSlider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+                seekSlider.onValueChange = [this]
+                {
+                    if (updatingSeek) return;
+                    const double dur = owner.playerDurationSec();
+                    if (dur > 0.0)
+                        owner.playerSeekSec (seekSlider.getValue() / 1000.0 * dur);
+                };
+                addAndMakeVisible (seekSlider);
+                speedLabel.setText (juce::String::fromUTF8 ("速度"),
+                                    juce::dontSendNotification);
+                addAndMakeVisible (speedLabel);
+                speedSlider.setRange (0.25, 2.0, 0.01);
+                speedSlider.setValue (owner.playerSpeed.load(),
+                                      juce::dontSendNotification);
+                speedSlider.setTextValueSuffix ("x");
+                speedSlider.setDoubleClickReturnValue (true, 1.0);
+                speedSlider.onValueChange = [this]
+                { owner.playerSpeed.store ((float) speedSlider.getValue()); };
+                addAndMakeVisible (speedSlider);
+                gainLabel.setText (juce::String::fromUTF8 ("再生音量"),
+                                   juce::dontSendNotification);
+                addAndMakeVisible (gainLabel);
+                gainSlider.setRange (0.0, 1.5, 0.01);
+                gainSlider.setValue (owner.playerGain.load(),
+                                     juce::dontSendNotification);
+                gainSlider.onValueChange = [this]
+                { owner.playerGain.store ((float) gainSlider.getValue()); };
+                addAndMakeVisible (gainSlider);
+                setSize (680, 640);
+                refresh();
+                startTimer (250);
+            }
+            int getNumRows() override { return (int) owner.playlist.size(); }
+            void paintListBoxItem (int row, juce::Graphics& g, int w, int h,
+                                   bool selected) override
+            {
+                if (selected) { g.setColour (ui::cyan.darker (0.6f)); g.fillAll(); }
+                g.setColour (row == owner.playlistIndex ? ui::cyan : ui::text);
+                g.setFont (ui::fontBody());
+                const auto name = row < (int) owner.playlist.size()
+                    ? owner.playlist[(size_t) row].getFileName() : juce::String();
+                g.drawText ((row == owner.playlistIndex
+                                 ? juce::String::fromUTF8 ("▶ ") : juce::String ("　"))
+                                + juce::String (row + 1) + ". " + name,
+                            8, 0, w - 16, h, juce::Justification::centredLeft);
+            }
+            void listBoxItemDoubleClicked (int row, const juce::MouseEvent&) override
+            { owner.playerLoadIndex (row, true); refresh(); }
+            void refresh()
+            {
+                list.updateContent();
+                list.repaint();
+                titleLabel.setText (owner.playerLoadedName.isNotEmpty()
+                                        ? owner.playerLoadedName
+                                        : juce::String::fromUTF8 ("（曲が選ばれていません）"),
+                                    juce::dontSendNotification);
+                playButton.setButtonText (owner.playerPlaying.load()
+                    ? juce::String::fromUTF8 ("⏸ 一時停止")
+                    : juce::String::fromUTF8 ("▶ 再生"));
+                static const char* rep[3] = { "リピート: なし", "リピート: 1曲",
+                                              "リピート: 全曲" };
+                repeatButton.setButtonText (juce::String::fromUTF8 (
+                    rep[juce::jlimit (0, 2, owner.playerRepeat.load())]));
+                shuffleButton.setButtonText (juce::String::fromUTF8 (
+                    owner.playerShuffle.load() ? "シャッフル: ON" : "シャッフル: OFF"));
+                const double a = owner.playerLoopA.load();
+                const double b = owner.playerLoopB.load();
+                aButton.setButtonText ("A" + (a >= 0.0
+                    ? " " + MainComponent::playerTimeText (a) : juce::String()));
+                bButton.setButtonText ("B" + (b >= 0.0
+                    ? " " + MainComponent::playerTimeText (b) : juce::String()));
+                statusLabel.setText (owner.playerStatus,
+                                     juce::dontSendNotification);
+            }
+            void timerCallback() override
+            {
+                const double dur = owner.playerDurationSec();
+                const double pos = owner.playerPositionSec();
+                posLabel.setText (MainComponent::playerTimeText (pos) + " / "
+                                      + MainComponent::playerTimeText (dur),
+                                  juce::dontSendNotification);
+                if (! seekSlider.isMouseButtonDown())
+                {
+                    updatingSeek = true;
+                    seekSlider.setValue (dur > 0.0 ? pos / dur * 1000.0 : 0.0,
+                                         juce::dontSendNotification);
+                    updatingSeek = false;
+                }
+                if (std::abs (speedSlider.getValue()
+                              - (double) owner.playerSpeed.load()) > 0.005
+                    && ! speedSlider.isMouseButtonDown())
+                    speedSlider.setValue (owner.playerSpeed.load(),
+                                          juce::dontSendNotification);
+                refresh();
+            }
+            void resized() override
+            {
+                auto area = getLocalBounds().reduced (14);
+                titleLabel.setBounds (area.removeFromTop (34));
+                auto seekRow = area.removeFromTop (36);
+                posLabel.setBounds (seekRow.removeFromRight (130));
+                seekSlider.setBounds (seekRow);
+                auto transport = area.removeFromTop (52);
+                const int bw = transport.getWidth() / 4;
+                prevButton.setBounds (transport.removeFromLeft (bw).reduced (3));
+                playButton.setBounds (transport.removeFromLeft (bw).reduced (3));
+                stopButton.setBounds (transport.removeFromLeft (bw).reduced (3));
+                nextButton.setBounds (transport.reduced (3));
+                auto modes = area.removeFromTop (48);
+                repeatButton.setBounds (modes.removeFromLeft (170).reduced (3));
+                shuffleButton.setBounds (modes.removeFromLeft (170).reduced (3));
+                aButton.setBounds (modes.removeFromLeft (100).reduced (3));
+                bButton.setBounds (modes.removeFromLeft (100).reduced (3));
+                abClearButton.setBounds (modes.reduced (3));
+                auto sliders = area.removeFromTop (44);
+                speedLabel.setBounds (sliders.removeFromLeft (56));
+                speedSlider.setBounds (sliders.removeFromLeft (240));
+                gainLabel.setBounds (sliders.removeFromLeft (84));
+                gainSlider.setBounds (sliders);
+                statusLabel.setBounds (area.removeFromTop (26));
+                hintLabel.setBounds (area.removeFromBottom (52));
+                auto edits = area.removeFromBottom (48);
+                addButton.setBounds (edits.removeFromLeft (170).reduced (3));
+                removeButton.setBounds (edits.removeFromLeft (150).reduced (3));
+                clearButton.setBounds (edits.removeFromLeft (120).reduced (3));
+                list.setBounds (area.reduced (0, 4));
+            }
+        };
+        struct Window : public juce::DocumentWindow
+        {
+            explicit Window (MainComponent& o)
+                : DocumentWindow (juce::String::fromUTF8 ("音声ファイル再生（プレイリスト）")
+                                      + MainComponent::versionSuffix(),
+                                  ui::bg, DocumentWindow::closeButton)
+            {
+                setUsingNativeTitleBar (true);
+                setContentOwned (new Content (o), true);
+                setResizable (true, true);
+                centreWithSize (getWidth(), getHeight());
+                setVisible (true);
+            }
+            void closeButtonPressed() override { setVisible (false); }
+        };
+        playlistWindow = std::make_unique<Window> (*this);
+    }
+
     // ===== スマホPAD操作(v0.37): 同一Wi-Fi内向けの簡易ページ。
     // ユーザーがメニューで開始した時だけ待ち受け、URLのトークンが
     // 合わない接続は全部拒否する。外部公開・ポート開放はしない。
     // URLはQRコード表示+コピーボタンで渡す(v0.38)。 =====
     struct RemoteButton { int index; juce::String name; bool on; bool momentary; };
+    struct RemoteChannel { juce::String name; float ear, stream, vc; bool muted; };
+    struct RemotePlayer
+    {
+        juce::String title; bool playing = false;
+        double pos = 0.0, dur = 0.0, loopA = -1.0, loopB = -1.0;
+        int repeat = 0; bool shuffle = false; float speed = 1.0f;
+        int index = -1, count = 0;
+    };
     void updateRemoteSnapshot()
     {
         std::vector<RemoteButton> snap;
@@ -7101,8 +7694,110 @@ private:
             snap.push_back ({ i, def.name, total > 0 && onCount == total,
                               quickIsMomentary (def) });
         }
+        std::vector<RemoteChannel> chans;
+        for (int c = 0; c < channelCount(); ++c)
+        {
+            auto& ch = channels[(size_t) c];
+            chans.push_back ({ ch.nameEditor.getText(), ch.talkbackGain.load(),
+                               ch.streamGain.load(), ch.vcGain.load(),
+                               ch.muted.load() });
+        }
+        RemotePlayer pl;
+        pl.title = playerLoadedName;
+        pl.playing = playerPlaying.load();
+        pl.pos = playerPositionSec();
+        pl.dur = playerDurationSec();
+        pl.loopA = playerLoopA.load();
+        pl.loopB = playerLoopB.load();
+        pl.repeat = playerRepeat.load();
+        pl.shuffle = playerShuffle.load();
+        pl.speed = playerSpeed.load();
+        pl.index = playlistIndex;
+        pl.count = (int) playlist.size();
         const juce::ScopedLock lock (remoteLock);
         remoteSnapshot = std::move (snap);
+        remoteChannels = std::move (chans);
+        remotePlayer = pl;
+    }
+    static juce::String jsonEscape (juce::String t)
+    {
+        return t.replace ("\\", "\\\\").replace ("\"", "\\\"")
+                .replace ("\n", "\\n").replace ("\r", "");
+    }
+    juce::String remoteStateJson()
+    {
+        std::vector<RemoteButton> snap;
+        std::vector<RemoteChannel> chans;
+        RemotePlayer pl;
+        { const juce::ScopedLock lock (remoteLock);
+          snap = remoteSnapshot; chans = remoteChannels; pl = remotePlayer; }
+        juce::String j = "{\"buttons\":[";
+        for (size_t i = 0; i < snap.size(); ++i)
+            j += (i ? "," : "") + juce::String ("{\"i\":") + juce::String (snap[i].index)
+               + ",\"on\":" + (snap[i].on ? "1" : "0") + "}";
+        j += "],\"channels\":[";
+        for (size_t i = 0; i < chans.size(); ++i)
+            j += (i ? "," : "") + juce::String ("{\"name\":\"")
+               + jsonEscape (chans[i].name) + "\",\"ear\":"
+               + juce::String (chans[i].ear, 3) + ",\"stream\":"
+               + juce::String (chans[i].stream, 3) + ",\"vc\":"
+               + juce::String (chans[i].vc, 3) + ",\"muted\":"
+               + (chans[i].muted ? "1" : "0") + "}";
+        j += "],\"player\":{\"title\":\"" + jsonEscape (pl.title)
+           + "\",\"playing\":" + (pl.playing ? "1" : "0")
+           + ",\"pos\":" + juce::String (pl.pos, 2)
+           + ",\"dur\":" + juce::String (pl.dur, 2)
+           + ",\"loopA\":" + juce::String (pl.loopA, 2)
+           + ",\"loopB\":" + juce::String (pl.loopB, 2)
+           + ",\"repeat\":" + juce::String (pl.repeat)
+           + ",\"shuffle\":" + (pl.shuffle ? "1" : "0")
+           + ",\"speed\":" + juce::String (pl.speed, 3)
+           + ",\"index\":" + juce::String (pl.index)
+           + ",\"count\":" + juce::String (pl.count) + "}}";
+        return j;
+    }
+    // スマホのフェーダー操作(v0.39)。UIスレッドで本体スライダーと同期する
+    void setRemoteFader (int c, int layer, float value)
+    {
+        if (c < 0 || c >= channelCount()) return;
+        value = juce::jlimit (0.0f, 1.5f, value);
+        auto& ch = channels[(size_t) c];
+        if (layer == 0)
+        {
+            ch.talkbackGain.store (value);
+            ch.talkbackSlider.setValue (value, juce::dontSendNotification);
+        }
+        else if (layer == 2)
+        {
+            ch.vcGain.store (value);
+            ch.vcSlider.setValue (value, juce::dontSendNotification);
+        }
+        else
+            ch.streamGain.store (value);
+        if (faderLayer.load() == juce::jlimit (0, 2, layer))
+            ch.streamSlider.setValue (value, juce::dontSendNotification);
+        repaint();
+        updateRemoteSnapshot();
+    }
+    // スマホの再生操作(v0.39)。曲の追加はPC側のみ、操作はここから可
+    void remotePlayerAction (const juce::String& action, double value)
+    {
+        if      (action == "play")    playerPlay();
+        else if (action == "pause")   playerPause();
+        else if (action == "toggle")  { if (playerPlaying.load()) playerPause(); else playerPlay(); }
+        else if (action == "stop")    playerStop();
+        else if (action == "next")    playerNext (true);
+        else if (action == "prev")    playerPrev();
+        else if (action == "repeat")  playerRepeat.store ((playerRepeat.load() + 1) % 3);
+        else if (action == "shuffle") playerShuffle.store (! playerShuffle.load());
+        else if (action == "setA")    playerLoopA.store (playerPositionSec());
+        else if (action == "setB")    playerLoopB.store (playerPositionSec());
+        else if (action == "clearAB") { playerLoopA.store (-1.0); playerLoopB.store (-1.0); }
+        else if (action == "speed")
+            playerSpeed.store (juce::jlimit (0.25f, 2.0f, (float) value));
+        else if (action == "seek")
+            playerSeekSec (juce::jlimit (0.0, 1.0, value) * playerDurationSec());
+        updateRemoteSnapshot();
     }
     static juce::String htmlEscape (juce::String t)
     {
@@ -7112,38 +7807,100 @@ private:
     juce::String remotePageHtml()
     {
         std::vector<RemoteButton> snap;
-        { const juce::ScopedLock lock (remoteLock); snap = remoteSnapshot; }
+        std::vector<RemoteChannel> chans;
+        { const juce::ScopedLock lock (remoteLock);
+          snap = remoteSnapshot; chans = remoteChannels; }
         juce::String html =
             "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
             "<title>PAD</title><style>"
             "body{background:#0f1a2b;color:#e8f2ff;font-family:sans-serif;margin:12px}"
+            ".tabs{display:flex;gap:8px;margin-bottom:12px}"
+            ".tab{flex:1;min-height:56px;font-size:20px;border-radius:12px;"
+            "border:2px solid #35507a;background:#1a2a42;color:#e8f2ff}"
+            ".tab.on{background:#155e75;border-color:#22d3ee}"
             ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px}"
-            "button{min-height:96px;font-size:20px;border-radius:14px;border:2px solid #35507a;"
-            "background:#1a2a42;color:#e8f2ff;touch-action:none}"
+            "button{min-height:72px;font-size:19px;border-radius:14px;border:2px solid #35507a;"
+            "background:#1a2a42;color:#e8f2ff;touch-action:none;"
+            "-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}"
             "button.on{background:#155e75;border-color:#22d3ee}"
-            "button{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}"
-            "</style></head><body><h2>PAD</h2><div class=\"grid\">";
+            ".layers{display:flex;gap:8px;margin-bottom:12px}"
+            ".layer{flex:1}"
+            ".frow{background:#16263e;border:1px solid #2e4a6e;border-radius:12px;"
+            "padding:10px 12px;margin-bottom:10px}"
+            ".frow .nm{font-size:19px;margin-bottom:6px}"
+            ".frow input[type=range]{width:100%;height:44px}"
+            ".frow .val{float:right;color:#7dd3fc}"
+            ".prow{display:flex;gap:8px;margin-bottom:10px}"
+            ".prow button{flex:1}"
+            "#ptitle{font-size:20px;margin:8px 0}"
+            "#ppos{color:#a3b9d1;margin-bottom:8px}"
+            "input[type=range]{width:100%;height:44px}"
+            ".lbl{color:#a3b9d1;margin-top:10px}"
+            "</style></head><body>"
+            "<div class=\"tabs\">"
+            "<button class=\"tab on\" data-tab=\"pad\">ボタン</button>"
+            "<button class=\"tab\" data-tab=\"fader\">フェーダー</button>"
+            "<button class=\"tab\" data-tab=\"player\">再生</button></div>"
+            "<section id=\"tab-pad\"><div class=\"grid\">";
         if (snap.empty())
             html += juce::String::fromUTF8 ("<p>クイックボタンがまだありません。</p>");
         for (auto& b : snap)
-            html += "<button class=\"" + juce::String (b.on ? "on" : "")
+            html += "<button class=\"padbtn " + juce::String (b.on ? "on" : "")
                   + "\" data-i=\"" + juce::String (b.index)
                   + "\" data-m=\"" + juce::String (b.momentary ? 1 : 0) + "\">"
                   + htmlEscape (b.name) + "</button>";
-        // v0.38: 以前は押すたび150ms後にページを再読み込みしていたため、
-        // アンラッチ(BEEP等)は押している間にページが作り直され、
-        // 指を離すイベントを取りこぼして反応しない/戻らないことがあった。
-        // 再読み込みをやめ、その場で見た目を切り替える。押している間は
-        // 400msごとに生存信号を送り、本体側は途絶えたら自動で離す。
-        html += "</div><script>"
+        html += "</div></section><section id=\"tab-fader\" hidden>"
+            "<div class=\"layers\">"
+            "<button class=\"layer on\" data-layer=\"0\">耳</button>"
+            "<button class=\"layer\" data-layer=\"1\">配（配信）</button>"
+            "<button class=\"layer\" data-layer=\"2\">VC</button></div>";
+        if (chans.empty())
+            html += juce::String::fromUTF8 ("<p>チャンネルがありません。</p>");
+        for (size_t i = 0; i < chans.size(); ++i)
+            html += "<div class=\"frow\"><div class=\"nm\">"
+                  + htmlEscape (chans[i].name)
+                  + "<span class=\"val\" id=\"fv" + juce::String ((int) i)
+                  + "\"></span></div>"
+                  + "<input type=\"range\" class=\"fader\" data-c=\""
+                  + juce::String ((int) i)
+                  + "\" min=\"0\" max=\"1.5\" step=\"0.01\" value=\"0\"></div>";
+        html += "</section><section id=\"tab-player\" hidden>"
+            "<div id=\"ptitle\">（曲が選ばれていません）</div>"
+            "<div id=\"ppos\">0:00 / 0:00</div>"
+            "<input type=\"range\" id=\"pseek\" min=\"0\" max=\"1000\" step=\"1\" value=\"0\">"
+            "<div class=\"prow\">"
+            "<button class=\"pbtn\" data-a=\"prev\">⏮ 前</button>"
+            "<button class=\"pbtn\" data-a=\"toggle\" id=\"pplay\">▶ 再生</button>"
+            "<button class=\"pbtn\" data-a=\"stop\">⏹ 停止</button>"
+            "<button class=\"pbtn\" data-a=\"next\">⏭ 次</button></div>"
+            "<div class=\"prow\">"
+            "<button class=\"pbtn\" data-a=\"repeat\" id=\"prepeat\">リピート: なし</button>"
+            "<button class=\"pbtn\" data-a=\"shuffle\" id=\"pshuffle\">シャッフル: OFF</button></div>"
+            "<div class=\"prow\">"
+            "<button class=\"pbtn\" data-a=\"setA\" id=\"pa\">A</button>"
+            "<button class=\"pbtn\" data-a=\"setB\" id=\"pb\">B</button>"
+            "<button class=\"pbtn\" data-a=\"clearAB\">A/B解除</button></div>"
+            "<div class=\"lbl\">速度 <span id=\"pspeedv\">1.00x</span>（ピッチも連動）</div>"
+            "<input type=\"range\" id=\"pspeed\" min=\"0.25\" max=\"2\" step=\"0.01\" value=\"1\">"
+            "<p style=\"color:#a3b9d1\">曲の追加はPC側のプレイリスト窓から。"
+            "流すにはチャンネルのaudio typeを「音声ファイル（プレイリスト）」に。</p>"
+            "</section><script>"
             "const t=new URLSearchParams(location.search).get('token');"
-            "document.querySelectorAll('button').forEach(b=>{"
-            "let timer=null;"
-            "const send=a=>fetch('/'+a+'?i='+b.dataset.i+'&token='+encodeURIComponent(t),{method:'POST',keepalive:true}).catch(()=>{});"
-            "const release=()=>{if(timer){clearInterval(timer);timer=null;"
+            "const post=u=>fetch(u+'&token='+encodeURIComponent(t),{method:'POST',keepalive:true}).catch(()=>{});"
+            // タブ切替(v0.39)
+            "document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{"
+            "document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('on',x===b));"
+            "['pad','fader','player'].forEach(n=>document.getElementById('tab-'+n).hidden=n!==b.dataset.tab);});"
+            // クイックボタン(v0.38: 再読み込みせずその場で切り替え、アンラッチ生存信号)
+            "document.querySelectorAll('.padbtn').forEach(b=>{"
+            "let timer=null,pid=null;"
+            "const send=a=>post('/'+a+'?i='+b.dataset.i);"
+            "const release=e=>{if(pid===null||(e&&e.pointerId!==undefined&&e.pointerId!==pid))return;"
+            "pid=null;if(timer){clearInterval(timer);timer=null;"
             "b.classList.remove('on');send('up');}};"
             "b.addEventListener('pointerdown',e=>{e.preventDefault();"
+            "if(pid!==null)return;pid=e.pointerId;"
             "try{b.setPointerCapture(e.pointerId)}catch(_){}"
             "if(b.dataset.m==='1'){b.classList.add('on');send('down');"
             "timer=setInterval(()=>send('down'),400);}"
@@ -7152,8 +7909,69 @@ private:
             "b.addEventListener('pointercancel',release);"
             "b.addEventListener('lostpointercapture',release);"
             "b.addEventListener('contextmenu',e=>e.preventDefault());"
-            "window.addEventListener('pagehide',release);"
-            "});</script></body></html>";
+            "window.addEventListener('pagehide',()=>release(null));"
+            "});"
+            // フェーダー(v0.39): レイヤー切替で耳/配/VCの値を並べ替える
+            "let layer=0,lastState=null;"
+            "const faders=[...document.querySelectorAll('.fader')];"
+            "const layerKey=['ear','stream','vc'];"
+            "function showFaders(){if(!lastState)return;"
+            "faders.forEach((f,i)=>{const ch=lastState.channels[i];if(!ch)return;"
+            "if(!f.dataset.drag)f.value=ch[layerKey[layer]];"
+            "document.getElementById('fv'+i).textContent="
+            "Number(f.value).toFixed(2)+(ch.muted?' (M中)':'');});}"
+            "document.querySelectorAll('.layer').forEach(b=>b.onclick=()=>{"
+            "layer=Number(b.dataset.layer);"
+            "document.querySelectorAll('.layer').forEach(x=>x.classList.toggle('on',x===b));"
+            "showFaders();});"
+            "faders.forEach(f=>{let deb=null;"
+            "f.addEventListener('pointerdown',()=>f.dataset.drag='1');"
+            "f.addEventListener('pointerup',()=>delete f.dataset.drag);"
+            "f.addEventListener('pointercancel',()=>delete f.dataset.drag);"
+            "f.addEventListener('input',()=>{"
+            "document.getElementById('fv'+f.dataset.c).textContent=Number(f.value).toFixed(2);"
+            "clearTimeout(deb);deb=setTimeout(()=>post('/fader?c='+f.dataset.c"
+            "+'&layer='+layer+'&v='+f.value),60);});});"
+            // 再生操作(v0.39)
+            "document.querySelectorAll('.pbtn').forEach(b=>"
+            "b.onclick=()=>post('/player?a='+b.dataset.a));"
+            "const pseek=document.getElementById('pseek');"
+            "pseek.addEventListener('pointerdown',()=>pseek.dataset.drag='1');"
+            "pseek.addEventListener('pointerup',()=>delete pseek.dataset.drag);"
+            "pseek.addEventListener('change',()=>post('/player?a=seek&v='+(pseek.value/1000)));"
+            "const pspeed=document.getElementById('pspeed');"
+            "pspeed.addEventListener('pointerdown',()=>pspeed.dataset.drag='1');"
+            "pspeed.addEventListener('pointerup',()=>delete pspeed.dataset.drag);"
+            "let sdeb=null;"
+            "pspeed.addEventListener('input',()=>{"
+            "document.getElementById('pspeedv').textContent=Number(pspeed.value).toFixed(2)+'x';"
+            "clearTimeout(sdeb);sdeb=setTimeout(()=>post('/player?a=speed&v='+pspeed.value),80);});"
+            "const fmt=s=>{s=Math.max(0,Math.floor(s));"
+            "return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};"
+            "async function poll(){try{"
+            "const r=await fetch('/state?token='+encodeURIComponent(t));"
+            "if(!r.ok)return;const st=await r.json();lastState=st;"
+            "st.buttons.forEach(x=>{const b=document.querySelector('.padbtn[data-i=\"'+x.i+'\"]');"
+            "if(b&&b.dataset.m!=='1')b.classList.toggle('on',!!x.on);});"
+            "showFaders();"
+            "const p=st.player;"
+            "document.getElementById('ptitle').textContent="
+            "p.title||'（曲が選ばれていません）';"
+            "document.getElementById('ppos').textContent=fmt(p.pos)+' / '+fmt(p.dur)"
+            "+(p.count?'  ('+(p.index+1)+'/'+p.count+'曲目)':'');"
+            "document.getElementById('pplay').textContent=p.playing?'⏸ 一時停止':'▶ 再生';"
+            "document.getElementById('prepeat').textContent="
+            "'リピート: '+['なし','1曲','全曲'][p.repeat];"
+            "document.getElementById('pshuffle').textContent="
+            "'シャッフル: '+(p.shuffle?'ON':'OFF');"
+            "document.getElementById('pa').textContent='A'+(p.loopA>=0?' '+fmt(p.loopA):'');"
+            "document.getElementById('pb').textContent='B'+(p.loopB>=0?' '+fmt(p.loopB):'');"
+            "if(!pseek.dataset.drag&&p.dur>0)pseek.value=p.pos/p.dur*1000;"
+            "if(!pspeed.dataset.drag){pspeed.value=p.speed;"
+            "document.getElementById('pspeedv').textContent=Number(p.speed).toFixed(2)+'x';}"
+            "}catch(_){}}"
+            "poll();setInterval(poll,700);"
+            "</script></body></html>";
         return html;
     }
     void remotePress (int index, const juce::String& action)
@@ -7164,11 +7982,10 @@ private:
         if (action == "up")
         {
             remotePressedAtMs.erase (index);
-            setQuickTargets (def, false, true);
             remotePressedIndices.erase (std::remove (remotePressedIndices.begin(),
                 remotePressedIndices.end(), index), remotePressedIndices.end());
-            pressedHotkeyIndices.erase (std::remove (pressedHotkeyIndices.begin(),
-                pressedHotkeyIndices.end(), index), pressedHotkeyIndices.end());
+            // 本体マウス/キーで押している間はOFFにしない(v0.38.1)
+            releaseQuickMomentary (index, 2);
             refreshQuick();
         }
         else if (action == "down" && quickIsMomentary (def))
@@ -7288,7 +8105,7 @@ private:
         struct Window : public juce::DocumentWindow
         {
             Window (MainComponent& o, const juce::String& urls)
-                : DocumentWindow (juce::String::fromUTF8 ("スマホPAD操作"),
+                : DocumentWindow (juce::String::fromUTF8 ("スマホPAD操作") + MainComponent::versionSuffix(),
                                   ui::bg, DocumentWindow::closeButton)
             {
                 setUsingNativeTitleBar (true);
@@ -7322,20 +8139,35 @@ private:
         remoteRunning.store (true);
         updateRemoteSnapshot();
         remoteThread = std::thread ([this] { remoteServerLoop(); });
-        // 同一Wi-Fi内のプライベートIPだけを案内する
-        juce::StringArray urls;
+        // 同一Wi-Fi内のプライベートIPだけを案内する。QR/コピーは先頭の
+        // URLを使うので、家庭内LANらしい順(192.168 > 10 > 172.16-31)に
+        // 並べる(v0.38.1。仮想アダプタのIPが先頭だとQRが繋がらない)。
+        std::vector<std::pair<int, juce::String>> candidates;
         for (auto& ip : juce::IPAddress::getAllAddresses (false))
         {
             const auto t = ip.toString();
-            if (t.startsWith ("192.168.") || t.startsWith ("10.")
-                || t.startsWith ("172."))
-                urls.add ("http://" + t + ":" + juce::String (remotePort)
-                          + "/?token=" + remoteToken);
+            juce::StringArray parts;
+            parts.addTokens (t, ".", "");
+            int priority = -1;
+            if (t.startsWith ("192.168.")) priority = 0;
+            else if (t.startsWith ("10.")) priority = 1;
+            else if (parts.size() == 4 && parts[0] == "172"
+                     && parts[1].getIntValue() >= 16
+                     && parts[1].getIntValue() <= 31) priority = 2;
+            if (priority >= 0)
+                candidates.push_back ({ priority,
+                    "http://" + t + ":" + juce::String (remotePort)
+                    + "/?token=" + remoteToken });
         }
+        std::stable_sort (candidates.begin(), candidates.end(),
+                          [] (auto& a, auto& b) { return a.first < b.first; });
+        juce::StringArray urls;
+        for (auto& c : candidates) urls.add (c.second);
         const auto urlText = urls.isEmpty()
             ? juce::String::fromUTF8 ("（LANのIPが見つかりませんでした）")
             : urls.joinIntoString ("\n");
         remoteUrl = urls.isEmpty() ? juce::String() : urls[0];
+        remoteUrlText = urlText; // QR窓の再表示用(v0.38.1)
         soloStatusLabel.setText (juce::String::fromUTF8 ("スマホPAD開始: ") + urlText,
                                  juce::dontSendNotification);
         openRemotePadWindow (urlText); // QR+URLコピー窓(v0.38)
@@ -7357,12 +8189,12 @@ private:
         if (remoteListener != nullptr) remoteListener->close();
         if (remoteThread.joinable()) remoteThread.join();
         remoteListener.reset();
-        // 押したままのアンラッチを残さない
-        for (int idx : remotePressedIndices)
-            if (idx >= 0 && idx < (int) quickButtons.size())
-                setQuickTargets (quickButtons[(size_t) idx], false, true);
+        // 押したままのアンラッチを残さない（本体側で押している分は残す）
+        const auto wasPressed = remotePressedIndices;
         remotePressedIndices.clear();
         remotePressedAtMs.clear();
+        for (int idx : wasPressed) releaseQuickMomentary (idx, 2);
+        remoteUrl.clear(); remoteUrlText.clear();
         if (remotePadWindow != nullptr) remotePadWindow->setVisible (false);
     }
     void remoteServerLoop()
@@ -7404,8 +8236,27 @@ private:
             int code = 200;
             if (param ("token") != remoteToken || remoteToken.isEmpty())
             { code = 403; body = "forbidden"; }
+            else if (firstLine.startsWith ("GET /state"))
+                body = remoteStateJson(); // スマホ表示の追随(v0.39)
             else if (firstLine.startsWith ("GET /?") || firstLine.startsWith ("GET / "))
                 body = remotePageHtml();
+            else if (firstLine.startsWith ("POST /fader"))
+            {
+                const int c = param ("c").getIntValue();
+                const int layer = param ("layer").getIntValue();
+                const float v = param ("v").getFloatValue();
+                juce::MessageManager::callAsync ([this, c, layer, v]
+                { if (remoteRunning.load()) setRemoteFader (c, layer, v); });
+                body = "ok";
+            }
+            else if (firstLine.startsWith ("POST /player"))
+            {
+                const auto action = param ("a");
+                const double v = param ("v").getDoubleValue();
+                juce::MessageManager::callAsync ([this, action, v]
+                { if (remoteRunning.load()) remotePlayerAction (action, v); });
+                body = "ok";
+            }
             else if (firstLine.startsWith ("POST /press")
                      || firstLine.startsWith ("POST /down")
                      || firstLine.startsWith ("POST /up"))
@@ -8142,7 +8993,8 @@ private:
         if (fxWindow != nullptr) // 開いているFX+窓は対象チャンネルを切り替えて前に出す
         {
             fxWindow->setName (juce::String::fromUTF8 ("FX+ ")
-                               + channels[(size_t) c].nameEditor.getText());
+                               + channels[(size_t) c].nameEditor.getText()
+                               + versionSuffix());
             chainList.updateContent();
             fxWindow->setVisible (true);
             fxWindow->toFront (true);
@@ -8191,7 +9043,8 @@ private:
         {
             explicit FxWindow (MainComponent& o)
                 : DocumentWindow (juce::String::fromUTF8 ("FX+ ")
-                                      + o.channels[(size_t) o.fxChannel].nameEditor.getText(),
+                                      + o.channels[(size_t) o.fxChannel].nameEditor.getText()
+                                      + MainComponent::versionSuffix(),
                                   ui::bg, DocumentWindow::closeButton)
             {
                 setUsingNativeTitleBar (true);
@@ -8242,6 +9095,26 @@ private:
             if (auto* slot = slotById (id))
                 if (! momentaryOnly || slot->momentary.load())
                     slot->setBypassed (! on);
+    }
+    // アンラッチの同時押し(v0.38.1): 本体マウス/キー/スマホのうち
+    // 誰かがまだ押している間は、別の誰かが離してもOFFにしない。
+    // except: 0=マウス 1=キー 2=スマホ（今離した側を除いて判定）
+    bool quickHeldByOther (int index, int except) const
+    {
+        if (except != 0 && pressedQuickIndex == index) return true;
+        if (except != 1 && std::find (pressedHotkeyIndices.begin(),
+                                      pressedHotkeyIndices.end(), index)
+                               != pressedHotkeyIndices.end()) return true;
+        if (except != 2 && std::find (remotePressedIndices.begin(),
+                                      remotePressedIndices.end(), index)
+                               != remotePressedIndices.end()) return true;
+        return false;
+    }
+    void releaseQuickMomentary (int index, int except)
+    {
+        if (index < 0 || index >= (int) quickButtons.size()) return;
+        if (! quickHeldByOther (index, except))
+            setQuickTargets (quickButtons[(size_t) index], false, true);
     }
     int quickColumns (bool pad) const { return pad ? juce::jlimit (1, 8, padColumns) : 3; }
     // PADの縦マス数。ボタンがマス数より多い時は縦を自動で増やして全部入れる
@@ -8450,9 +9323,10 @@ private:
     }
     void quickMouseUp()
     {
-        if (pressedQuickIndex >= 0 && pressedQuickIndex < (int) quickButtons.size())
-            setQuickTargets (quickButtons[(size_t) pressedQuickIndex], false, true);
+        const int idx = pressedQuickIndex;
         pressedQuickIndex = -1;
+        // スマホ/キーで押している間はOFFにしない(v0.38.1)
+        if (idx >= 0) releaseQuickMomentary (idx, 0);
         dragQuickIndex = -1;
         trimTrailingEmptyQuick();
         refreshQuick();
@@ -8695,7 +9569,7 @@ private:
         struct Win : public juce::DocumentWindow
         {
             Win (MainComponent& o, int idx)
-                : DocumentWindow (juce::String::fromUTF8 ("クイックボタン編集"),
+                : DocumentWindow (juce::String::fromUTF8 ("クイックボタン編集") + MainComponent::versionSuffix(),
                                   ui::bg, DocumentWindow::closeButton)
             {
                 setUsingNativeTitleBar (true);
@@ -8837,6 +9711,19 @@ private:
     }
     void timerCallback() override
     {
+        // マウスを離したのにmouseUpが届かなかった場合(Alt+Tab等)の
+        // アンラッチ残り防止(v0.38.1)。PAD窓経由の押下も拾う。
+        if ((pressedQuickIndex >= 0 || momentarySlotId >= 0)
+            && ! juce::ModifierKeys::getCurrentModifiersRealtime()
+                    .isLeftButtonDown())
+        {
+            if (pressedQuickIndex >= 0) quickMouseUp();
+            if (auto* slot = slotById (momentarySlotId);
+                slot != nullptr && slot->momentary.load())
+            { slot->setBypassed (true); chainList.repaint(); }
+            momentarySlotId = -1;
+        }
+        if (playerEnded.exchange (false)) playerHandleEnded(); // 曲終了→次へ(v0.39)
         serviceHotkeys(); // アンラッチ解除・リピート抑止の掃除(v0.36.1)
         pollGlobalHotkeys(); // 全体ホットキー(v0.37、既定OFF)
         if (remoteRunning.load() && (++remoteTick % 8) == 0)
@@ -8853,10 +9740,10 @@ private:
                 const auto it = remotePressedAtMs.find (idx);
                 if (it == remotePressedAtMs.end() || nowMs - it->second > 2000)
                 {
-                    if (idx >= 0 && idx < (int) quickButtons.size())
-                        setQuickTargets (quickButtons[(size_t) idx], false, true);
                     remotePressedAtMs.erase (idx);
                     remotePressedIndices.erase (remotePressedIndices.begin() + i);
+                    // 本体側で押している間はOFFにしない(v0.38.1)
+                    releaseQuickMomentary (idx, 2);
                     changed = true;
                 }
             }
@@ -8930,7 +9817,8 @@ private:
                 }
                 else
                     smoothedFeedMs[c] = 0.0;
-                totalMs[c] = (external ? feedMs : inMs) + outMs
+                totalMs[c] = (external ? feedMs
+                              : channels[(size_t) c].fileInput.load() ? 0.0 : inMs) + outMs // 曲入力は入力遅延なし(v0.39)
                            + (sr > 0 ? plugLatCh[c] * 1000.0 / sr : 0.0);
                 // 同期計算用の推定遅延(v0.32)。出力分は全ch共通なので差では消える
                 channels[(size_t) c].estLatencyMs.store ((float) totalMs[c]);
@@ -9363,11 +10251,36 @@ private:
     int remoteTick = 0;
     juce::CriticalSection remoteLock;
     std::vector<RemoteButton> remoteSnapshot;
+    std::vector<RemoteChannel> remoteChannels; // フェーダータブ用(v0.39)
+    RemotePlayer remotePlayer;                 // 再生タブ用(v0.39)
     std::vector<int> remotePressedIndices; // スマホで押しているアンラッチ
     std::map<int, juce::int64> remotePressedAtMs; // 押下の生存確認(v0.38)
     std::unique_ptr<juce::DocumentWindow> remotePadWindow; // QR/URL窓(v0.38)
     juce::String remoteUrl; // QR・コピー対象のURL(v0.38)
+    juce::String remoteUrlText; // 全URL一覧（QR窓の再表示用 v0.38.1）
     std::unique_ptr<juce::FileChooser> fileChooser; // 設定ファイル(v0.37)
+    // 音声ファイル再生(v0.39): 曲はメモリへ読み込んで音声スレッドで
+    // 線形補間リサンプリング再生する。速度はピッチも連動する最小構成。
+    juce::AudioFormatManager playerFormats;
+    std::vector<juce::File> playlist; // UIスレッド専用
+    int playlistIndex = -1;           // UIスレッド専用
+    juce::CriticalSection playerLock; // バッファ差し替え vs 音声スレッド
+    juce::AudioBuffer<float> playerBuffer;
+    double playerFileRate = 48000.0;
+    juce::String playerLoadedName;    // UIスレッド専用
+    juce::String playerStatus;        // UIスレッド専用
+    std::atomic<double> playerPos { 0.0 };      // ファイル側サンプル位置
+    std::atomic<bool> playerPlaying { false };
+    std::atomic<float> playerSpeed { 1.0f };    // 0.25〜2.0
+    std::atomic<float> playerGain { 0.7f };     // 初期は控えめ（爆音防止）
+    std::atomic<double> playerLoopA { -1.0 };   // 秒。-1=未設定
+    std::atomic<double> playerLoopB { -1.0 };
+    std::atomic<int> playerRepeat { 0 };        // 0=なし 1=1曲 2=全曲
+    std::atomic<bool> playerShuffle { false };
+    std::atomic<bool> playerEnded { false };    // 音声→UIの曲終了通知
+    juce::AudioBuffer<float> fileBuf;           // 音声スレッド専用
+    std::unique_ptr<juce::DocumentWindow> playlistWindow;
+    std::unique_ptr<juce::FileChooser> playlistChooser;
     std::unique_ptr<juce::DocumentWindow> fxWindow;
     std::unique_ptr<juce::DocumentWindow> padWindow;
     std::function<void()> syncPadUi; // PAD窓の表示を設定へ合わせる(v0.29.1)
@@ -9399,7 +10312,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.38.0"; }
+    const juce::String getApplicationVersion() override { return "0.39.0"; }
     void initialise (const juce::String&) override
     {
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)

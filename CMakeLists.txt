@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LatencyProbe VERSION 0.38.0)
+project(LatencyProbe VERSION 0.39.0)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -17,6 +17,7 @@ target_compile_definitions(LatencyProbe PRIVATE
   JUCE_WEB_BROWSER=0
   JUCE_USE_CURL=0
   JUCE_PLUGINHOST_VST3=1
+  JUCE_USE_MP3AUDIOFORMAT=1 # 音声ファイル再生でMP3を読む(v0.39)
   # ASIO有効化(v0.30): JUCE同梱ヘッダを使う。外部配布時はSteinbergとの
   # ASIOライセンス契約が必要（未契約のまま配布しないこと）。
   $<$<PLATFORM_ID:Windows>:JUCE_ASIO=1>
