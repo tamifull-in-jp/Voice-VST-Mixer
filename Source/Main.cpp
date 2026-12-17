@@ -395,6 +395,7 @@ public:
     SpectrumComponent() { bandDb.fill (-60.0f); peakDb.fill (-60.0f); startTimerHz (30); }
     void pushSamples (const float* data, int num)
     {
+        if (! active.load()) return; // v0.33: 非表示時は音声側でも触らない
         for (int i = 0; i < num; ++i)
         {
             fifo[(size_t) fifoIndex++] = data[i];
@@ -448,6 +449,11 @@ private:
 
     void timerCallback() override
     {
+        // v0.33.1: FX+窓を開く前は親がメイン窓でサイズ0のため、
+        // isShowing()だけではtrueになってしまう。サイズも見る。
+        const bool showing = isShowing() && getWidth() > 0 && getHeight() > 0;
+        active.store (showing);
+        if (! showing) return; // v0.33: 非表示時はFFT/再描画を止める
         if (ready.exchange (false))
         {
             std::copy (fifo.begin(), fifo.end(), fftData.begin());
@@ -487,6 +493,7 @@ private:
     std::array<float, fftSize * 2> fftData {};
     int fifoIndex = 0;
     std::atomic<bool> ready { false };
+    std::atomic<bool> active { false };
     std::array<float, 31> bandDb {};
     std::array<float, 31> peakDb {};
     std::array<int, 31> peakHold {};
@@ -622,14 +629,31 @@ struct InputFeed : public juce::AudioIODeviceCallback
         // 入力ブロックの方が大きい時は、その塊の分だけ下限を上げる
         // (塊で届く音を小さく溜めると周期的に枯渇するため)。
         const double factor = juce::jlimit (0.5, 2.0, (double) targetFactor.load());
-        const int target = juce::jlimit (128, 8192,
-            juce::jmax ((int) std::ceil (num * factor),
-                        juce::jmin (blockSize.load(), num)));
+        // v0.33: 入力チャンクが大きい時は、その塊の3/4まで溜めないと
+        // 位相次第で周期的に枯渇する。下限は小バッファ運用でも下げられるよう
+        // 出力ブロック連動にした。
+        const int chunkFloor = juce::jmin (blockSize.load() * 3 / 4, 4096);
+        const int target = juce::jlimit (juce::jmin (64, num * 2), 8192,
+            juce::jmax ((int) std::ceil (num * factor), chunkFloor));
         if (! primed)
         {
-            if (ready < target) // 溜まるまで無音(途切れより先に溜める)
+            // v0.33.1: 溜まり量は「入力チャンク到着で跳ね上がり、出力で
+            // 減る」ノコギリ波になる。目標量はその平均なので、再開時は
+            // 平均+振幅/2(波の山)まで溜めてから始めないと、山の位置で
+            // 目標量まで捨てた分だけ谷が0を割って周期的に枯渇する
+            // (例: アプリ音声480サンプル塊+出力64〜96で毎回途切れた)。
+            const int primeTarget = target + juce::jmax (blockSize.load(), num) / 2;
+            if (ready < primeTarget) // 溜まるまで無音(途切れより先に溜める)
             { out.clear (0, 0, num); out.clear (1, 0, num); return; }
-            primed = true; smoothedReady = ready; fade = 0.0f;
+            // 枯渇後の再開で古い音が溜まったまま遅延が増え続けないよう、
+            // 山の位置を超えた分だけ捨ててから再開する(v0.33、位置を修正)。
+            if (ready > primeTarget)
+            {
+                int d1, dn1, d2, dn2;
+                fifo.prepareToRead (ready - primeTarget, d1, dn1, d2, dn2);
+                fifo.finishedRead (dn1 + dn2);
+            }
+            primed = true; smoothedReady = target; fade = 0.0f;
         }
         smoothedReady = smoothedReady * 0.92 + ready * 0.08;
         // 補正は弱く長く効かせる(強くするとピッチが揺れる)。定常ずれは数十サンプル程度
@@ -674,6 +698,154 @@ struct InputFeed : public juce::AudioIODeviceCallback
         if (severeUnderrun) primed = false; // 溜め直してから再開
     }
 
+private:
+    juce::LagrangeInterpolator interp[2];
+    juce::AudioBuffer<float> scratch { 2, 16384 };
+    bool primed = false;
+    double smoothedReady = 0.0;
+    float fade = 0.0f;
+};
+
+
+// ===== 別デバイス出力(v0.34 出力分け) =====
+// メイン音声スレッドがバス(耳/配信/VC)のミックスをリングへ書き、
+// 別デバイス側コールバックがリサンプリングしながら読む。
+// 溜まり分だけ遅延が増える(目安: 出力1ブロック+入力1ブロック程度)。
+struct OutputFeed : public juce::AudioIODeviceCallback
+{
+    static constexpr int ringSize = 1 << 15;
+    juce::AbstractFifo fifo { ringSize };
+    juce::AudioBuffer<float> ring { 2, ringSize };
+    std::atomic<double> sourceRate { 0.0 };   // 書き側(メイン)のSR
+    std::atomic<double> deviceRate { 0.0 };   // 読み側(このデバイス)のSR
+    std::atomic<int> deviceBlock { 0 };
+    std::atomic<bool> running { false };
+    std::atomic<bool> flushPending { true };
+
+    void audioDeviceAboutToStart (juce::AudioIODevice* device) override
+    {
+        deviceRate.store (device->getCurrentSampleRate());
+        deviceBlock.store (device->getCurrentBufferSizeSamples());
+        flushPending.store (true);
+        running.store (true);
+    }
+    void audioDeviceStopped() override { running.store (false); }
+
+    // メイン音声スレッド専用: バスのミックスを書く
+    void push (const juce::AudioBuffer<float>& buf, int num, double srcSR)
+    {
+        sourceRate.store (srcSR);
+        if (! running.load()) return;
+        int s1, n1, s2, n2;
+        fifo.prepareToWrite (num, s1, n1, s2, n2);
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            auto* dst = ring.getWritePointer (ch);
+            const float* src = buf.getReadPointer (ch);
+            juce::FloatVectorOperations::copy (dst + s1, src, n1);
+            juce::FloatVectorOperations::copy (dst + s2, src + n1, n2);
+        }
+        fifo.finishedWrite (n1 + n2);
+    }
+
+    void audioDeviceIOCallbackWithContext (const float* const*, int,
+                                           float* const* outputChannelData,
+                                           int numOutputChannels,
+                                           int numSamples,
+                                           const juce::AudioIODeviceCallbackContext&) override
+    {
+        deviceBlock.store (numSamples);
+        for (int ch = 0; ch < numOutputChannels; ++ch)
+            if (outputChannelData[ch] != nullptr)
+                juce::FloatVectorOperations::clear (outputChannelData[ch], numSamples);
+        if (flushPending.exchange (false))
+        {
+            int s1, n1, s2, n2;
+            fifo.prepareToRead (fifo.getNumReady(), s1, n1, s2, n2);
+            fifo.finishedRead (n1 + n2);
+            primed = false; smoothedReady = 0.0; fade = 0.0f;
+            interp[0].reset(); interp[1].reset();
+        }
+        const double srcSR = sourceRate.load();
+        const double outSR = deviceRate.load();
+        if (srcSR <= 0.0 || outSR <= 0.0 || numOutputChannels <= 0) return;
+        const double ratio0 = srcSR / outSR; // 入力サンプル/出力サンプル
+        const int ready = fifo.getNumReady();
+        // 目標の溜まり量: 出力1ブロック分(ソース換算)。書き側の塊が
+        // 大きい場合の枯渇を避けるため、再開時は山の分まで溜める。
+        const int target = juce::jlimit (64, 8192,
+            (int) std::ceil (numSamples * ratio0));
+        if (! primed)
+        {
+            const int primeTarget = target + (int) std::ceil (numSamples * ratio0) / 2;
+            if (ready < primeTarget) return; // 溜まるまで無音
+            if (ready > primeTarget)
+            {
+                int d1, dn1, d2, dn2;
+                fifo.prepareToRead (ready - primeTarget, d1, dn1, d2, dn2);
+                fifo.finishedRead (dn1 + dn2);
+            }
+            primed = true; smoothedReady = target; fade = 0.0f;
+        }
+        smoothedReady = smoothedReady * 0.92 + ready * 0.08;
+        const double drift = juce::jlimit (-0.002, 0.002,
+                                           (smoothedReady - target) / (target * 500.0));
+        const double ratio = ratio0 * (1.0 + drift);
+        const bool severeUnderrun = ready < (int) (numSamples * ratio * 0.25);
+        int done = 0;
+        while (done < numSamples)
+        {
+            const int chunk = juce::jmin (numSamples - done,
+                                          juce::jmax (64, (int) (16000.0 / ratio)));
+            const int needIn = (int) std::ceil (chunk * ratio) + 8;
+            const int avail = juce::jmin (fifo.getNumReady(), needIn);
+            int s1, n1, s2, n2;
+            fifo.prepareToRead (avail, s1, n1, s2, n2);
+            const int copied = n1 + n2;
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                auto* dst = scratch.getWritePointer (ch);
+                juce::FloatVectorOperations::copy (dst, ring.getReadPointer (ch) + s1, n1);
+                juce::FloatVectorOperations::copy (dst + n1, ring.getReadPointer (ch) + s2, n2);
+                if (needIn > copied)
+                    juce::FloatVectorOperations::clear (dst + copied, needIn - copied);
+            }
+            int used = 0;
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                float* outPtr = outputChannelData[juce::jmin (ch, numOutputChannels - 1)];
+                if (outPtr == nullptr) continue;
+                if (ch == 1 && numOutputChannels == 1)
+                {
+                    // モノ出力: 左右を平均して足す
+                    float mono[8192];
+                    const int m = juce::jmin (chunk, 8192);
+                    used = juce::jmax (used, interp[ch].process (ratio, scratch.getReadPointer (ch),
+                                                                 mono, m, copied, 0));
+                    for (int i = 0; i < m; ++i) outPtr[done + i] = (outPtr[done + i] + mono[i]) * 0.5f;
+                }
+                else
+                    used = juce::jmax (used, interp[ch].process (ratio, scratch.getReadPointer (ch),
+                                                                 outPtr + done, chunk, copied, 0));
+            }
+            fifo.finishedRead (juce::jlimit (0, copied, used));
+            done += chunk;
+        }
+        const float targetFade = severeUnderrun ? 0.0f : 1.0f;
+        if (fade != targetFade)
+        {
+            for (int ch = 0; ch < numOutputChannels; ++ch)
+                if (outputChannelData[ch] != nullptr)
+                    for (int i = 0; i < numSamples; ++i)
+                    {
+                        const float t = numSamples > 1
+                            ? (float) i / (float) (numSamples - 1) : 1.0f;
+                        outputChannelData[ch][i] *= fade + (targetFade - fade) * t;
+                    }
+            fade = targetFade;
+        }
+        if (severeUnderrun) primed = false;
+    }
 private:
     juce::LagrangeInterpolator interp[2];
     juce::AudioBuffer<float> scratch { 2, 16384 };
@@ -1049,8 +1221,8 @@ struct SyncDelay
     {
         const double pos = (double) writePos - delay;
         const double fl = std::floor (pos);
-        const int i0 = ((int) fl % ringSize + ringSize) % ringSize;
-        const int i1 = (i0 + 1) % ringSize;
+        const int i0 = (int) fl & (ringSize - 1); // ringSizeは2の冪(v0.33)
+        const int i1 = (i0 + 1) & (ringSize - 1);
         const float frac = (float) (pos - fl);
         return ring[ch][(size_t) i0] * (1.0f - frac) + ring[ch][(size_t) i1] * frac;
     }
@@ -1073,6 +1245,20 @@ struct SyncDelay
         }
         else
             fadeTo = target; // フェード中に目標が動いたら終点だけ更新
+        // v0.33: 遅延0の定常時は履歴の書き込みだけ行い、読み側の補間計算を省く
+        // (書いた直後を読むのと同じ結果。後から遅延を増やしても履歴は揃っている)。
+        if (fadeLen <= 0 && current == 0.0 && target == 0.0)
+        {
+            const float* in0 = buf.getReadPointer (0);
+            const float* in1 = buf.getReadPointer (1);
+            for (int i = 0; i < num; ++i)
+            {
+                ring[0][(size_t) writePos] = in0[i];
+                ring[1][(size_t) writePos] = in1[i];
+                writePos = (writePos + 1) & (ringSize - 1);
+            }
+            return;
+        }
         for (int i = 0; i < num; ++i)
         {
             float in[2] = { buf.getSample (0, i), buf.getSample (1, i) };
@@ -1092,7 +1278,7 @@ struct SyncDelay
                     out[ch] = readAt (ch, current);
             buf.setSample (0, i, out[0]);
             buf.setSample (1, i, out[1]);
-            writePos = (writePos + 1) % ringSize;
+            writePos = (writePos + 1) & (ringSize - 1);
         }
     }
 };
@@ -1111,6 +1297,15 @@ struct ChannelStrip
     juce::ComboBox inputBox;
     juce::Slider inGainSlider, streamSlider, talkbackSlider, panSlider;
     juce::Label inGainLabel, streamLabel, talkbackLabel, panLabel, inputLabel;
+    // VC送り(v0.34 出力分け): VCバスへの送り量。⚙設定で調整する
+    juce::Slider vcSlider;
+    juce::Label vcLabel;
+    std::atomic<float> vcGain { 1.0f };
+    std::atomic<float> lastVcL { 0.0f }, lastVcR { 0.0f };
+    std::atomic<float> lastStreamL { 0.0f }, lastStreamR { 0.0f }; // 配信送り平滑化(v0.34)
+    // DIRECT(v0.34): 耳には素の声(FX前)を返し、配信/VCは処理済みのまま
+    juce::TextButton directButton { "DIRECT" };
+    std::atomic<bool> direct { false };
     juce::TextButton muteButton { "M" };
     juce::TextButton soloButton { "SOLO" };
     juce::TextButton fxButton { "FX+" };
@@ -1176,6 +1371,34 @@ public:
             updateSoloStatus();
         };
         addAndMakeVisible (mixMonitorToggle);
+        // 初回チュートリアル(v0.34): 上部からいつでも再表示できる
+        tutorialButton.onClick = [this] { openTutorial(); };
+        addAndMakeVisible (tutorialButton);
+        // 出力分け(v0.34): 耳/配信/VCの3バス。既定は耳=メイン、
+        // 配信/VC=未割当（従来の聞こえ方を変えない）。
+        {
+            const char* busNames[3] = { "耳バス（トークバック）", "配信バス", "VCバス" };
+            for (int b = 0; b < 3; ++b)
+            {
+                auto& bus = outputBuses[(size_t) b];
+                bus.label.setText (juce::String::fromUTF8 (busNames[b]),
+                                   juce::dontSendNotification);
+                bus.label.setFont (juce::FontOptions (13.0f, juce::Font::bold));
+                bus.box.onChange = [this, b] { onOutputBusBoxChanged (b); };
+                bus.gainSlider.setRange (0.0, 1.5, 0.01);
+                bus.gainSlider.setValue (1.0, juce::dontSendNotification);
+                bus.gainSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 56, 22);
+                bus.gainSlider.onValueChange = [this, b]
+                { outputBuses[(size_t) b].gain.store (
+                      (float) outputBuses[(size_t) b].gainSlider.getValue()); };
+                bus.statusLabel.setFont (juce::FontOptions (12.0f));
+                bus.statusLabel.setJustificationType (juce::Justification::centredLeft);
+            }
+            outputBuses[0].mode.store (1); // 耳=メイン
+            busStatusText[0] = juce::String::fromUTF8 ("メイン出力へ");
+            busStatusText[1] = juce::String::fromUTF8 ("未割当（音は出ません）");
+            busStatusText[2] = juce::String::fromUTF8 ("未割当（音は出ません）");
+        }
         asioFastButton.onClick = [this] { applyAsioFastest(); };
         feedTargetLabel.setText (juce::String::fromUTF8 ("別デバイス溜まり"),
                                  juce::dontSendNotification);
@@ -1185,7 +1408,9 @@ public:
         feedTargetSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 92, 22);
         feedTargetSlider.setTooltip (juce::String::fromUTF8 (
             "別デバイス/アプリ音声を何ブロック分溜めるか。小さいほど低遅延、"
-            "小さすぎると途切れ・バチバチの原因になります。"));
+            "小さすぎると途切れ・バチバチの原因になります。"
+            "入力の塊が大きい場合（アプリ音声など）は途切れ防止の下限が"
+            "優先され、このスライダーが効かない範囲があります。"));
         feedTargetSlider.onValueChange = [this]
         {
             feedTargetFactor.store ((float) feedTargetSlider.getValue());
@@ -1516,6 +1741,31 @@ public:
             stripSlider (ch.talkbackSlider, ch.talkbackLabel, "トークバック", 0, 1.5, 0.0, "", ch.talkbackGain);
             stripSlider (ch.panSlider, ch.panLabel, "PAN", -50, 50, 0, "", ch.panValue);
             ch.panSlider.setDoubleClickReturnValue (true, 0.0);
+            // VC送り(v0.34): VCバスへの送り量。バス未割当の間は音に出ない
+            stripSlider (ch.vcSlider, ch.vcLabel, "VC送り", 0, 1.5, 1.0, "", ch.vcGain);
+            ch.vcSlider.setTooltip (juce::String::fromUTF8 (
+                "VCバスへの送り量。⚙設定の出力分けでVCバスにデバイスを"
+                "割り当てると、そのデバイスへこの量で送られます。"));
+            // DIRECT(v0.34): 耳には素の声、配信/VCは処理済みのまま
+            ch.directButton.setClickingTogglesState (true);
+            ch.directButton.setColour (juce::TextButton::buttonOnColourId, ui::cyan);
+            ch.directButton.setTooltip (juce::String::fromUTF8 (
+                "DIRECT: 耳への返しだけFX前の素の声にします（最速）。"
+                "配信/VCへは処理済みの音がそのまま出ます。"
+                "ONにした時にトークバックが0なら1.0にします。"));
+            ch.directButton.onClick = [this, c]
+            {
+                auto& cc = channels[(size_t) c];
+                const bool on = cc.directButton.getToggleState();
+                cc.direct.store (on);
+                if (on && cc.talkbackGain.load() <= 0.001f)
+                {
+                    cc.talkbackSlider.setValue (1.0, juce::dontSendNotification);
+                    cc.talkbackGain.store (1.0f);
+                }
+                selectChannel (c);
+            };
+            addAndMakeVisible (ch.directButton);
             // トークバック取り出し位置(v0.32)。既定は従来通りFX後。
             ch.talkbackTapLabel.setText (juce::String::fromUTF8 ("トークバック取り出し"),
                                          juce::dontSendNotification);
@@ -1601,7 +1851,11 @@ public:
         deviceManager.addChangeListener (this);
         refreshProfileList();
         loadAutosave(); // 設定の自動復元(v0.27)
+        populateOutputDevices();
+        for (int b = 0; b < 3; ++b) applyOutputBus (b);
         refreshAutoStartUi();
+        if (! tutorialSeen) // 初回起動時の案内(v0.34)
+            juce::MessageManager::callAsync ([this] { openTutorial(); });
         if (autoStartPathMismatch())
             soloStatusLabel.setText (juce::String::fromUTF8 ("⚠ 自動起動の登録先が古いexeです（「自動起動⚠」をクリックで今のexeに更新）"),
                                      juce::dontSendNotification);
@@ -1613,6 +1867,7 @@ public:
         saveAutosaveNow(); // 終了時にも自動保存(v0.27)
         deviceManager.removeChangeListener (this);
         for (int c = 0; c < maxChannels; ++c) closeExternalInput (c);
+        for (int b = 0; b < 3; ++b) closeOutputBus (b);
         shutdownAudio();
         for (auto& ch : channels) ch.chain.clear();
     }
@@ -1949,6 +2204,269 @@ public:
         populatingDevices = true;
         populateInputDevices (true);
         populatingDevices = false;
+        // 出力バスの別デバイスが新しいメインと重なったらメインへ寄せる(v0.34)。
+        // 重なっていないバスは再起動させない(音の途切れ防止)。
+        if (auto* main = deviceManager.getCurrentAudioDevice())
+            for (int b = 0; b < 3; ++b)
+            {
+                auto& bus = outputBuses[(size_t) b];
+                if (bus.mode.load() == 2 && bus.desiredType == main->getTypeName()
+                    && bus.desiredName == main->getName())
+                    applyOutputBus (b);
+            }
+    }
+
+
+    // ===== 出力分け(v0.34): 耳/配信/VCの3バス =====
+    // 耳=トークバックの返し、配信=デバイス音量のミックス、
+    // VC=各chのVC送りのミックス。各バスにデバイスを割り当てられる。
+    // 既定は耳=メイン、配信/VC=未割当（従来の聞こえ方を変えない）。
+    // 別デバイスへはリングバッファ経由のため溜まり分(目安10ms前後)
+    // 遅延が増える。同じデバイスを複数バスで選ぶと1つ開いて共用する。
+    void populateOutputDevices()
+    {
+        outputChoices.clear();
+        for (auto* type : deviceManager.getAvailableDeviceTypes())
+        {
+            type->scanForDevices();
+            for (auto& name : type->getDeviceNames (false))
+                outputChoices.push_back ({ type->getTypeName(), name, {}, 0 });
+        }
+        for (int b = 0; b < 3; ++b)
+        {
+            auto& bus = outputBuses[(size_t) b];
+            bus.box.clear (juce::dontSendNotification);
+            bus.box.addItem (juce::String::fromUTF8 ("未割当（音は出ない）"), 1);
+            bus.box.addItem (juce::String::fromUTF8 ("メインと同じ出力"), 2);
+            for (int i = 0; i < (int) outputChoices.size(); ++i)
+                bus.box.addItem (outputChoices[(size_t) i].name
+                                     + "  [" + outputChoices[(size_t) i].type + "]",
+                                 i + 3);
+            int sel = bus.mode.load() == 1 ? 2 : 1;
+            if (bus.mode.load() == 2)
+                for (int i = 0; i < (int) outputChoices.size(); ++i)
+                    if (outputChoices[(size_t) i].type == bus.desiredType
+                        && outputChoices[(size_t) i].name == bus.desiredName)
+                        sel = i + 3;
+            bus.box.setSelectedId (sel, juce::dontSendNotification);
+            bus.statusLabel.setText (busStatusText[b], juce::dontSendNotification);
+        }
+    }
+    void closeOutputBus (int b)
+    {
+        feedForBus[b].store (-1);
+        auto& bus = outputBuses[(size_t) b];
+        if (bus.device != nullptr)
+        {
+            bus.device->stop();
+            bus.device->close();
+            bus.device.reset();
+        }
+        for (int other = 0; other < 3; ++other)
+            if (other != b && feedForBus[other].load() == b)
+                feedForBus[other].store (-1); // 共用していた側はapply側で開き直す
+    }
+    void onOutputBusBoxChanged (int b)
+    {
+        auto& bus = outputBuses[(size_t) b];
+        const int id = bus.box.getSelectedId();
+        if (id <= 1)      { bus.mode.store (0); bus.desiredType.clear(); bus.desiredName.clear(); }
+        else if (id == 2) { bus.mode.store (1); bus.desiredType.clear(); bus.desiredName.clear(); }
+        else if (id - 3 < (int) outputChoices.size())
+        {
+            bus.mode.store (2);
+            bus.desiredType = outputChoices[(size_t) (id - 3)].type;
+            bus.desiredName = outputChoices[(size_t) (id - 3)].name;
+        }
+        applyOutputBus (b);
+        for (int other = 0; other < 3; ++other)
+            if (other != b && outputBuses[(size_t) other].mode.load() == 2
+                && feedForBus[other].load() < 0)
+                applyOutputBus (other); // 共用先が閉じたら自分の分を開き直す
+    }
+    void applyOutputBus (int b)
+    {
+        auto& bus = outputBuses[(size_t) b];
+        closeOutputBus (b);
+        auto setStatus = [this, b] (const juce::String& t)
+        {
+            busStatusText[b] = t;
+            outputBuses[(size_t) b].statusLabel.setText (t, juce::dontSendNotification);
+        };
+        if (bus.mode.load() == 0)
+        { setStatus (juce::String::fromUTF8 ("未割当（音は出ません）")); return; }
+        if (bus.mode.load() == 1)
+        { setStatus (juce::String::fromUTF8 ("メイン出力へ")); return; }
+        // 別デバイス。メインと同一なら二重に開かずメインへ寄せる
+        if (auto* main = deviceManager.getCurrentAudioDevice();
+            main != nullptr && main->getTypeName() == bus.desiredType
+            && main->getName() == bus.desiredName)
+        {
+            bus.mode.store (1);
+            bus.desiredType.clear(); bus.desiredName.clear();
+            bus.box.setSelectedId (2, juce::dontSendNotification);
+            setStatus (juce::String::fromUTF8 ("メインと同じデバイスのためメイン出力へ"));
+            return;
+        }
+        for (int other = 0; other < 3; ++other)
+        {
+            if (other == b) continue;
+            auto& ob = outputBuses[(size_t) other];
+            if (ob.mode.load() == 2 && ob.device != nullptr
+                && ob.desiredType == bus.desiredType
+                && ob.desiredName == bus.desiredName)
+            {   // 同じ別デバイスは1つ開いて共用（ミックスが合算される）
+                feedForBus[b].store (other);
+                setStatus (juce::String::fromUTF8 ("他バスと共用: ") + bus.desiredName);
+                return;
+            }
+        }
+        juce::AudioIODeviceType* typeObj = nullptr;
+        for (auto* t : deviceManager.getAvailableDeviceTypes())
+            if (t->getTypeName() == bus.desiredType) typeObj = t;
+        std::unique_ptr<juce::AudioIODevice> dev;
+        if (typeObj != nullptr)
+        {
+            typeObj->scanForDevices();
+            dev.reset (typeObj->createDevice (bus.desiredName, "")); // 出力専用
+        }
+        if (dev == nullptr)
+        {
+            setStatus (juce::String::fromUTF8 ("⚠ 開けませんでした: ") + bus.desiredName
+                       + juce::String::fromUTF8 ("（このバスは無音）"));
+            return;
+        }
+        const double mainSR = currentSampleRate > 0 ? currentSampleRate : 48000.0;
+        double sr = 0.0;
+        for (double r : dev->getAvailableSampleRates())
+            if (std::abs (r - mainSR) < 1.0) sr = r;
+        if (sr <= 0.0)
+            for (double r : dev->getAvailableSampleRates())
+                if (std::abs (r - 48000.0) < 1.0) sr = r;
+        if (sr <= 0.0 && ! dev->getAvailableSampleRates().isEmpty())
+            sr = dev->getAvailableSampleRates().getFirst();
+        int buf = dev->getDefaultBufferSize();
+        {
+            int best = 0;
+            for (int bs : dev->getAvailableBufferSizes())
+                if (bs >= 128 && (best == 0 || bs < best)) best = bs;
+            if (best > 0) buf = best;
+        }
+        juce::BigInteger outChans; outChans.setRange (0, 2, true);
+        const juce::BigInteger inChans;
+        const auto error = dev->open (inChans, outChans, sr, buf);
+        if (error.isNotEmpty())
+        {
+            setStatus (juce::String::fromUTF8 ("⚠ 開けませんでした: ") + bus.desiredName
+                       + " (" + error + juce::String::fromUTF8 (")（このバスは無音）"));
+            return;
+        }
+        bus.feed.flushPending.store (true);
+        dev->start (&bus.feed);
+        bus.device = std::move (dev);
+        feedForBus[b].store (b);
+        setStatus (bus.desiredName + " " + juce::String (sr, 0) + "Hz buffer "
+                   + juce::String (bus.device->getCurrentBufferSizeSamples())
+                   + juce::String::fromUTF8 ("（溜まり分だけ遅延が増えます）"));
+    }
+
+    // ===== 初回チュートリアル(v0.34) =====
+    void openTutorial()
+    {
+        if (tutorialWindow != nullptr)
+        {
+            tutorialWindow->setVisible (true);
+            tutorialWindow->toFront (true);
+            return;
+        }
+        struct Content : public juce::Component
+        {
+            MainComponent& owner;
+            juce::TextEditor text;
+            juce::TextButton closeButton { juce::String::fromUTF8 ("閉じる") };
+            explicit Content (MainComponent& o) : owner (o)
+            {
+                text.setMultiLine (true);
+                text.setReadOnly (true);
+                text.setScrollbarsShown (true);
+                text.setFont (juce::FontOptions (15.0f));
+                text.setText (juce::String::fromUTF8 (
+                    "ようこそ。同じ処理済みの声を、ゲームにも配信にも届けるためのミキサーです。\n"
+                    "\n"
+                    "1) デバイスを選ぶ\n"
+                    "   上部の「⚙ 設定」で入出力デバイスを選びます。最速はメイン入出力を\n"
+                    "   ASIOの同一デバイスで開く形です（推奨ボタンがあります）。\n"
+                    "   ASIOじゃない機器でもWindows Audioで使えます。\n"
+                    "\n"
+                    "2) 声を聞く\n"
+                    "   各チャンネルの⚙設定でトークバックを上げると耳に返ります。\n"
+                    "   表のフェーダー「デバイス音量」は配信ミックスへの量です。\n"
+                    "   DIRECTを押すと耳には素の声だけが返り、配信は処理済みのままです。\n"
+                    "\n"
+                    "3) FXを追加する（練習）\n"
+                    "   チャンネルの「FX+」を開き、ジャンル「標準プラグイン」から\n"
+                    "   まず「標準: ゲイン」を追加してみてください。音が変わらない\n"
+                    "   練習用として安全です。慣れたらコンプやリバーブ、自分のVST3も\n"
+                    "   同じ手順で追加できます。並び替えはドラッグ、MでON/OFFです。\n"
+                    "\n"
+                    "4) クイックボタン\n"
+                    "   FX+で項目を選んで「選択を表へ」を押すと、表にON/OFFボタンが\n"
+                    "   出ます。PAD窓では大きいパッド式ボタンで操作できます。\n"
+                    "   空きマスを右クリックすると、そのマスへ直接アサインできます。\n"
+                    "\n"
+                    "5) 出力分け（耳／配信／VC）\n"
+                    "   ⚙設定の出力分けで、配信バスとVCバスにデバイスを割り当てると\n"
+                    "   耳とは別に音を送れます（例: 配信バス=仮想ケーブル→OBS、\n"
+                    "   VCバス=仮想ケーブル→Discordのマイク）。未割当の間は音は出ません。\n"
+                    "   各チャンネルの送り量は、デバイス音量=配信、VC送り=VC、\n"
+                    "   トークバック=耳、です。\n"
+                    "\n"
+                    "困ったら: バチバチ音が出たらバッファを1段大きく。\n"
+                    "遅延表示が赤い時は⚙設定の遅延内訳に対処が出ます。\n"
+                    "この案内は上部の「使い方」からいつでも開けます。"),
+                    false);
+                addAndMakeVisible (text);
+                closeButton.onClick = [this]
+                {
+                    owner.tutorialSeen = true;
+                    owner.saveAutosaveNow();
+                    if (auto* w = findParentComponentOfClass<juce::DocumentWindow>())
+                        w->setVisible (false);
+                };
+                addAndMakeVisible (closeButton);
+                setSize (620, 640);
+            }
+            void resized() override
+            {
+                auto area = getLocalBounds().reduced (14);
+                closeButton.setBounds (area.removeFromBottom (40).removeFromRight (140));
+                area.removeFromBottom (8);
+                text.setBounds (area);
+            }
+        };
+        struct Window : public juce::DocumentWindow
+        {
+            explicit Window (MainComponent& o)
+                : DocumentWindow (juce::String::fromUTF8 ("使い方（チュートリアル）"),
+                                  ui::bg, DocumentWindow::closeButton)
+            {
+                setUsingNativeTitleBar (true);
+                setContentOwned (new Content (o), true);
+                centreWithSize (getWidth(), getHeight());
+                setVisible (true);
+            }
+            void closeButtonPressed() override
+            {
+                // ×で閉じても次回から出さない（使い方ボタンで再表示できる）
+                if (auto* c = dynamic_cast<Content*> (getContentComponent()))
+                {
+                    c->owner.tutorialSeen = true;
+                    c->owner.saveAutosaveNow();
+                }
+                setVisible (false);
+            }
+        };
+        tutorialWindow = std::make_unique<Window> (*this);
     }
 
     // 歯車設定窓(v0.27): audio type/入力デバイス/配信へ/トークバック/PANを集約。
@@ -1970,7 +2488,7 @@ public:
         {
             MainComponent& owner;
             int channel;
-            juce::Label note;
+            juce::TextEditor note; // 説明文が全文見えるようスクロール可能に(v0.34)
             SettingsContent (MainComponent& o, int c) : owner (o), channel (c)
             {
                 auto& ch = owner.channels[(size_t) c];
@@ -1978,10 +2496,15 @@ public:
                         &ch.typeLabel, &ch.typeBox, &ch.deviceLabel, &ch.deviceBox,
                         &ch.deviceRefreshButton, &ch.inGainLabel, &ch.inGainSlider,
                         &ch.talkbackLabel, &ch.talkbackSlider, &ch.panLabel, &ch.panSlider,
+                        &ch.vcLabel, &ch.vcSlider,
                         &ch.talkbackTapLabel, &ch.talkbackTapBox,
                         &ch.syncTrimLabel, &ch.syncTrimSlider,
                         &ch.syncNowButton, &ch.syncInfoLabel })
                     addAndMakeVisible (comp);
+                note.setMultiLine (true);
+                note.setReadOnly (true);
+                note.setScrollbarsShown (true);
+                note.setFont (juce::FontOptions (13.5f));
                 note.setText (juce::String::fromUTF8 (
                     "audio typeを選ぶと、その種類の入力デバイスだけが下に出ます。\n"
                     "「アプリ音声（ソフト単位）」は今音を出しているアプリだけ一覧に出ます。\n"
@@ -1992,10 +2515,13 @@ public:
                     "ミックス自体を耳で聞きたい時は上部の「ミックスを耳で聞く」をONに"
                     "（トークバックとは加算せず大きい方だけ出ます）。\n"
                     "トークバック取り出し=耳への返しをFX前/FX後/空間系のみのどこから取るか。\n"
+                    "VC送り=VCバスへの送り量（⚙設定の出力分けでVCバスにデバイスを"
+                    "割り当てると送られます）。\n"
+                    "DIRECT（表のボタン）=耳には素の声だけ返し、配信/VCは処理済みのまま。\n"
                     "同期微調整=主軸への同期量をms単位で手直し（プラスでさらに遅らせる）。"),
-                    juce::dontSendNotification);
+                    false);
                 addAndMakeVisible (note);
-                setSize (500, 470);
+                setSize (540, 600);
             }
             void resized() override
             {
@@ -2017,6 +2543,7 @@ public:
                 row (ch.inGainLabel, ch.inGainSlider);
                 row (ch.talkbackLabel, ch.talkbackSlider);
                 row (ch.talkbackTapLabel, ch.talkbackTapBox, 130);
+                row (ch.vcLabel, ch.vcSlider);
                 row (ch.panLabel, ch.panSlider);
                 row (ch.syncTrimLabel, ch.syncTrimSlider);
                 {
@@ -2024,7 +2551,7 @@ public:
                     ch.syncNowButton.setBounds (r.removeFromLeft (130));
                     ch.syncInfoLabel.setBounds (r);
                 }
-                note.setBounds (area.removeFromTop (124));
+                note.setBounds (area); // 残り全部。全文はスクロールで見える(v0.34)
             }
         };
         struct SettingsWindow : public juce::DocumentWindow
@@ -2049,6 +2576,7 @@ public:
     // 部品そのものを移すので二重管理・同期ずれが無い。
     void openMainSettings()
     {
+        populateOutputDevices(); // 後から接続した出力デバイスも一覧に出す(v0.34)
         if (mainSettingsWindow != nullptr)
         {
             mainSettingsWindow->setVisible (true);
@@ -2058,7 +2586,8 @@ public:
         struct Content : public juce::Component
         {
             MainComponent& owner;
-            juce::Label note;
+            juce::TextEditor note; // 説明文が全文見えるようスクロール可能に(v0.34)
+            juce::Label busTitle;
             explicit Content (MainComponent& o) : owner (o)
             {
                 addAndMakeVisible (owner.selector);
@@ -2068,16 +2597,39 @@ public:
                 addAndMakeVisible (owner.feedTargetLabel);
                 addAndMakeVisible (owner.feedTargetSlider);
                 addAndMakeVisible (owner.latencyDetailLabel);
+                busTitle.setText (juce::String::fromUTF8 (
+                    "出力分け（耳／配信／VC）: バスごとにデバイスと音量"),
+                    juce::dontSendNotification);
+                busTitle.setFont (juce::FontOptions (14.0f, juce::Font::bold));
+                addAndMakeVisible (busTitle);
+                for (auto& bus : owner.outputBuses)
+                {
+                    addAndMakeVisible (bus.label);
+                    addAndMakeVisible (bus.box);
+                    addAndMakeVisible (bus.gainSlider);
+                    addAndMakeVisible (bus.statusLabel);
+                }
+                note.setMultiLine (true);
+                note.setReadOnly (true);
+                note.setScrollbarsShown (true);
+                note.setFont (juce::FontOptions (13.5f));
                 note.setText (juce::String::fromUTF8 (
                     "最速は「メイン入出力をASIOの同一デバイスで開く」形です（溜まりなし）。\n"
                     "各chの入力デバイスでASIOを選ぶだけでは、メイン出力がWindows Audioの\n"
                     "ままだと別デバイス扱いになり溜まり分が残ります。上の推奨ボタンで\n"
                     "メイン入出力をASIOへ切り替えてください（出力先もその機器になります）。\n"
                     "※ASIO対応版を外部配布する場合はSteinbergとのライセンス契約が必要です。\n"
-                    "バッファは小さいほど低遅延ですが、バチバチ音が出たら1段大きくしてください。"),
-                    juce::dontSendNotification);
+                    "バッファは小さいほど低遅延ですが、バチバチ音が出たら1段大きくしてください。\n"
+                    "出力分け: 配信バスに仮想ケーブルを割り当ててOBSのマイクに、"
+                    "VCバスに別の仮想ケーブルを割り当ててDiscordのマイクに、という使い方ができます。"
+                    "未割当のバスからは音が出ません。別デバイスへ送る分は溜まりのため"
+                    "遅延が少し増えます（耳バスはメインのままが最速です）。"
+                    "同じデバイスを複数バスで選ぶと合算されます。"
+                    "配信/VCを「メインと同じ出力」にすると耳の音と合算されて二重に"
+                    "聞こえる場合があるので注意してください。"),
+                    false);
                 addAndMakeVisible (note);
-                setSize (780, 860);
+                setSize (800, 980);
             }
             void resized() override
             {
@@ -2095,8 +2647,18 @@ public:
                     owner.feedTargetLabel.setBounds (r.removeFromLeft (130));
                     owner.feedTargetSlider.setBounds (r.removeFromLeft (340));
                 }
-                owner.latencyDetailLabel.setBounds (area.removeFromTop (250));
-                note.setBounds (area.removeFromTop (104));
+                owner.latencyDetailLabel.setBounds (area.removeFromTop (220));
+                busTitle.setBounds (area.removeFromTop (26));
+                for (auto& bus : owner.outputBuses)
+                {
+                    auto r = area.removeFromTop (36);
+                    bus.label.setBounds (r.removeFromLeft (170));
+                    bus.gainSlider.setBounds (r.removeFromRight (150));
+                    bus.box.setBounds (r);
+                    bus.statusLabel.setBounds (area.removeFromTop (20)
+                                                   .withTrimmedLeft (170));
+                }
+                note.setBounds (area); // 残り全部。全文はスクロールで見える(v0.34)
             }
         };
         struct Window : public juce::DocumentWindow
@@ -2380,7 +2942,8 @@ public:
             const bool vis = c < n;
             for (auto* comp : std::initializer_list<juce::Component*> {
                     &ch.nameEditor, &ch.inputLabel, &ch.inputBox, &ch.streamSlider,
-                    &ch.muteButton, &ch.soloButton, &ch.fxButton, &ch.gearButton })
+                    &ch.muteButton, &ch.soloButton, &ch.fxButton, &ch.gearButton,
+                    &ch.directButton })
                 comp->setVisible (vis);
             ch.streamLabel.setVisible (vis); // 横表示でも「デバイス音量」を出す(v0.30.2)
             ch.removeButton.setVisible (vis && n > 1); // 最後の1chは消せない
@@ -2411,6 +2974,11 @@ public:
         setSlider (ch.streamSlider, ch.streamGain, 1.0);
         setSlider (ch.talkbackSlider, ch.talkbackGain, 0.0);
         setSlider (ch.panSlider, ch.panValue, 0.0);
+        setSlider (ch.vcSlider, ch.vcGain, 1.0); // VC送り(v0.34)
+        ch.direct.store (false);
+        ch.directButton.setToggleState (false, juce::dontSendNotification);
+        ch.lastVcL.store (0.0f); ch.lastVcR.store (0.0f);
+        ch.lastStreamL.store (0.0f); ch.lastStreamR.store (0.0f);
         ch.muted.store (false);
         ch.solo.store (false);
         ch.muteButton.setToggleState (false, juce::dontSendNotification);
@@ -2553,6 +3121,13 @@ public:
             copySlider (dst.streamSlider, dst.streamGain, src.streamSlider, src.streamGain);
             copySlider (dst.talkbackSlider, dst.talkbackGain, src.talkbackSlider, src.talkbackGain);
             copySlider (dst.panSlider, dst.panValue, src.panSlider, src.panValue);
+            copySlider (dst.vcSlider, dst.vcGain, src.vcSlider, src.vcGain); // v0.34
+            dst.direct.store (src.direct.load());
+            dst.directButton.setToggleState (src.direct.load(), juce::dontSendNotification);
+            dst.lastVcL.store (src.lastVcL.load());
+            dst.lastVcR.store (src.lastVcR.load());
+            dst.lastStreamL.store (src.lastStreamL.load());
+            dst.lastStreamR.store (src.lastStreamR.load());
             // トークバック取り出し・同期設定も内容と一緒に移す(v0.32)。
             // 遅延線の中身は別chの音なので移さずリセットする（残響の混入防止）。
             dst.talkbackTap.store (src.talkbackTap.load());
@@ -2609,7 +3184,7 @@ public:
         currentSampleRate = sampleRate;
         spectrum.sampleRate.store (sampleRate);
         for (auto& ch : biquadState) for (auto& st : ch) st = {};
-        for (auto* buf : { &inBuf, &mixBuf })
+        for (auto* buf : { &inBuf, &mixBuf, &earBuf, &streamBuf, &vcBuf })
             buf->setSize (2, juce::jmax (1, samplesPerBlock), false, false, true);
         for (auto& buf : chanBufs)
             buf.setSize (2, juce::jmax (1, samplesPerBlock), false, false, true);
@@ -2669,6 +3244,7 @@ public:
                 if (b == 9 && p (31) < 0.5f) type = 2;
                 cf[(size_t) b] = make (freq, gain, q, type);
             }
+            const bool lcSlope = p (30) < 0.5f, hcSlope = p (31) < 0.5f; // v0.33: atomic読みを外へ
             for (int ch = 0; ch < 2; ++ch)
             {
                 auto* d = view.getWritePointer (ch);
@@ -2677,7 +3253,7 @@ public:
                     float y = d[i];
                     for (int b = 0; b < 10; ++b)
                     {
-                        const int reps = ((b == 0 && p (30) < 0.5f) || (b == 9 && p (31) < 0.5f)) ? stages : 1;
+                        const int reps = ((b == 0 && lcSlope) || (b == 9 && hcSlope)) ? stages : 1;
                         for (int r = 0; r < reps; ++r)
                         {
                             auto& st = slot.bqState[(size_t) ch][(size_t) (b * 3 + r % 3)];
@@ -2695,6 +3271,13 @@ public:
         {
             // 低遅延ノイズ抑制: ノイズフロアをゆっくり追跡し、SNRで柔らかく下げる
             const float amount = juce::jlimit (0.0f, 1.0f, p (0) / 100.0f);
+            // v0.33: 係数はブロック内定数なのでサンプル毎のexpを外へ
+            const float floorFast = std::exp (-1.0f / (0.3f * (float) sr));
+            const float floorMid  = std::exp (-1.0f / (2.0f * (float) sr));
+            const float floorSlow = std::exp (-1.0f / (180.0f * (float) sr));
+            const float envAtk = std::exp (-1.0f / (0.005f * (float) sr));
+            const float envRel = std::exp (-1.0f / (0.100f * (float) sr));
+            const float gc = std::exp (-1.0f / (0.020f * (float) sr));
             for (int i = 0; i < num; ++i)
             {
                 float x[2] = { view.getSample (0, i), view.getSample (1, i) };
@@ -2703,21 +3286,16 @@ public:
                 // ノイズと誤認して数秒で声を沈めてしまう。静かな時だけ素早く
                 // 学習し、大きい音の間はほぼ保持する（環境ノイズ自体の
                 // 変化には数分スケールでゆっくり追従）。
-                const float floorTau = level < slot.noiseFloor ? 0.3f
-                                     : level < slot.noiseFloor * 3.0f ? 2.0f
-                                     : 180.0f;
-                const float coeff = std::exp (-1.0f / (floorTau * (float) sr));
+                const float coeff = level < slot.noiseFloor ? floorFast
+                                  : level < slot.noiseFloor * 3.0f ? floorMid
+                                  : floorSlow;
                 slot.noiseFloor = juce::jlimit (1.0e-5f, 0.5f,
                     coeff * slot.noiseFloor + (1.0f - coeff) * level);
-                slot.env = level > slot.env
-                    ? std::exp (-1.0f / (0.005f * (float) sr)) * slot.env
-                        + (1.0f - std::exp (-1.0f / (0.005f * (float) sr))) * level
-                    : std::exp (-1.0f / (0.100f * (float) sr)) * slot.env
-                        + (1.0f - std::exp (-1.0f / (0.100f * (float) sr))) * level;
+                const float ec = level > slot.env ? envAtk : envRel;
+                slot.env = ec * slot.env + (1.0f - ec) * level;
                 const float snr = slot.env / juce::jmax (slot.noiseFloor * 2.0f, 1.0e-6f);
                 const float target = juce::jlimit (0.0f, 1.0f, snr * snr / (1.0f + snr * snr));
                 const float gTarget = 1.0f - amount * (1.0f - target);
-                const float gc = std::exp (-1.0f / (0.020f * (float) sr));
                 slot.smoothedGain = gc * slot.smoothedGain + (1.0f - gc) * gTarget;
                 view.setSample (0, i, x[0] * slot.smoothedGain);
                 view.setSample (1, i, x[1] * slot.smoothedGain);
@@ -2741,6 +3319,11 @@ public:
             const float cwp = std::cos (wp);
             const float hpB0 = (1.0f + cwp) * 0.5f, hpB1 = -(1.0f + cwp), hpB2 = (1.0f + cwp) * 0.5f;
             const float hpA0 = 1.0f + alphap, hpA1 = -2.0f * cwp, hpA2 = 1.0f - alphap;
+            // v0.33: 係数・閾値はブロック内定数
+            const float ac = std::exp (-1.0f / (0.002f * (float) sr));
+            const float rc = std::exp (-1.0f / (0.060f * (float) sr));
+            const float thDb = juce::jlimit (-60.0f, -10.0f, p (3) != 0.0f ? p (3) : -48.0f);
+            const float thLin = juce::Decibels::decibelsToGain (thDb);
             for (int i = 0; i < num; ++i)
             {
                 float band[2];
@@ -2752,13 +3335,8 @@ public:
                     st.x2 = st.x1; st.x1 = x; st.y2 = st.y1; st.y1 = band[ch];
                 }
                 const float level = juce::jmax (std::abs (band[0]), std::abs (band[1]));
-                const float ac = std::exp (-1.0f / (0.002f * (float) sr));
-                const float rc = std::exp (-1.0f / (0.060f * (float) sr));
                 slot.env = level > slot.env ? ac * slot.env + (1-ac) * level
                                             : rc * slot.env + (1-rc) * level;
-                // v0.18: 閾値スライダー追加+さらに強く(音痩せは保護周波数で対策)
-                const float thDb = juce::jlimit (-60.0f, -10.0f, p (3) != 0.0f ? p (3) : -48.0f);
-                const float thLin = juce::Decibels::decibelsToGain (thDb);
                 const float reduction = juce::jlimit (0.0f, 0.98f,
                     amount * juce::jmax (0.0f, slot.env - thLin) * 130.0f); // v0.19: 効き半分
                 for (int ch = 0; ch < 2; ++ch)
@@ -2794,7 +3372,7 @@ public:
             {
                 slot.lfoPhase += (0.6f + intensity * 1.4f) / (float) sr;
                 if (slot.lfoPhase > 1.0f) slot.lfoPhase -= 1.0f;
-                const float lfo = std::sin (slot.lfoPhase * 2.0f * juce::MathConstants<float>::pi);
+                const float lfo = dtype == 2 ? std::sin (slot.lfoPhase * 2.0f * juce::MathConstants<float>::pi) : 0.0f; // v0.33
                 float wetCh[2], dryCh[2];
                 for (int ch = 0; ch < 2; ++ch)
                 {
@@ -2847,6 +3425,9 @@ public:
                     slot.combBuf[0][c].assign ((size_t) maxLen, 0.0f);
             }
             const float rt60 = 0.4f + decay * decay * 4.0f * typeDecay[rtype]; // 天井+25% // 秒
+            float lineGain[8]; // v0.33: サンプル毎のpowをブロック先頭へ
+            for (int c = 0; c < 8; ++c)
+                lineGain[c] = std::pow (10.0f, -3.0f * (float) lineLen[c] / ((float) sr * rt60));
             const float dampEff = juce::jlimit (0.0f, 1.0f, 0.45f + damp * 0.45f + typeDamp[rtype] * 0.15f);
             for (int i = 0; i < num; ++i)
             {
@@ -2872,26 +3453,27 @@ public:
                     const float frac = readF - std::floor (readF);
                     lineOut[c] = buf[(size_t) r0] * (1.0f - frac) + buf[(size_t) r1] * frac;
                 }
-                // Hadamard行列で混ぜ合わせ (1/sqrt(8) 正規化)
+                // Hadamard行列で混ぜ合わせ (1/sqrt(8) 正規化)。
+                // v0.33: FWHTバタフライ化(64乗算+ビット数え→24加減算、結果は同一)
                 float mixed[8];
-                for (int c = 0; c < 8; ++c)
-                {
-                    float sum = 0.0f;
-                    for (int k = 0; k < 8; ++k)
-                    {
-                        int bits = 0; for (int b = 0; b < 3; ++b) if ((c & k) & (1 << b)) ++bits;
-                        sum += (bits % 2 == 0 ? lineOut[k] : -lineOut[k]);
-                    }
-                    mixed[c] = sum * 0.35355f;
-                }
+                for (int c = 0; c < 8; ++c) mixed[c] = lineOut[c];
+                for (int step = 1; step < 8; step <<= 1)
+                    for (int base = 0; base < 8; base += step << 1)
+                        for (int k = 0; k < step; ++k)
+                        {
+                            const float a = mixed[base + k];
+                            const float b = mixed[base + k + step];
+                            mixed[base + k] = a + b;
+                            mixed[base + k + step] = a - b;
+                        }
+                for (int c = 0; c < 8; ++c) mixed[c] *= 0.35355f;
                 float wetL = 0.0f, wetR = 0.0f;
                 for (int c = 0; c < 8; ++c)
                 {
                     auto& buf = slot.combBuf[0][c];
-                    const int len = lineLen[c];
                     const int bufLen = (int) buf.size();
                     const int pos = slot.combPos[0][c] % bufLen;
-                    const float g = std::pow (10.0f, -3.0f * (float) len / ((float) sr * rt60));
+                    const float g = lineGain[c];
                     slot.combLp[0][c] = mixed[c] * (1.0f - dampEff * 0.85f)
                                       + slot.combLp[0][c] * dampEff * 0.85f;
                     buf[(size_t) pos] = inMono * 0.35f + slot.combLp[0][c] * g;
@@ -3178,6 +3760,7 @@ public:
             const bool mono = p (0) > 0.5f;
             const bool swap = p (1) > 0.5f;
             const bool invertR = p (2) > 0.5f;
+            if (! mono && ! swap && ! invertR) return; // v0.33: 全OFFは素通し
             for (int i = 0; i < num; ++i)
             {
                 float l = view.getSample (0, i);
@@ -3253,6 +3836,8 @@ public:
             // トレモロ: LFOで音量を揺らす。params[0]=速さHz [1]=深さ%
             const float rate = juce::jlimit (0.1f, 15.0f, p (0) > 0 ? p (0) : 5.0f);
             const float depth = juce::jlimit (0.0f, 1.0f, p (1) / 100.0f);
+            if (depth <= 0.0f) { slot.lfoPhase += rate * (float) num / (float) sr;
+                                  slot.lfoPhase -= std::floor (slot.lfoPhase); return; } // v0.33
             for (int i = 0; i < num; ++i)
             {
                 slot.lfoPhase += rate / (float) sr;
@@ -3267,6 +3852,15 @@ public:
         // gate / comp / limiter / expander (linked)
         const float attack = std::exp (-1.0f / (0.005f * (float) sr));
         const float release = std::exp (-1.0f / (0.150f * (float) sr));
+        // v0.33: 閾値・比率・天井・平滑化係数はブロック内定数
+        const float dynThDb = p (0);
+        const float dynTh = juce::Decibels::decibelsToGain (dynThDb);
+        const float dynRatio = slot.kind == SlotKind::expander
+            ? juce::jlimit (1.0f, 6.0f, p (1) > 0 ? p (1) : 3.0f)
+            : juce::jmax (1.0f, p (1));
+        const float dynMaxCutDb = juce::jlimit (0.0f, 24.0f, p (2) > 0 ? p (2) : 12.0f);
+        const float smoothFast = std::exp (-1.0f / (0.003f * (float) sr));
+        const float smoothSlow = std::exp (-1.0f / (0.050f * (float) sr));
         for (int i = 0; i < num; ++i)
         {
             float x[2] = { view.getSample (0, i), view.getSample (1, i) };
@@ -3276,7 +3870,7 @@ public:
             float g = 1.0f;
             if (slot.kind == SlotKind::gate)
             {
-                const float thDb = p (0);
+                const float thDb = dynThDb;
                 const float envDb = juce::Decibels::gainToDecibels (slot.env, -80.0f);
                 const float knee = 6.0f;
                 const float t = juce::jlimit (0.0f, 1.0f, (envDb - (thDb - knee)) / (2.0f * knee));
@@ -3284,10 +3878,9 @@ public:
             }
             else if (slot.kind == SlotKind::expander)
             {
-                // 閾値より小さい音を、比率に応じて自然に下げる（ゲートの柔らかい版）
-                const float thDb = p (0);
-                const float ratio = juce::jlimit (1.0f, 6.0f, p (1) > 0 ? p (1) : 3.0f);
-                const float maxCutDb = juce::jlimit (0.0f, 24.0f, p (2) > 0 ? p (2) : 12.0f);
+                const float thDb = dynThDb;
+                const float ratio = dynRatio;
+                const float maxCutDb = dynMaxCutDb;
                 const float envDb = juce::Decibels::gainToDecibels (slot.env, -80.0f);
                 if (envDb < thDb)
                     g = juce::Decibels::decibelsToGain (
@@ -3295,14 +3888,12 @@ public:
             }
             else if (slot.kind == SlotKind::comp)
             {
-                const float th = juce::Decibels::decibelsToGain (p (0));
-                const float ratio = juce::jmax (1.0f, p (1));
+                const float th = dynTh;
+                const float ratio = dynRatio;
                 if (slot.env > th) g = std::pow (th / slot.env, 1.0f - 1.0f / ratio);
             }
             {
-                const float coeff = g < slot.smoothedGain
-                    ? std::exp (-1.0f / (0.003f * (float) sr))
-                    : std::exp (-1.0f / (0.050f * (float) sr));
+                const float coeff = g < slot.smoothedGain ? smoothFast : smoothSlow;
                 slot.smoothedGain = coeff * slot.smoothedGain + (1.0f - coeff) * g;
                 g = slot.smoothedGain;
             }
@@ -3311,7 +3902,7 @@ public:
                 float y = x[ch] * g;
                 if (slot.kind == SlotKind::limiter)
                 {
-                    const float ceil = juce::Decibels::decibelsToGain (p (0));
+                    const float ceil = dynTh;
                     y = ceil * std::tanh (y / juce::jmax (ceil, 1.0e-6f));
                 }
                 view.setSample (ch, i, y);
@@ -3332,7 +3923,7 @@ public:
         const auto activeOut = device->getActiveOutputChannels();
         const int num = bufferToFill.numSamples;
         auto& buffer = *bufferToFill.buffer;
-        for (auto* buf : { &inBuf, &mixBuf })
+        for (auto* buf : { &inBuf, &mixBuf, &earBuf, &streamBuf, &vcBuf })
             if (buf->getNumSamples() < num) // 通常はprepareToPlayで確保済み
                 buf->setSize (2, num, false, false, true);
         for (auto& buf : chanBufs)
@@ -3352,6 +3943,12 @@ public:
         }
         mixBuf.clear (0, 0, num);
         mixBuf.clear (1, 0, num);
+        earBuf.clear (0, 0, num);    // 耳バス(v0.34)
+        earBuf.clear (1, 0, num);
+        streamBuf.clear (0, 0, num); // 配信バス
+        streamBuf.clear (1, 0, num);
+        vcBuf.clear (0, 0, num);     // VCバス
+        vcBuf.clear (1, 0, num);
         const int nCh = channelCount();
         // 別デバイス入力はフィードごとに1回だけ読む(共用時に二重消費しない)
         for (int f = 0; f < maxChannels; ++f)
@@ -3374,6 +3971,7 @@ public:
         // 自分のchはBEEP処理で置き換え済みなのでここでは消さない
         // (消すとビープ自体が消えてしまう)。
         bool beepMixMute[maxChannels] = {};
+        int tapForChannel[maxChannels] = {}; // v0.33: atomic読みを1回に
         bool beepSounding[maxChannels] = {}; // 自chでBEEPが鳴っているか（ダッキング検出除外用 v0.28.1）
         // SOLO指定（たみ）: その音だけ聞けるよう、SOLO以外はモニターミュート。
         // 複数SOLO時はソロ同士だけ聞こえる。配信へ/トークバックの値自体は
@@ -3399,27 +3997,45 @@ public:
                 work.setSample (1, i, wr);
             }
             const float inGain = juce::Decibels::decibelsToGain (ch.inGainDb.load());
-            work.applyGainRamp (0, 0, num, ch.lastInGain.load(), inGain);
-            work.applyGainRamp (1, 0, num, ch.lastInGain.load(), inGain);
+            const float prevInGain = ch.lastInGain.load();
+            if (prevInGain != inGain) // v0.33: 変化時だけランプ、定常時は定数ゲイン/素通し
+            {
+                work.applyGainRamp (0, 0, num, prevInGain, inGain);
+                work.applyGainRamp (1, 0, num, prevInGain, inGain);
+            }
+            else if (inGain != 1.0f)
+                work.applyGain (inGain);
             ch.lastInGain.store (inGain);
             // トークバック取り出し用(v0.32): FX前の素の音を退避し、
-            // 空間系の変化分の蓄積をゼロに戻す
-            auto& pre = preBufs[(size_t) c];
-            pre.copyFrom (0, 0, work, 0, 0, num);
-            pre.copyFrom (1, 0, work, 1, 0, num);
-            wetBufs[(size_t) c].clear (0, 0, num);
-            wetBufs[(size_t) c].clear (1, 0, num);
+            // 空間系の変化分の蓄積をゼロに戻す。
+            // v0.33: 取り出し=FX後(既定)では両方不要なので条件付きに。
+            // DIRECT(v0.34): 耳への返しだけFX前の素の音にする。
+            // 配信/VC側はFX後の音のまま変わらない。
+            const int tapNow = ch.direct.load() ? 0
+                : juce::jlimit (0, 2, ch.talkbackTap.load());
+            tapForChannel[c] = tapNow;
+            if (tapNow != 1)
+            {
+                auto& pre = preBufs[(size_t) c];
+                pre.copyFrom (0, 0, work, 0, 0, num);
+                pre.copyFrom (1, 0, work, 1, 0, num);
+                if (tapNow == 2)
+                {
+                    wetBufs[(size_t) c].clear (0, 0, num);
+                    wetBufs[(size_t) c].clear (1, 0, num);
+                }
+            }
             {
                 // UI側が一瞬ロックしていてもFXが丸ごと飛ばないよう少し粘る。
                 // それでも取れなければフェードで繋いでバチッを避ける。
                 bool locked = false;
-                for (int attempt = 0; attempt < 200 && ! locked; ++attempt)
+                for (int attempt = 0; attempt < 20 && ! locked; ++attempt) // v0.33: 空転で期限を消費しない
                     locked = chainLock.tryEnter();
                 if (locked)
                 {
                     float* ptrs[2] = { work.getWritePointer (0), work.getWritePointer (1) };
                     juce::AudioBuffer<float> view (ptrs, 2, num);
-                    juce::MidiBuffer midi;
+                    auto& midi = midiScratch; midi.clear(); // v0.33: 再利用
                     for (auto& slot : ch.chain)
                     {
                         if (slot->clearPending.exchange (false))
@@ -3462,7 +4078,7 @@ public:
                             // 素の音にこの変化分を足すと、他のFXを通さず
                             // 空間系だけ通した音になる。VSTは種類が分からない
                             // ため対象外（標準FXの空間系のみ）。
-                            const bool spatial = ch.talkbackTap.load() == 2
+                            const bool spatial = tapNow == 2
                                 && (slot->kind == SlotKind::reverb
                                     || slot->kind == SlotKind::delay
                                     || slot->kind == SlotKind::chorus);
@@ -3614,8 +4230,8 @@ public:
             // ミックス量以上を出す（取り出し位置によらずビープが聞こえる）。
             float tbGain = mon;
             float mixGain = 0.0f;
-            if (! anySolo && mixMonitor.load())
-                mixGain = juce::jmax (0.0f, stream - tbGain);
+            if (! anySolo && mixMonitor.load() && ! ch.direct.load())
+                mixGain = juce::jmax (0.0f, stream - tbGain); // DIRECT中は素の声だけ(v0.34)
             if (beepSounding[c] && ! muted && ! monitorMutedBySolo)
             {
                 mixGain = juce::jmax (mixGain, stream, 0.8f, tbGain);
@@ -3623,28 +4239,49 @@ public:
             }
             // トークバック候補を作る: FX前=素の音 / 空間系のみ=素の音+変化分 /
             // FX後=workそのもの（候補は素の音を流し続け、切替時の履歴を保つ）
-            const int tap = juce::jlimit (0, 2, ch.talkbackTap.load());
+            const int tap = tapForChannel[c];
             auto& tb = tbBufs[(size_t) c];
-            tb.copyFrom (0, 0, preBufs[(size_t) c], 0, 0, num);
-            tb.copyFrom (1, 0, preBufs[(size_t) c], 1, 0, num);
-            if (tap == 2)
+            if (tap != 1) // v0.33: FX後取り出しではtb候補自体が不要
             {
-                tb.addFrom (0, 0, wetBufs[(size_t) c], 0, 0, num);
-                tb.addFrom (1, 0, wetBufs[(size_t) c], 1, 0, num);
+                tb.copyFrom (0, 0, preBufs[(size_t) c], 0, 0, num);
+                tb.copyFrom (1, 0, preBufs[(size_t) c], 1, 0, num);
+                if (tap == 2)
+                {
+                    tb.addFrom (0, 0, wetBufs[(size_t) c], 0, 0, num);
+                    tb.addFrom (1, 0, wetBufs[(size_t) c], 1, 0, num);
+                }
+            }
+            if (tap != lastTapForChannel[c])
+            {
+                // 取り出し位置を変えた直後に古い履歴が鳴らないよう遅延線を空にする
+                ch.syncDelayTb.reset();
+                lastTapForChannel[c] = tap;
             }
             // 音声同期の遅延線(v0.32)。量0でも流し続け、後から増やした時に
             // 履歴が揃っているようにする。ミュート中も流す（解除時の残響防止）。
             const double srNow = currentSampleRate > 0 ? currentSampleRate : 48000.0;
             const double syncSamples = syncTargetMs[c] * 0.001 * srNow;
             ch.syncDelayMix.process (work, num, syncSamples, syncSnap[c], srNow);
-            ch.syncDelayTb.process (tb, num, syncSamples, syncSnap[c], srNow);
+            if (tap != 1) // FX後ではtbSrc=workなので二重に遅延線を通さない(v0.33)
+                ch.syncDelayTb.process (tb, num, syncSamples, syncSnap[c], srNow);
             const auto& tbSrc = tap == 1 ? work : tb;
             const float tgtTbL = tbGain * duckFactor * panL;
             const float tgtTbR = tbGain * duckFactor * panR;
             const float tgtL = mixGain * duckFactor * panL;
             const float tgtR = mixGain * duckFactor * panR;
+            // 配信/VCバスへの送り(v0.34)。SOLOは耳側だけに効き、
+            // 配信/VCは止めない（出力分け後はその方が自然）。
+            // MとBEEPミュート対象は全バスで消す。
+            const float streamSend = muted ? 0.0f : stream;
+            const float vcSend = muted ? 0.0f : ch.vcGain.load();
+            const float tgtStreamL = streamSend * duckFactor * panL;
+            const float tgtStreamR = streamSend * duckFactor * panR;
+            const float tgtVcL = vcSend * duckFactor * panL;
+            const float tgtVcR = vcSend * duckFactor * panR;
             const float prevTbL = ch.lastTbL.load(), prevTbR = ch.lastTbR.load();
             const float prevL = ch.lastOutL.load(), prevR = ch.lastOutR.load();
+            const float prevVcL = ch.lastVcL.load(), prevVcR = ch.lastVcR.load();
+            const float prevStreamL = ch.lastStreamL.load(), prevStreamR = ch.lastStreamR.load();
             for (int i = 0; i < num; ++i)
             {
                 const float t = num > 1 ? (float) i / (float) (num - 1) : 1.0f;
@@ -3652,19 +4289,76 @@ public:
                 const float gTbR = prevTbR + (tgtTbR - prevTbR) * t;
                 const float gl = prevL + (tgtL - prevL) * t;
                 const float gr = prevR + (tgtR - prevR) * t;
-                mixBuf.setSample (0, i, mixBuf.getSample (0, i)
-                    + tbSrc.getSample (0, i) * gTbL + work.getSample (0, i) * gl);
-                mixBuf.setSample (1, i, mixBuf.getSample (1, i)
-                    + tbSrc.getSample (1, i) * gTbR + work.getSample (1, i) * gr);
+                const float gVcL = prevVcL + (tgtVcL - prevVcL) * t;
+                const float gVcR = prevVcR + (tgtVcR - prevVcR) * t;
+                const float gStreamL = prevStreamL + (tgtStreamL - prevStreamL) * t;
+                const float gStreamR = prevStreamR + (tgtStreamR - prevStreamR) * t;
+                const float wl = work.getSample (0, i), wr = work.getSample (1, i);
+                earBuf.setSample (0, i, earBuf.getSample (0, i)
+                    + tbSrc.getSample (0, i) * gTbL + wl * gl);
+                earBuf.setSample (1, i, earBuf.getSample (1, i)
+                    + tbSrc.getSample (1, i) * gTbR + wr * gr);
+                streamBuf.setSample (0, i, streamBuf.getSample (0, i) + wl * gStreamL);
+                streamBuf.setSample (1, i, streamBuf.getSample (1, i) + wr * gStreamR);
+                vcBuf.setSample (0, i, vcBuf.getSample (0, i) + wl * gVcL);
+                vcBuf.setSample (1, i, vcBuf.getSample (1, i) + wr * gVcR);
             }
             ch.lastTbL.store (tgtTbL); ch.lastTbR.store (tgtTbR);
             ch.lastOutL.store (tgtL); ch.lastOutR.store (tgtR);
+            ch.lastVcL.store (tgtVcL); ch.lastVcR.store (tgtVcR);
+            ch.lastStreamL.store (tgtStreamL); ch.lastStreamR.store (tgtStreamR);
             // メーターはフェーダー後(v0.31): デバイス音量を下げると
             // シグナル表示も下がる。M中は0。トークバック量では変わらない。
             ch.meterPeak.store (ch.detectPeak.load() * stream * duckFactor);
         }
         if (loadMuteGate.load()) // 設定読込中は中間状態を出さない(v0.29.1)
-        { mixBuf.clear (0, 0, num); mixBuf.clear (1, 0, num); }
+        {
+            for (auto* buf : { &earBuf, &streamBuf, &vcBuf })
+            { buf->clear (0, 0, num); buf->clear (1, 0, num); }
+        }
+        // 出力分け(v0.34): 各バスを割当先へ送る。メインと同じバスは
+        // メイン出力へ合算、別デバイスはリングバッファ経由、未割当は捨てる。
+        // バスマスター量はブロック内ランプ、合算の爆音防止にソフトクリップ。
+        {
+            juce::AudioBuffer<float>* busBufs[3] = { &earBuf, &streamBuf, &vcBuf };
+            for (int b = 0; b < 3; ++b)
+            {
+                auto& bus = outputBuses[(size_t) b];
+                const int mode = bus.mode.load();
+                if (mode == 0) { lastBusGain[b] = bus.gain.load(); continue; }
+                auto& bb = *busBufs[b];
+                const float g = bus.gain.load();
+                if (lastBusGain[b] != g)
+                {
+                    bb.applyGainRamp (0, 0, num, lastBusGain[b], g);
+                    bb.applyGainRamp (1, 0, num, lastBusGain[b], g);
+                }
+                else if (g != 1.0f)
+                    bb.applyGain (g);
+                lastBusGain[b] = g;
+                for (int wc = 0; wc < 2; ++wc)
+                {
+                    auto* d = bb.getWritePointer (wc);
+                    for (int i = 0; i < num; ++i)
+                    {
+                        const float x = d[i], ax = std::abs (x);
+                        if (ax > 0.95f)
+                            d[i] = std::copysign (0.95f + 0.05f * std::tanh ((ax - 0.95f) / 0.05f), x);
+                    }
+                }
+                if (mode == 1)
+                {
+                    mixBuf.addFrom (0, 0, bb, 0, 0, num);
+                    mixBuf.addFrom (1, 0, bb, 1, 0, num);
+                }
+                else
+                {
+                    const int feed = feedForBus[b].load();
+                    if (feed >= 0 && feed < 3)
+                        outputBuses[(size_t) feed].feed.push (bb, num, currentSampleRate);
+                }
+            }
+        }
         for (int out = 0; out < buffer.getNumChannels(); ++out)
         {
             if (out < 2 && activeOut[out])
@@ -3704,6 +4398,7 @@ public:
             padButton.setBounds (bar.removeFromLeft (100));
             rescanButton.setBounds (bar.removeFromLeft (150));
             mainSettingsButton.setBounds (bar.removeFromLeft (100)); // ⚙ 設定(v0.30)
+            tutorialButton.setBounds (bar.removeFromLeft (76)); // 使い方(v0.34)
             mixMonitorToggle.setBounds (bar.removeFromLeft (170)); // 耳への出し方(v0.31)
             soloStatusLabel.setBounds (bar);
         }
@@ -3778,6 +4473,7 @@ public:
                     &ch.typeLabel, &ch.typeBox, &ch.deviceLabel, &ch.deviceBox,
                     &ch.deviceRefreshButton, &ch.inGainLabel, &ch.inGainSlider,
                     &ch.talkbackLabel, &ch.talkbackSlider, &ch.panLabel, &ch.panSlider,
+                    &ch.vcLabel, &ch.vcSlider,
                     &ch.talkbackTapLabel, &ch.talkbackTapBox,
                     &ch.syncTrimLabel, &ch.syncTrimSlider,
                     &ch.syncNowButton, &ch.syncInfoLabel,
@@ -3816,7 +4512,8 @@ public:
                 ch.streamLabel.setJustificationType (juce::Justification::centredLeft);
                 ch.streamLabel.setBounds (labelRow.removeFromLeft (110));
                 auto buttons = inner.removeFromRight (64);
-                for (auto* btn : { &ch.muteButton, &ch.soloButton, &ch.fxButton, &ch.gearButton })
+                for (auto* btn : { &ch.muteButton, &ch.soloButton, &ch.fxButton,
+                                   &ch.directButton, &ch.gearButton })
                 {
                     btn->setBounds (buttons.removeFromTop (38).reduced (2));
                     buttons.removeFromTop (4);
@@ -3838,12 +4535,16 @@ public:
                 auto header = inner.removeFromTop (headerH);
                 ch.removeButton.setBounds (header.removeFromRight (30));
                 ch.gearButton.setBounds (header.removeFromRight (64));
+                ch.directButton.setBounds (header.removeFromRight (72));
                 ch.fxButton.setBounds (header.removeFromRight (54));
                 ch.soloButton.setBounds (header.removeFromRight (64));
                 ch.muteButton.setBounds (header.removeFromRight (44));
-                ch.nameEditor.setBounds (header.removeFromLeft (170));
+                // DIRECT追加でボタンが増えたため、狭い時は名前/入力欄を縮める(v0.34)
+                ch.nameEditor.setBounds (header.removeFromLeft (
+                    juce::jlimit (60, 170, header.getWidth() - 186)));
                 ch.inputLabel.setBounds (header.removeFromLeft (36));
-                ch.inputBox.setBounds (header.removeFromLeft (150));
+                ch.inputBox.setBounds (header.removeFromLeft (
+                    juce::jlimit (60, 150, header.getWidth())));
                 auto faderRow = inner.removeFromTop (faderH);
                 ch.streamLabel.setJustificationType (juce::Justification::centredLeft);
                 ch.streamLabel.setBounds (faderRow.removeFromLeft (84));
@@ -3873,8 +4574,9 @@ public:
                                      ui::bgDeep, 0.0f, (float) getHeight(), false);
         g.setGradientFill (bgGrad);
         g.fillAll();
+        const auto clip = g.getClipBounds(); // v0.33: 交差しない部分は描かない
         // クイックボタン側のカード
-        if (! mainQuickBounds.isEmpty())
+        if (! mainQuickBounds.isEmpty() && clip.intersects (mainQuickBounds))
         {
             auto card = mainQuickBounds.toFloat();
             g.setColour (ui::panel.withAlpha (0.55f));
@@ -3890,7 +4592,7 @@ public:
         {
             auto& ch = channels[(size_t) c];
             auto card = ch.bounds.toFloat();
-            if (card.isEmpty()) continue;
+            if (card.isEmpty() || ! clip.intersects (ch.bounds)) continue;
             // カード状ストリップ
             juce::ColourGradient cardGrad (ui::panelHi, card.getX(), card.getY(),
                                            ui::panel, card.getX(), card.getBottom(), false);
@@ -3932,7 +4634,8 @@ public:
                                                   ch.bounds.getWidth() - 16, 20),
                             juce::Justification::centredRight);
         }
-        paintQuickButtons (g, mainQuickBounds, false);
+        if (clip.intersects (mainQuickBounds))
+            paintQuickButtons (g, mainQuickBounds, false);
     }
 
     // OBS式メーター: 緑(-60..-18)/黄(-18..-6)/赤(-6..0)のゾーン表示。
@@ -4216,6 +4919,17 @@ private:
         root->setAttribute ("padAlwaysOnTop", padAlwaysOnTop);
         if (! forProfile) // 自動起動はプロファイル対象外。自動保存側でのみ扱う(v0.28.1)
             root->setAttribute ("autoStart", isAutoStartRegistered()); // 表示でなく実際の登録状態
+        if (! forProfile)
+            root->setAttribute ("tutorialSeen", tutorialSeen); // 初回案内(v0.34)
+        for (int b = 0; b < 3; ++b) // 出力分け(v0.34)
+        {
+            auto* bel = root->createNewChildElement ("outputBus");
+            bel->setAttribute ("index", b);
+            bel->setAttribute ("mode", outputBuses[(size_t) b].mode.load());
+            bel->setAttribute ("type", outputBuses[(size_t) b].desiredType);
+            bel->setAttribute ("name", outputBuses[(size_t) b].desiredName);
+            bel->setAttribute ("gain", (double) outputBuses[(size_t) b].gain.load());
+        }
         auto* duck = root->createNewChildElement ("ducking");
         duck->setAttribute ("enabled", duckEnabled.load());
         duck->setAttribute ("amountDb", (double) duckAmountDb.load());
@@ -4246,6 +4960,8 @@ private:
             cel->setAttribute ("deviceType", ch.desiredType);
             cel->setAttribute ("deviceName", ch.desiredName);
             cel->setAttribute ("talkbackTap", ch.talkbackTap.load()); // v0.32
+            cel->setAttribute ("vcGain", (double) ch.vcGain.load()); // v0.34
+            cel->setAttribute ("direct", ch.direct.load());
             cel->setAttribute ("syncBaseMs", std::round ((double) ch.syncBaseMs.load() * 2.0) / 2.0); // 0.5ms丸め（自動中の保存頻発防止）
             cel->setAttribute ("syncTrimMs", (double) ch.syncTrimMs.load());
             for (auto& slot : ch.chain)
@@ -4375,6 +5091,32 @@ private:
             : juce::String::fromUTF8 ("横表示（クリックで縦）"));
         mixMonitor.store (root.getBoolAttribute ("mixMonitor", false));
         mixMonitorToggle.setToggleState (mixMonitor.load(), juce::dontSendNotification);
+        if (! fromProfile)
+            tutorialSeen = root.getBoolAttribute ("tutorialSeen", false);
+        // 出力分け(v0.34)。旧設定は耳=メイン、配信/VC=未割当が既定。
+        // 実際のデバイス適用は読込の最後にまとめて行う。
+        for (int b = 0; b < 3; ++b)
+        {
+            auto& bus = outputBuses[(size_t) b];
+            bus.mode.store (b == 0 ? 1 : 0);
+            bus.desiredType.clear(); bus.desiredName.clear();
+            bus.gain.store (1.0f);
+            bus.gainSlider.setValue (1.0, juce::dontSendNotification);
+        }
+        for (auto* bel : root.getChildIterator())
+        {
+            if (! bel->hasTagName ("outputBus")) continue;
+            const int b = bel->getIntAttribute ("index", -1);
+            if (b < 0 || b >= 3) continue;
+            auto& bus = outputBuses[(size_t) b];
+            bus.mode.store (juce::jlimit (0, 2, bel->getIntAttribute ("mode", b == 0 ? 1 : 0)));
+            bus.desiredType = bel->getStringAttribute ("type");
+            bus.desiredName = bel->getStringAttribute ("name");
+            if (bus.mode.load() != 2) { bus.desiredType.clear(); bus.desiredName.clear(); }
+            bus.gain.store (juce::jlimit (0.0f, 1.5f,
+                (float) bel->getDoubleAttribute ("gain", 1.0)));
+            bus.gainSlider.setValue (bus.gain.load(), juce::dontSendNotification);
+        }
         feedTargetFactor.store (juce::jlimit (0.5f, 2.0f,
             (float) root.getDoubleAttribute ("feedTargetFactor", 1.0)));
         feedTargetSlider.setValue (feedTargetFactor.load(), juce::dontSendNotification);
@@ -4475,6 +5217,12 @@ private:
                 cel->getIntAttribute ("talkbackTap", 1)));
             ch.talkbackTapBox.setSelectedId (ch.talkbackTap.load() + 1,
                                              juce::dontSendNotification);
+            setSlider (ch.vcSlider, ch.vcGain,
+                       juce::jlimit (0.0, 1.5, cel->getDoubleAttribute ("vcGain", 1.0)));
+            ch.direct.store (cel->getBoolAttribute ("direct", false));
+            ch.directButton.setToggleState (ch.direct.load(), juce::dontSendNotification);
+            ch.lastVcL.store (0.0f); ch.lastVcR.store (0.0f);
+            ch.lastStreamL.store (0.0f); ch.lastStreamR.store (0.0f);
             ch.syncBaseMs.store (juce::jlimit (0.0f, 200.0f,
                 (float) cel->getDoubleAttribute ("syncBaseMs", 0.0)));
             setSlider (ch.syncTrimSlider, ch.syncTrimMs,
@@ -4581,6 +5329,8 @@ private:
         refreshChannelVisibility();
         populateInputDevices (false);
         for (int c = 0; c < channelCount(); ++c) applyInputSelection (c);
+        populateOutputDevices(); // 出力分けの割当を適用(v0.34)
+        for (int b = 0; b < 3; ++b) applyOutputBus (b);
         updateSoloStatus();
         chainList.updateContent();
         refreshQuick();
@@ -6266,6 +7016,9 @@ private:
                            + (sr > 0 ? plugLatCh[c] * 1000.0 / sr : 0.0);
                 // 同期計算用の推定遅延(v0.32)。出力分は全ch共通なので差では消える
                 channels[(size_t) c].estLatencyMs.store ((float) totalMs[c]);
+                // v0.33: 表示合計には音声同期で意図的に遅らせた量も含める
+                // (推定値には含めない。含めると自動同期が発散する)。
+                totalMs[c] += channels[(size_t) c].syncAppliedMs.load();
             }
             double worst = -1.0; // M中でないchだけで色を決める（全M中なら警告色にしない）
             for (int c = 0; c < nCh; ++c)
@@ -6319,13 +7072,21 @@ private:
                 const double feedMs = external ? smoothedFeedMs[c] : 0.0;
                 const double fxMs = sr > 0 ? plugLatCh[c] * 1000.0 / sr : 0.0;
                 const double inPart = external ? feedMs : inMs;
-                const char* biggest = inPart >= fxMs && inPart >= outMs
+                // v0.33.1: 合計には同期分が入っているので内訳にも出す
+                // (出さないと足し算が合わず、最大要因もずれる)
+                const double syncMs = channels[(size_t) c].syncAppliedMs.load();
+                const char* biggest = syncMs >= inPart && syncMs >= fxMs && syncMs >= outMs
+                    ? "音声同期（意図的な遅らせ）"
+                    : inPart >= fxMs && inPart >= outMs
                     ? (external ? "入力の溜まり" : "入力")
                     : fxMs >= outMs ? "FX" : "出力";
                 detail += "ch" + juce::String (c + 1) + ": "
                         + (external ? juce::String::fromUTF8 ("溜まり ") : juce::String::fromUTF8 ("入力 "))
                         + juce::String (inPart, 1) + "ms + FX " + juce::String (fxMs, 1)
                         + juce::String::fromUTF8 ("ms + 出力 ") + juce::String (outMs, 1)
+                        + (syncMs > 0.05
+                               ? juce::String::fromUTF8 ("ms + 同期 ") + juce::String (syncMs, 1)
+                               : juce::String())
                         + juce::String::fromUTF8 ("ms = 往復目安 ") + juce::String (totalMs[c], 1)
                         + juce::String::fromUTF8 ("ms（最大要因: ")
                         + juce::String::fromUTF8 (biggest)
@@ -6342,8 +7103,11 @@ private:
                 const double feedMs = external ? smoothedFeedMs[c] : 0.0;
                 const double fxMs = sr > 0 ? plugLatCh[c] * 1000.0 / sr : 0.0;
                 const double inPart = external ? feedMs : inMs;
+                const double syncMs = channels[(size_t) c].syncAppliedMs.load(); // v0.33.1
                 juce::String advice;
-                if (inPart >= fxMs && inPart >= outMs)
+                if (syncMs >= inPart && syncMs >= fxMs && syncMs >= outMs)
+                    advice = juce::String::fromUTF8 ("音声同期で意図的に遅らせています（主軸に合わせるため）→ 速くするには主軸側の遅延を下げるか、同期をOFFにしてください");
+                else if (inPart >= fxMs && inPart >= outMs)
                     advice = external
                         ? juce::String::fromUTF8 ("入力の溜まりが主因 → 「別デバイス溜まり」を下げるか、メイン入出力と同じデバイスに寄せると速くなります")
                         : juce::String::fromUTF8 ("入力が主因 → 「推奨: ASIO最速」かバッファ最小化を試してください");
@@ -6455,8 +7219,11 @@ private:
                     ch.syncInfoLabel.setText (info, juce::dontSendNotification);
             }
         }
-        chainList.repaint();
-        for (int c = 0; c < nCh; ++c) repaint (channels[(size_t) c].bounds);
+        // v0.33.1: 開く前はサイズ0でもisShowing()がtrueになるためサイズも見る
+        if (chainList.isShowing() && chainList.getWidth() > 0) chainList.repaint(); // v0.33
+        for (int c = 0; c < nCh; ++c)
+            repaint (channels[(size_t) c].meterBounds.expanded (84, 26)
+                         .getIntersection (channels[(size_t) c].bounds));
     }
 
 
@@ -6500,10 +7267,34 @@ private:
     std::atomic<int> spectrumChannel { 0 }; // 音声スレッドが読むスペアナ対象
     bool verticalLayout = false; // false=横表示（左右並び） true=縦表示（上下並び）
     juce::AudioBuffer<float> inBuf, mixBuf;
+    // 出力分け(v0.34): 耳/配信/VCのバスミックス
+    juce::AudioBuffer<float> earBuf, streamBuf, vcBuf;
+    struct OutputBus
+    {
+        juce::Label label;
+        juce::ComboBox box;
+        juce::Slider gainSlider;
+        juce::Label statusLabel;
+        std::atomic<float> gain { 1.0f };
+        std::atomic<int> mode { 0 }; // 0=未割当 1=メインと同じ 2=別デバイス
+        juce::String desiredType, desiredName; // 別デバイス選択の意図(UIスレッド)
+        OutputFeed feed;
+        std::unique_ptr<juce::AudioIODevice> device;
+    };
+    std::array<OutputBus, 3> outputBuses; // 0=耳 1=配信 2=VC
+    std::vector<InputChoice> outputChoices; // 出力デバイス一覧(UIスレッド)
+    juce::String busStatusText[3]; // UIスレッド
+    std::atomic<int> feedForBus[3] { -1, -1, -1 }; // 共用先バス(音声スレッドが読む)
+    float lastBusGain[3] = { 1.0f, 1.0f, 1.0f }; // 音声スレッド専用
+    juce::TextButton tutorialButton { juce::String::fromUTF8 ("使い方") };
+    std::unique_ptr<juce::DocumentWindow> tutorialWindow;
+    bool tutorialSeen = false;
     std::array<juce::AudioBuffer<float>, maxChannels> chanBufs;
     // トークバック取り出し用(v0.32): FX前/候補/空間系変化分/作業用
     std::array<juce::AudioBuffer<float>, maxChannels> preBufs, tbBufs, wetBufs, tmpBufs;
     std::array<juce::AudioBuffer<float>, maxChannels> extBufs;
+    juce::MidiBuffer midiScratch; // 音声スレッド専用(v0.33)
+    int lastTapForChannel[maxChannels] = { 1,1,1,1,1,1,1,1 }; // 音声スレッド専用
     std::array<InputFeed, maxChannels> feeds;
     std::array<std::unique_ptr<juce::AudioIODevice>, maxChannels> externalDevices;
     std::array<AppAudioCapture, maxChannels> appCaptures; // アプリ音声(v0.30)
@@ -6625,7 +7416,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.32.0"; }
+    const juce::String getApplicationVersion() override { return "0.34.0"; }
     void initialise (const juce::String&) override
     {
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)
