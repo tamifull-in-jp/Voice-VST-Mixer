@@ -16,7 +16,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.55.0";
+static constexpr const char* kAppVersion = "0.56.0";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -281,6 +281,32 @@ public:
                     juce::Justification::centredLeft);
     }
 
+    // つまみをフェーダー枠の外へ出さない(v0.56 たみ指定)。
+    // 従来はつまみ中心が枠の端まで行くため、最下部/最上部(横は
+    // 左右端)が枠からはみ出していた。枠の長さ自体は変えず、
+    // JUCE側の可動範囲(sliderBounds)を両端でつまみ直径分だけ
+    // 内側へ寄せる。描画側は枠をその分だけ外へ戻して描くので、
+    // つまみの端が枠の端とぴったり合う。ドラッグ位置とつまみ
+    // 位置も一致したままになる。
+    juce::Slider::SliderLayout getSliderLayout (juce::Slider& slider) override
+    {
+        auto layout = juce::LookAndFeel_V4::getSliderLayout (slider);
+        if (! slider.isBar() && (slider.isHorizontal() || slider.isVertical()))
+        {
+            auto& b = layout.sliderBounds;
+            const float cross = (float) (slider.isVertical() ? b.getWidth()
+                                                             : b.getHeight());
+            const float r = juce::jmin (11.0f, cross * 0.42f);
+            const int length = slider.isVertical() ? b.getHeight() : b.getWidth();
+            // 極端に短いスライダーでも可動範囲が消えないようにする
+            const int inset = juce::jmax (0, juce::jmin ((int) std::round (r * 2.0f),
+                                                         (length - 10) / 2));
+            if (slider.isVertical()) b.reduce (0, inset);
+            else                     b.reduce (inset, 0);
+        }
+        return layout;
+    }
+
     void drawLinearSlider (juce::Graphics& g, int x, int y, int width, int height,
                            float sliderPos, float minSliderPos, float maxSliderPos,
                            juce::Slider::SliderStyle style, juce::Slider& slider) override
@@ -291,11 +317,14 @@ public:
         const float track = 12.0f; // どこまで動かせるか分かる太さにする(v0.30.2)
         const float thumbR = juce::jmin (11.0f, (vertical ? width : height) * 0.42f);
         // トラックは min/maxSliderPos ではなく描画領域から引く(v0.30.2)。
-        // 実機でつまみだけ見えてトラックが消えていたため、領域の端から
-        // つまみ半径分だけ内側を始点・終点として明示的に描く。
+        // 実機でつまみだけ見えてトラックが消えていたため、始点・終点を
+        // 明示的に描く。
         juce::ignoreUnused (minSliderPos, maxSliderPos);
-        const float loPos = vertical ? area.getY() + thumbR : area.getX() + thumbR;
-        const float hiPos = vertical ? area.getBottom() - thumbR : area.getRight() - thumbR;
+        // areaはつまみ中心の可動範囲(getSliderLayoutで内側へ寄せ済み)。
+        // 枠はその両端からつまみ半径分だけ外まで描き、つまみの
+        // 最上部/最下部(横は左右端)が枠の端で止まるようにする(v0.56)。
+        const float loPos = vertical ? area.getY() - thumbR : area.getX() - thumbR;
+        const float hiPos = vertical ? area.getBottom() + thumbR : area.getRight() + thumbR;
         auto trackRect = vertical
             ? juce::Rectangle<float> (area.getCentreX() - track * 0.5f, loPos,
                                       track, juce::jmax (1.0f, hiPos - loPos))
@@ -320,7 +349,8 @@ public:
             g.setColour (endTick ? ui::text : ui::muted.withAlpha (0.8f));
             if (vertical)
             {
-                const float ty = hiPos - (hiPos - loPos) * t;
+                const float ty = juce::jlimit (loPos + 1.5f, hiPos - 1.5f,
+                                               hiPos - (hiPos - loPos) * t);
                 g.fillRect (juce::Rectangle<float> (trackRect.getX() - tickLen - 2.0f,
                                                     ty - (endTick ? 1.5f : 1.0f),
                                                     tickLen, endTick ? 3.0f : 2.0f));
@@ -330,7 +360,8 @@ public:
             }
             else
             {
-                const float tx = loPos + (hiPos - loPos) * t;
+                const float tx = juce::jlimit (loPos + 1.5f, hiPos - 1.5f,
+                                               loPos + (hiPos - loPos) * t);
                 g.fillRect (juce::Rectangle<float> (tx - (endTick ? 1.5f : 1.0f),
                                                     trackRect.getY() - tickLen - 2.0f,
                                                     endTick ? 3.0f : 2.0f, tickLen));
@@ -387,7 +418,16 @@ public:
             // つまみの縁(v0.30): 影→暗い外縁→白い面→シアンの内縁→中心の溝。
             // 白丸だけだと背景に溶けて縁が消えて見えたため、輪郭を二重にする。
             g.setColour (juce::Colours::black.withAlpha (0.45f));
-            g.fillEllipse (thumb.translated (0.0f, 1.5f));
+            {   // 影も枠の端を越えないように切る(v0.56)
+                juce::Graphics::ScopedSaveState shadowClip (g);
+                g.reduceClipRegion ((vertical
+                    ? juce::Rectangle<float> (thumb.getX() - 2.0f, loPos,
+                                              thumb.getWidth() + 4.0f, hiPos - loPos)
+                    : juce::Rectangle<float> (loPos, thumb.getY() - 2.0f,
+                                              hiPos - loPos, thumb.getHeight() + 4.0f))
+                                        .toNearestInt());
+                g.fillEllipse (thumb.translated (0.0f, 1.5f));
+            }
             juce::ColourGradient thumbGrad (juce::Colours::white,
                                             thumb.getCentreX(), thumb.getY(),
                                             juce::Colour (0xffc9d8ea),
@@ -2027,10 +2067,15 @@ public:
         g.setColour (ui::border);
         g.drawRoundedRectangle (track, 4.0f, 1.0f);
         const bool ab = aRatio >= 0.0 && bRatio > aRatio;
-        const float x0 = track.getX() + track.getWidth()
-                             * (float) (ab ? aRatio : 0.0);
-        const float x1 = track.getX() + track.getWidth()
-                             * (float) (ab ? bRatio : posRatio);
+        // つまみ(幅10)が枠の左右端を越えないよう、中心の可動範囲を
+        // 枠内へ寄せる(v0.56)。A/B目印と青区間も同じ基準で置く。
+        auto posX = [&track] (double ratio)
+        {
+            return track.getX() + 5.0f
+                   + juce::jmax (0.0f, track.getWidth() - 10.0f) * (float) ratio;
+        };
+        const float x0 = ab ? posX (aRatio) : track.getX();
+        const float x1 = posX (ab ? bRatio : posRatio);
         if (x1 > x0)
         {
             g.setColour (juce::Colour (0xff2f9df4)); // 再生済み/A-B区間の青
@@ -2045,10 +2090,17 @@ public:
             g.fillRect (x1 - 1.5f, cy - 11.0f, 3.0f, 22.0f);
         }
         // つまみは縦長の四角(v0.41)
-        const float tx = track.getX() + track.getWidth() * (float) posRatio;
+        const float tx = posX (posRatio);
         auto thumb = juce::Rectangle<float> (tx - 5.0f, cy - 14.0f, 10.0f, 28.0f);
         g.setColour (juce::Colours::black.withAlpha (0.4f));
-        g.fillRoundedRectangle (thumb.translated (0.0f, 1.5f), 3.0f);
+        {   // 影も枠の左右端を越えない(v0.56)
+            juce::Graphics::ScopedSaveState shadowClip (g);
+            g.reduceClipRegion (juce::Rectangle<float> (track.getX(), thumb.getY() - 2.0f,
+                                                        track.getWidth(),
+                                                        thumb.getHeight() + 4.0f)
+                                    .toNearestInt());
+            g.fillRoundedRectangle (thumb.translated (0.0f, 1.5f), 3.0f);
+        }
         g.setColour (juce::Colours::white);
         g.fillRoundedRectangle (thumb, 3.0f);
         g.setColour (ui::cyan.darker (0.2f));
@@ -2059,9 +2111,10 @@ public:
 private:
     void seekTo (const juce::MouseEvent& e)
     {
-        const float w = (float) juce::jmax (1, getWidth() - 12);
+        // つまみ中心の可動範囲(枠内、両端5px内側)と合わせる(v0.56)
+        const float w = (float) juce::jmax (1, getWidth() - 12 - 10);
         const double r = juce::jlimit (0.0, 1.0,
-                                       (double) ((e.position.x - 6.0f) / w));
+                                       (double) ((e.position.x - 11.0f) / w));
         posRatio = r;
         repaint();
         if (onSeek) onSeek (r);
