@@ -11,6 +11,12 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <rubberband/RubberBandStretcher.h> // v0.49 速度/音程変換
+
+// バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
+// 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
+// 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
+static constexpr const char* kAppVersion = "0.49.0";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -7766,6 +7772,7 @@ private:
         if (std::abs (speed - 1.0) < 0.001 && semis == 0)
         {   // 直接再生(従来通り)
             olaActive = false;
+            rbActive = false; // v0.49 直接再生へ戻ったらRBは組み直す
             const double step = playerFileRate / sr;
             double pos = playerPos.load();
             if (! std::isfinite (pos) || pos < 0.0) pos = 0.0;
@@ -7783,6 +7790,96 @@ private:
                 pos += step;
             }
             playerPos.store (pos);
+            return;
+        }
+
+        // Rubber Band再生(v0.49): WSOLAは加速(1.0超)と音程#♭で
+        // バリバリが残り、粒/窓/探索/AAの調整をやり尽くしたため
+        // 方式変更した。リアルタイムモードで速度/音程は再生中に
+        // 変更可能。入力はファイルレート→出力srへ3次補間で
+        // リサンプルして投入し、timeRatio=1/speed、
+        // pitchScale=2^(semis/12)。A/B・1曲リピートは投入側で
+        // 巻き戻す。旧WSOLAコードは下に残すが到達しない
+        // (戻す場合の保険。次版で削除予定)。
+        {
+            const bool rbReset = olaResetPending.exchange (false);
+            if (! rbActive || rbReset || rbStretcher == nullptr
+                || std::abs (rbSr - sr) > 0.5)
+            {
+                using RBS = RubberBand::RubberBandStretcher;
+                rbStretcher = std::make_unique<RBS> (
+                    (size_t) std::lround (sr), 2,
+                    RBS::OptionProcessRealTime | RBS::OptionEngineFiner
+                        | RBS::OptionPitchHighQuality
+                        | RBS::OptionFormantPreserved,
+                    1.0 / speed, pitchRatio);
+                rbStretcher->setMaxProcessSize (4096);
+                rbSr = sr;
+                rbInPos = playerPos.load();
+                if (! std::isfinite (rbInPos) || rbInPos < 0.0)
+                    rbInPos = 0.0;
+                rbFinalFed = false;
+                rbTimeRatio = 1.0 / speed;
+                rbPitchScale = pitchRatio;
+                rbActive = true;
+                olaActive = false;
+            }
+            const double wantRatio = 1.0 / speed;
+            if (std::abs (wantRatio - rbTimeRatio) > 1.0e-6)
+            { rbStretcher->setTimeRatio (wantRatio); rbTimeRatio = wantRatio; }
+            if (std::abs (pitchRatio - rbPitchScale) > 1.0e-6)
+            { rbStretcher->setPitchScale (pitchRatio); rbPitchScale = pitchRatio; }
+            const double inStep = playerFileRate / sr;
+            int guard = 0;
+            while (! rbFinalFed && rbStretcher->available() < num
+                   && guard++ < 128)
+            {
+                int chunk = 0;
+                bool ended = false;
+                for (; chunk < 1024; ++chunk)
+                {
+                    double pos = rbInPos;
+                    if (! wrapPos (pos)) { ended = true; break; }
+                    rbInBuf[0][(size_t) chunk] = readAt (inL, pos);
+                    rbInBuf[1][(size_t) chunk] = readAt (inR, pos);
+                    rbInPos = pos + inStep;
+                }
+                if (chunk > 0 || ended)
+                {
+                    const float* ptrs[2] = { rbInBuf[0].data(),
+                                             rbInBuf[1].data() };
+                    rbStretcher->process (ptrs, (size_t) chunk, ended);
+                }
+                if (ended) rbFinalFed = true;
+                if (chunk == 0 && ! ended) break;
+            }
+            int filled = 0;
+            while (filled < num && rbStretcher->available() > 0)
+            {
+                float* ptrs[2] = { rbOutBuf[0].data(), rbOutBuf[1].data() };
+                const int want = juce::jmin (num - filled, 8192);
+                const int got = (int) rbStretcher->retrieve (
+                    ptrs, (size_t) want);
+                if (got <= 0) break;
+                for (int i = 0; i < got; ++i)
+                {
+                    outL[filled + i] = rbOutBuf[0][(size_t) i] * gain;
+                    outR[filled + i] = rbOutBuf[1][(size_t) i] * gain;
+                }
+                filled += got;
+            }
+            // 表示位置は投入位置から遅延分を差し引いた概算
+            playerPos.store (juce::jlimit (0.0, (double) len,
+                rbInPos - (double) rbStretcher->getLatency()
+                              * speed * playerFileRate / sr));
+            if (rbFinalFed && rbStretcher->available() <= 0)
+            {
+                rbFinalFed = false;
+                rbActive = false;
+                playerPos.store ((double) len);
+                playerPlaying.store (false);
+                playerEnded.store (true);
+            }
             return;
         }
 
@@ -11786,6 +11883,17 @@ private:
     bool olaEndedPending = false; // 曲末尾の粒を出し切ってから終了(v0.42.1)
     juce::int64 olaEndPos = 0;    // 末尾の粒が終わる出力位置
     std::atomic<bool> olaResetPending { false };
+    // Rubber Band状態(音声スレッド専用 v0.49)。WSOLA調整では
+    // 加速と#♭のバリバリが残ったため方式変更。GPLv3選択・
+    // FFTはKissFFT(CMakeLists参照)。
+    std::unique_ptr<RubberBand::RubberBandStretcher> rbStretcher;
+    double rbSr = 0.0;
+    double rbInPos = 0.0;       // 次に投入するファイル側サンプル位置
+    bool rbActive = false;
+    bool rbFinalFed = false;    // 曲末尾を投入済み(出し切り待ち)
+    double rbTimeRatio = 0.0, rbPitchScale = 0.0;
+    std::array<std::array<float, 4096>, 2> rbInBuf {};
+    std::array<std::array<float, 8192>, 2> rbOutBuf {};
     // 表の下部ミニプレイヤー(v0.40): 音声ファイルchがある時だけ出す
     juce::Label miniTitleLabel, miniPosLabel;
     PlayerIconButton miniPrevButton { PlayerIconButton::Kind::prev };
@@ -11853,7 +11961,7 @@ class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "LatencyProbe"; }
-    const juce::String getApplicationVersion() override { return "0.45.1"; }
+    const juce::String getApplicationVersion() override { return kAppVersion; }
     void initialise (const juce::String&) override
     {
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)

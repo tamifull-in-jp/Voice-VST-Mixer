@@ -1,17 +1,36 @@
 cmake_minimum_required(VERSION 3.22)
-project(LatencyProbe VERSION 0.48.0)
+project(LatencyProbe VERSION 0.49.0)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
   GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
   GIT_TAG 8.0.12)
 FetchContent_MakeAvailable(JUCE)
+# Rubber Band(v0.49): 速度/音程変換。GPLv2以降のためGPLv3として
+# 利用する(アプリ全体はAGPLv3公開方針)。FFTはKissFFT(BSD系)を
+# 使い、FFTW等のGPL系FFTには依存しない。CMakeListsを持たない
+# ためSOURCE_SUBDIRでadd_subdirectoryを避け、単一ファイル構成
+# (single/RubberBandSingle.cpp)+KissFFTを直接ビルドする。
+FetchContent_Declare(RubberBand
+  GIT_REPOSITORY https://github.com/breakfastquay/rubberband.git
+  GIT_TAG v4.0.0
+  SOURCE_SUBDIR do-not-add)
+FetchContent_MakeAvailable(RubberBand)
 juce_add_gui_app(LatencyProbe
   PRODUCT_NAME "LatencyProbe"
   COMPANY_NAME "tami"
   ICON_BIG Assets/icon.png
   ICON_SMALL Assets/icon.png)
-target_sources(LatencyProbe PRIVATE Source/Main.cpp)
+target_sources(LatencyProbe PRIVATE Source/Main.cpp
+  ${rubberband_SOURCE_DIR}/single/RubberBandSingle.cpp
+  ${rubberband_SOURCE_DIR}/src/ext/kissfft/kiss_fft.c
+  ${rubberband_SOURCE_DIR}/src/ext/kissfft/kiss_fftr.c)
+target_include_directories(LatencyProbe PRIVATE
+  ${rubberband_SOURCE_DIR}
+  ${rubberband_SOURCE_DIR}/src/ext/kissfft)
+target_compile_definitions(LatencyProbe PRIVATE
+  NOMINMAX=1 ALREADY_CONFIGURED=1 HAVE_KISSFFT=1 USE_BQRESAMPLER=1
+  NO_TIMING=1 NO_THREADING=1 NO_THREAD_CHECKS=1)
 juce_generate_juce_header(LatencyProbe)
 target_compile_definitions(LatencyProbe PRIVATE
   JUCE_WEB_BROWSER=0
