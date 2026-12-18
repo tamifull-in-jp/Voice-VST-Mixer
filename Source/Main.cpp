@@ -16,7 +16,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.51.0";
+static constexpr const char* kAppVersion = "0.52.2";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -152,6 +152,13 @@ public:
                                       juce::Font::bold);
         // 表下部プレイヤー(v0.50で約2/3、v0.51でA/Bは大きく)。
         // miniIconの文字はA/Bだけ(他は図形描画)なので大きくてよい。
+        // A/B(v0.52.2 たみ指定): 一時停止アイコンくらいの大きさに。
+        // アイコン高はボタン高の約6割で、文字はキャップ高がその
+        // くらいになるようフォント高をボタン高の8割強にする。
+        if (button.getComponentID() == "abButton")
+            return juce::FontOptions (juce::jlimit (24.0f, 36.0f,
+                                                    buttonHeight * 0.86f),
+                                      juce::Font::bold);
         if (button.getComponentID() == "miniIcon")
             return juce::FontOptions (juce::jlimit (16.0f, 22.0f,
                                                     buttonHeight * 0.58f),
@@ -344,11 +351,15 @@ public:
         }
         if (speedSlider && ! vertical)
         {
-            // つまみ中心が1.00xで重なる位置(min/maxSliderPos基準で
-            // つまみの移動範囲と一致させる)。つまみより先に描くので
-            // 1.00xでは上下にはみ出した部分だけ見える。
-            const float cx = minSliderPos
-                + (maxSliderPos - minSliderPos) * (0.75f / 1.75f);
+            // つまみ中心が1.00xで重なる位置。min/maxSliderPosは
+            // 範囲の端ではなく二値スライダー用の値位置で、通常の
+            // スライダーでは両方とも左端を指すため使えない(v0.51で
+            // 白線が左端へ逃げた原因)。つまみ中心sliderPosと同じ
+            // 基準(sliderRectの左端+割合×幅)で計算する。
+            // つまみより先に描くので、1.00xでは上下にはみ出した
+            // 部分だけ見える。
+            const float cx = area.getX() + area.getWidth()
+                * (float) slider.valueToProportionOfLength (1.0);
             g.setColour (juce::Colours::white);
             g.fillRect (juce::Rectangle<float> (cx - 1.25f,
                                                 trackRect.getY() - 6.0f,
@@ -2114,6 +2125,44 @@ public:
     }
 };
 
+// ドックの掴み所(v0.52): エリアの見出しを掴んで移動するOBS式の
+// 入口。ドラッグ量(画面座標の差分)を親へ渡し、配置の決定は親がする。
+// 絵文字グリフは環境で欠けるため、点は図形で描く(v0.42の教訓)。
+class DockHandle : public juce::Component,
+                   public juce::SettableTooltipClient
+{
+public:
+    juce::String title;
+    std::function<void (int, int)> onDragDelta; // dx, dy(押下位置からの差分)
+    DockHandle() { setMouseCursor (juce::MouseCursor::DraggingHandCursor); }
+    void paint (juce::Graphics& g) override
+    {
+        auto area = getLocalBounds();
+        g.setColour (ui::muted);
+        for (int col = 0; col < 2; ++col)
+            for (int row = 0; row < 3; ++row)
+                g.fillEllipse ((float) (area.getX() + 4 + col * 7),
+                               (float) (area.getCentreY() - 9 + row * 7),
+                               3.5f, 3.5f);
+        if (title.isNotEmpty())
+        {
+            g.setColour (ui::text);
+            g.setFont (ui::fontHeading());
+            g.drawText (title, area.withTrimmedLeft (22),
+                        juce::Justification::centredLeft);
+        }
+    }
+    void mouseDown (const juce::MouseEvent& e) override
+    { downScreen = e.getScreenPosition(); }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        const auto d = e.getScreenPosition() - downScreen;
+        if (onDragDelta) onDragDelta (d.x, d.y);
+    }
+private:
+    juce::Point<int> downScreen;
+};
+
 class MainComponent : public juce::AudioAppComponent,
                       public juce::FileDragAndDropTarget, // v0.40 曲D&D
                       private juce::Timer,
@@ -2123,6 +2172,8 @@ class MainComponent : public juce::AudioAppComponent,
                       private juce::MenuBarModel // v0.35 上部整理
 {
 public:
+    // ウィンドウのメニューバー用(v0.52)。モデルはMainComponent自身。
+    juce::MenuBarModel* menuModel() { return this; }
     MainComponent()
     {
         juce::addDefaultFormatsToManager (formatManager);
@@ -2132,7 +2183,8 @@ public:
         // 一度設定したら常時表示は邪魔なため、表には出さない。
         mainSettingsButton.onClick = [this] { openMainSettings(); };
         addAndMakeVisible (mainSettingsButton);
-        addAndMakeVisible (menuBar); // v0.35: 設定/PAD/再スキャン/使い方/表示切替
+        // メニューはウィンドウのメニューバーへ移した(v0.52 たみ指定)。
+        // MainWindow側でsetMenuBar(menuModel())する。表の中には出さない。
         // v0.37: 耳/配/VCは上部ではなくストリップ列の横(左レール)に置く
         faderLayerLabel.setText (juce::String::fromUTF8 ("フェーダー\n調整"),
                                  juce::dontSendNotification);
@@ -2160,6 +2212,61 @@ public:
         faderLayerStatus.setJustificationType (juce::Justification::centred);
         faderLayerStatus.setColour (juce::Label::textColourId, ui::cyan);
         addAndMakeVisible (faderLayerStatus);
+        // モニター画面/ドック(v0.52): タブ切替・最小化・×・ドラッグ移動
+        monitorHandle.title = juce::String::fromUTF8 ("モニター");
+        monitorHandle.setTooltip (juce::String::fromUTF8 (
+            "掴んで上下に動かすと、モニターをチャンネル列の上/下へ移動できます"));
+        monitorHandle.onDragDelta = [this] (int, int dy)
+        {
+            if (dy > 70 && ! monitorBelowChannels)
+            { monitorBelowChannels = true; resized(); repaint(); }
+            else if (dy < -70 && monitorBelowChannels)
+            { monitorBelowChannels = false; resized(); repaint(); }
+        };
+        addAndMakeVisible (monitorHandle);
+        for (int i = 0; i < 3; ++i)
+        {
+            auto& b = monitorTabButtons[(size_t) i];
+            b.setClickingTogglesState (true);
+            b.setRadioGroupId (7352);
+            b.setWantsKeyboardFocus (false); // スペース再生と競合させない
+            b.onClick = [this, i] { setMonitorMode (i); };
+            addAndMakeVisible (b);
+        }
+        monitorMinButton.setTooltip (juce::String::fromUTF8 (
+            "モニターを最小化（タブだけ残してすっきり使えます）"));
+        monitorMinButton.setWantsKeyboardFocus (false);
+        monitorMinButton.onClick = [this]
+        { monitorMinimised = ! monitorMinimised; refreshMonitorTabs(); resized(); repaint(); };
+        addAndMakeVisible (monitorMinButton);
+        monitorCloseButton.setTooltip (juce::String::fromUTF8 (
+            "モニターを消す（再表示はメニュー「表示」のチェックから）"));
+        monitorCloseButton.setWantsKeyboardFocus (false);
+        monitorCloseButton.onClick = [this]
+        { monitorVisible = false; resized(); repaint(); };
+        addAndMakeVisible (monitorCloseButton);
+        monitorTitleLabel.setFont (ui::fontBodyBold());
+        monitorTitleLabel.setColour (juce::Label::textColourId, ui::cyan);
+        monitorTitleLabel.setJustificationType (juce::Justification::centredLeft);
+        addAndMakeVisible (monitorTitleLabel);
+        addAndMakeVisible (monitorSpectrum);
+        quickHandle.title = juce::String::fromUTF8 ("クイックボタン");
+        quickHandle.setTooltip (juce::String::fromUTF8 (
+            "掴んで左右に動かすと、クイックボタンをチャンネル列の左/右へ移動できます"));
+        quickHandle.onDragDelta = [this] (int dx, int)
+        {
+            if (dx < -70 && ! quickOnLeft)
+            { quickOnLeft = true; resized(); repaint(); }
+            else if (dx > 70 && quickOnLeft)
+            { quickOnLeft = false; resized(); repaint(); }
+        };
+        addAndMakeVisible (quickHandle);
+        quickCloseButton.setTooltip (juce::String::fromUTF8 (
+            "クイックボタンを消す（再表示はメニュー「表示」のチェックから）"));
+        quickCloseButton.setWantsKeyboardFocus (false);
+        quickCloseButton.onClick = [this]
+        { quickVisible = false; resized(); repaint(); };
+        addAndMakeVisible (quickCloseButton);
         bufferAdviceLabel.setJustificationType (juce::Justification::centredLeft);
         latencyDetailLabel.setJustificationType (juce::Justification::centredLeft);
         latencyDetailLabel.setFont (ui::fontBody());
@@ -2782,6 +2889,8 @@ public:
                          &miniNextButton, &miniAButton, &miniBButton,
                          &miniShuffleButton, &miniRepeatButton })
         { b->setComponentID ("miniIcon"); b->setWantsKeyboardFocus (false); }
+        miniAButton.setComponentID ("abButton"); // v0.52.2 A/B文字を大きく
+        miniBButton.setComponentID ("abButton");
         miniOpenButton.setTooltip (juce::String::fromUTF8 ("プレイリストを開く／閉じる"));
         miniAButton.setTooltip (juce::String::fromUTF8 ("A点を設定（もう一度押すと解除）"));
         miniBButton.setTooltip (juce::String::fromUTF8 ("B点を設定（もう一度押すと解除）"));
@@ -2824,7 +2933,8 @@ public:
         scanCancel.store (true);
         if (scanThread.joinable()) scanThread.join();
         removeKeyListener (this);
-        menuBar.setModel (nullptr);
+        // ウィンドウ側メニューバーのモデルはMainComponent自身(v0.52)。
+        // 破棄順は窓→中身なので、ここで外す物はない。
         saveAutosaveNow(); // 終了時にも自動保存(v0.27)
         deviceManager.removeChangeListener (this);
         for (int c = 0; c < maxChannels; ++c) closeExternalInput (c);
@@ -3493,7 +3603,45 @@ public:
     static juce::String versionSuffix()
     { return " v" + juce::JUCEApplication::getInstance()->getApplicationVersion(); }
 
-    // ===== メニューバー(v0.35) =====
+    // ===== モニター画面/ドック(v0.52) =====
+    void refreshMonitorTabs()
+    {
+        for (int i = 0; i < 3; ++i)
+            monitorTabButtons[(size_t) i].setToggleState (i == monitorMode,
+                                                          juce::dontSendNotification);
+        monitorMinButton.setButtonText (monitorMinimised
+            ? juce::String::fromUTF8 ("＋") : juce::String ("-"));
+        const int c = juce::jlimit (0, channelCount() - 1, fxChannel);
+        monitorTitleLabel.setText (monitorMode == 2 ? juce::String()
+            : juce::String::fromUTF8 ("対象: ") + channels[(size_t) c].nameEditor.getText()
+              + " (ch" + juce::String (c + 1) + ")",
+            juce::dontSendNotification);
+    }
+    // FX一覧の部品は1組しかないため、モニターFXタブとFX+窓で
+    // 付け替える。付け替え時は必ず親を移してから配置し直す。
+    void attachFxControlsToMonitor()
+    {
+        for (auto* comp : std::initializer_list<juce::Component*> {
+                &scanButton, &categoryBox, &pluginBox, &addButton,
+                &editorButton, &bypassButton, &upButton, &downButton,
+                &removeButton, &statusLabel, &quickAddButton,
+                &templateButton, &chainList })
+            addAndMakeVisible (comp);
+        if (fxWindow != nullptr) fxWindow->setVisible (false);
+    }
+    void setMonitorMode (int mode)
+    {
+        monitorMode = juce::jlimit (0, 2, mode);
+        monitorVisible = true;
+        monitorMinimised = false; // タブを押したら中身を見せる
+        if (monitorMode == 1) attachFxControlsToMonitor();
+        refreshMonitorTabs();
+        resized(); repaint();
+    }
+    // メニュー「設定」から基本設定へ飛ぶ(v0.52 プロファイル等の格納先)
+    void openMonitorBasic() { setMonitorMode (2); }
+
+    // ===== メニューバー(v0.35、v0.52でウィンドウ側へ) =====
     juce::StringArray getMenuBarNames() override
     {
         return { juce::String::fromUTF8 ("設定"),
@@ -3507,6 +3655,12 @@ public:
         if (index == 0)
         {
             menu.addItem (1, juce::String::fromUTF8 ("⚙ 設定（デバイス・遅延・出力分け）"));
+            menu.addSeparator();
+            // プロファイル/ダッキング/音声同期はメニュー格納(v0.52)。
+            // 実体はモニター「基本設定」タブにあり、ここから開く。
+            menu.addItem (20, juce::String::fromUTF8 ("プロファイル（基本設定を開く）"));
+            menu.addItem (21, juce::String::fromUTF8 ("ダッキング（基本設定を開く）"));
+            menu.addItem (22, juce::String::fromUTF8 ("音声同期（基本設定を開く）"));
             menu.addSeparator();
             // ホットキー割り当て(v0.36): 選択中チャンネルへの操作キー
             menu.addItem (11, juce::String::fromUTF8 ("M（ミュート）のキーを割り当て: 現在 ")
@@ -3533,9 +3687,31 @@ public:
         }
         else if (index == 1)
         {
+            // ドック表示のチェック(v0.52): ×で消したエリアはここで戻す
+            menu.addItem (23, juce::String::fromUTF8 ("モニター画面"),
+                          true, monitorVisible);
+            menu.addItem (24, juce::String::fromUTF8 ("モニターを最小化"),
+                          monitorVisible, monitorMinimised);
+            menu.addItem (25, juce::String::fromUTF8 ("モニターを上（チャンネルの上）"),
+                          true, ! monitorBelowChannels);
+            menu.addItem (26, juce::String::fromUTF8 ("モニターを下（チャンネルの下）"),
+                          true, monitorBelowChannels);
+            menu.addSeparator();
+            menu.addItem (27, juce::String::fromUTF8 ("クイックボタン"),
+                          true, quickVisible);
+            menu.addItem (29, juce::String::fromUTF8 ("クイックボタンを左"),
+                          true, quickOnLeft);
+            menu.addItem (30, juce::String::fromUTF8 ("クイックボタンを右"),
+                          true, ! quickOnLeft);
+            menu.addSeparator();
+            menu.addItem (28, juce::String::fromUTF8 ("デバイス・遅延表示"),
+                          true, deviceInfoVisible);
+            menu.addSeparator();
             menu.addItem (2, verticalLayout ? juce::String::fromUTF8 ("横表示にする")
                                             : juce::String::fromUTF8 ("縦表示にする"));
             menu.addItem (3, juce::String::fromUTF8 ("PAD窓を開く"));
+            menu.addItem (19, juce::String::fromUTF8 ("プレイリスト"),
+                          true, playlistDrawerShown);
         }
         else if (index == 2)
             menu.addItem (4, scanRunning.load()
@@ -3571,6 +3747,17 @@ public:
         else if (id == 17) { if (remoteRunning.load()) stopRemotePad(); else startRemotePad(); }
         else if (id == 18) { if (remoteRunning.load()) openRemotePadWindow (remoteUrlText); }
         else if (id == 19) openPlaylistWindow(); // v0.39
+        else if (id >= 20 && id <= 22) openMonitorBasic(); // v0.52
+        else if (id == 23)
+        { monitorVisible = ! monitorVisible; resized(); repaint(); }
+        else if (id == 24)
+        { monitorMinimised = ! monitorMinimised; refreshMonitorTabs(); resized(); repaint(); }
+        else if (id == 25) { monitorBelowChannels = false; resized(); repaint(); }
+        else if (id == 26) { monitorBelowChannels = true; resized(); repaint(); }
+        else if (id == 27) { quickVisible = ! quickVisible; resized(); repaint(); }
+        else if (id == 28) { deviceInfoVisible = ! deviceInfoVisible; resized(); repaint(); }
+        else if (id == 29) { quickOnLeft = true; quickVisible = true; resized(); repaint(); }
+        else if (id == 30) { quickOnLeft = false; quickVisible = true; resized(); repaint(); }
     }
 
     // ===== 初回チュートリアル(v0.34) =====
@@ -3603,6 +3790,10 @@ public:
                     "2) 声を聞く\n"
                     "⚙設定のトークバックで耳へ返ります。\n"
                     "DIRECTは耳だけ素の声、配信は処理済みのまま。\n\n"
+                    "モニター画面（上部）\n"
+                    "タブでスペアナ／FX／基本設定を切替。プロファイル・"
+                    "ダッキング・音声同期は基本設定の中（設定メニューからも開けます）。\n"
+                    "見出しを掴むと移動、-で最小化、✕で消して表示メニューで戻せます。\n\n"
                     "3) FXを追加する\n"
                     "「FX+」から標準FXや自分のVST3を追加。\n"
                     "まず「標準: ゲイン」で練習がおすすめ。\n"
@@ -4136,6 +4327,7 @@ public:
                                    + channels[(size_t) c].nameEditor.getText()
                                    + versionSuffix());
         }
+        refreshMonitorTabs(); // v0.52 モニターの対象ch表示
         repaint();
     }
     std::vector<std::unique_ptr<PluginSlot>>& fxChain()
@@ -4464,6 +4656,7 @@ public:
         currentBlockSize = samplesPerBlock;
         currentSampleRate = sampleRate;
         spectrum.sampleRate.store (sampleRate);
+        monitorSpectrum.sampleRate.store (sampleRate); // v0.52
         for (auto& ch : biquadState) for (auto& st : ch) st = {};
         for (auto* buf : { &inBuf, &mixBuf, &earBuf, &streamBuf, &vcBuf, &fileBuf })
             buf->setSize (2, juce::jmax (1, samplesPerBlock), false, false, true); // fileBufも事前確保(v0.39.1)
@@ -5414,7 +5607,10 @@ public:
             ch.detectPeak.store (juce::jmax (work.getMagnitude (0, 0, num),
                                              work.getMagnitude (1, 0, num)));
             if (c == spectrumChannel.load()) // スペアナは選択中チャンネル
+            {
                 spectrum.pushSamples (work.getReadPointer (0), num);
+                monitorSpectrum.pushSamples (work.getReadPointer (0), num); // v0.52 モニター用
+            }
         }
         // ダッキング(v0.27.1): 両chのFX処理が終わってから、主軸ch(FX後・M考慮)の
         // 声量で下げる側の下げ量を決める。主軸がch2でも同じブロックで効く。
@@ -5705,66 +5901,182 @@ public:
         auto area = getLocalBounds().reduced (14); // v0.38 余白を統一
         if (playlistDrawerShown) // ドロワー分は右外側。表は圧迫しない(v0.42)
             area.removeFromRight (playlistDrawerWidth + 10);
-        menuBar.setBounds (area.removeFromTop (40)); // v0.35 メニューバー
-        area.removeFromTop (6);
-        infoLabel.setBounds (area.removeFromTop (80));
+        // 設定/PAD/再スキャン/使い方/表示切替はメニューへ(v0.35)。
+        // メニュー自体はウィンドウのメニューバー(v0.52)。
+        for (auto* b : { &layoutButton, &padButton, &rescanButton,
+                         &mainSettingsButton, &tutorialButton })
+        { b->setVisible (false); b->setBounds ({}); }
+        refreshMonitorTabs(); // v0.52 タブ点灯・対象ch表示を合わせる
+        auto hideComps = [] (std::initializer_list<juce::Component*> comps)
+        { for (auto* c : comps) c->setBounds ({}); };
+        auto hideBasic = [&]
         {
-            // 設定/PAD/再スキャン/使い方/表示切替はメニューバーへ移した(v0.35)。
-            // 部品自体は残すが表には出さない(保存・処理には影響なし)。
-            for (auto* b : { &layoutButton, &padButton, &rescanButton,
-                             &mainSettingsButton, &tutorialButton })
-            { b->setVisible (false); b->setBounds ({}); }
-            auto bar = area.removeFromTop (48);
-            // v0.37: 耳/配/VCはストリップ列の横(左レール)へ移した
-            mixMonitorToggle.setBounds (bar.removeFromLeft (260)); // 耳への出し方(v0.31)
+            hideComps ({ &mixMonitorToggle, &autoStartToggle,
+                &profileLabel, &profileBox, &profileNameEditor,
+                &profileSaveButton, &profileLoadButton, &profileDeleteButton,
+                &duckToggle, &duckSourceLabel, &duckSourceBox,
+                &duckTargetLabel, &duckTargetBox, &duckThresholdLabel,
+                &duckThresholdSlider, &duckAmountLabel, &duckAmountSlider,
+                &duckSpeedLabel, &duckSpeedSlider, &duckStatusLabel,
+                &syncLabel, &syncModeBox, &syncMasterLabel, &syncMasterBox,
+                &syncStatusLabel });
+        };
+        auto hideFx = [&] // FX+窓へ移っている部品は触らない
+        {
+            for (auto* c : std::initializer_list<juce::Component*> {
+                    &scanButton, &categoryBox, &pluginBox, &addButton,
+                    &editorButton, &bypassButton, &upButton, &downButton,
+                    &removeButton, &statusLabel, &quickAddButton,
+                    &templateButton, &chainList })
+                if (c->getParentComponent() == this) c->setBounds ({});
+        };
+        // デバイス・遅延表記(v0.52 表示メニューでオン/オフ)
+        if (deviceInfoVisible)
+        {
+            infoLabel.setBounds (area.removeFromTop (64));
+            area.removeFromTop (4);
+        }
+        else
+            infoLabel.setBounds ({});
+        {   // 状態行: 左=お知らせ/エラー、右=遅延合計(表記オン時のみ)
+            auto bar = area.removeFromTop (36);
+            if (deviceInfoVisible)
+                latencyLabel.setBounds (bar.removeFromRight (
+                    juce::jmin (540, bar.getWidth() / 2)));
+            else
+                latencyLabel.setBounds ({});
             soloStatusLabel.setBounds (bar);
+            area.removeFromTop (4);
         }
-        area.removeFromTop (4);
-        {
-            // プロファイルの行
-            auto bar = area.removeFromTop (44);
-            profileLabel.setBounds (bar.removeFromLeft (110));
-            profileBox.setBounds (bar.removeFromLeft (170));
-            profileNameEditor.setBounds (bar.removeFromLeft (150));
-            profileSaveButton.setBounds (bar.removeFromLeft (68));
-            profileLoadButton.setBounds (bar.removeFromLeft (68));
-            profileDeleteButton.setBounds (bar.removeFromLeft (68));
-            autoStartToggle.setBounds (bar.removeFromLeft (140));
-            latencyLabel.setBounds (bar);
-        }
-        area.removeFromTop (4);
-        {
-            // ダッキングの行(v0.27.1): 主軸→下げる側・閾値・量・速さ・反応表示
-            auto bar = area.removeFromTop (44);
-            duckToggle.setBounds (bar.removeFromLeft (140));
-            duckSourceLabel.setBounds (bar.removeFromLeft (52));
-            duckSourceBox.setBounds (bar.removeFromLeft (76));
-            duckTargetLabel.setBounds (bar.removeFromLeft (92));
-            duckTargetBox.setBounds (bar.removeFromLeft (76));
-            duckThresholdLabel.setBounds (bar.removeFromLeft (52));
-            duckThresholdSlider.setBounds (bar.removeFromLeft (150));
-            duckAmountLabel.setBounds (bar.removeFromLeft (92));
-            duckAmountSlider.setBounds (bar.removeFromLeft (150));
-            duckSpeedLabel.setBounds (bar.removeFromLeft (52));
-            duckSpeedSlider.setBounds (bar.removeFromLeft (140));
-            duckStatusLabel.setBounds (bar);
-        }
-        area.removeFromTop (4);
-        {
-            // 音声同期の行(v0.32): モード・主軸・今すぐ同期・適用量表示
-            auto bar = area.removeFromTop (44);
-            syncLabel.setBounds (bar.removeFromLeft (96));
-            syncModeBox.setBounds (bar.removeFromLeft (100));
-            syncMasterLabel.setBounds (bar.removeFromLeft (52));
-            syncMasterBox.setBounds (bar.removeFromLeft (76));
-            syncAllButton.setBounds (bar.removeFromLeft (140));
-            syncStatusLabel.setBounds (bar);
-        }
-        // 下部ミニプレイヤー(v0.40): 音声ファイルchがある時だけ一番下に出す
+        // 下部ミニプレイヤー(v0.40): 一番下に固定(モニター移動の影響外)
+        juce::Rectangle<int> playerBar;
         if (miniPlayerShown)
         {
-            auto bar = area.removeFromBottom (74); // v0.50 ボタン類を約2/3に
+            playerBar = area.removeFromBottom (74); // v0.50 ボタン類を約2/3に
             area.removeFromBottom (6);
+        }
+        // モニター画面(v0.52): チャンネル列の上/下へ移動できるドック。
+        // 最小化=タブだけ、×=完全に消す(表示メニューで再表示)。
+        const int monitorH = ! monitorVisible ? 0
+                           : monitorMinimised ? 40 : 224; // タブ40+中身184
+        juce::Rectangle<int> monitorArea;
+        if (monitorH > 0)
+        {
+            if (monitorBelowChannels)
+            {
+                monitorArea = area.removeFromBottom (monitorH);
+                area.removeFromBottom (6);
+            }
+            else
+            {
+                monitorArea = area.removeFromTop (monitorH);
+                area.removeFromTop (6);
+            }
+        }
+        monitorBounds = monitorArea;
+        if (! monitorVisible)
+        {
+            hideComps ({ &monitorHandle, &monitorMinButton,
+                         &monitorCloseButton, &monitorTitleLabel,
+                         &monitorSpectrum });
+            for (auto& b : monitorTabButtons) b.setBounds ({});
+            hideBasic(); hideFx();
+        }
+        else
+        {
+            auto mon = monitorArea;
+            auto tabBar = mon.removeFromTop (40);
+            monitorHandle.setBounds (tabBar.removeFromLeft (150));
+            for (auto& b : monitorTabButtons)
+                b.setBounds (tabBar.removeFromLeft (112).reduced (2, 4));
+            monitorCloseButton.setBounds (tabBar.removeFromRight (44).reduced (2, 4));
+            monitorMinButton.setBounds (tabBar.removeFromRight (44).reduced (2, 4));
+            monitorTitleLabel.setBounds (tabBar.reduced (8, 0));
+            auto content = mon.reduced (10, 6);
+            if (monitorMinimised)
+            {
+                monitorSpectrum.setBounds ({});
+                hideBasic(); hideFx();
+            }
+            else if (monitorMode == 0) // スペアナ(選択中チャンネル)
+            {
+                monitorSpectrum.setBounds (content);
+                hideBasic(); hideFx();
+            }
+            else if (monitorMode == 1) // FX(選択中チャンネルのチェーン)
+            {
+                monitorSpectrum.setBounds ({});
+                hideBasic();
+                if (chainList.getParentComponent() == this)
+                {
+                    auto row = content.removeFromTop (34);
+                    scanButton.setBounds (row.removeFromLeft (120));
+                    categoryBox.setBounds (row.removeFromLeft (130));
+                    removeButton.setBounds (row.removeFromRight (70));
+                    downButton.setBounds (row.removeFromRight (36));
+                    upButton.setBounds (row.removeFromRight (36));
+                    bypassButton.setBounds (row.removeFromRight (60));
+                    editorButton.setBounds (row.removeFromRight (50));
+                    addButton.setBounds (row.removeFromRight (60));
+                    pluginBox.setBounds (row);
+                    auto srow = content.removeFromTop (32);
+                    quickAddButton.setBounds (srow.removeFromRight (150));
+                    templateButton.setBounds (srow.removeFromRight (170));
+                    statusLabel.setBounds (srow);
+                    chainList.setBounds (content);
+                }
+                // FX+窓へ移っている時はpaintで案内を出す
+            }
+            else // 基本設定: プロファイル/ダッキング/音声同期(v0.52格納先)
+            {
+                monitorSpectrum.setBounds ({});
+                hideFx();
+                {
+                    auto bar = content.removeFromTop (40);
+                    mixMonitorToggle.setBounds (bar.removeFromLeft (260));
+                    autoStartToggle.setBounds (bar.removeFromLeft (160));
+                }
+                content.removeFromTop (4);
+                {
+                    auto bar = content.removeFromTop (40);
+                    profileLabel.setBounds (bar.removeFromLeft (110));
+                    profileBox.setBounds (bar.removeFromLeft (190));
+                    profileNameEditor.setBounds (bar.removeFromLeft (170));
+                    profileSaveButton.setBounds (bar.removeFromLeft (68));
+                    profileLoadButton.setBounds (bar.removeFromLeft (68));
+                    profileDeleteButton.setBounds (bar.removeFromLeft (68));
+                }
+                content.removeFromTop (4);
+                {
+                    auto bar = content.removeFromTop (40);
+                    duckToggle.setBounds (bar.removeFromLeft (140));
+                    duckSourceLabel.setBounds (bar.removeFromLeft (52));
+                    duckSourceBox.setBounds (bar.removeFromLeft (76));
+                    duckTargetLabel.setBounds (bar.removeFromLeft (92));
+                    duckTargetBox.setBounds (bar.removeFromLeft (76));
+                    duckThresholdLabel.setBounds (bar.removeFromLeft (52));
+                    duckThresholdSlider.setBounds (bar.removeFromLeft (150));
+                    duckAmountLabel.setBounds (bar.removeFromLeft (92));
+                    duckAmountSlider.setBounds (bar.removeFromLeft (150));
+                    duckSpeedLabel.setBounds (bar.removeFromLeft (52));
+                    duckSpeedSlider.setBounds (bar.removeFromLeft (140));
+                    duckStatusLabel.setBounds (bar);
+                }
+                content.removeFromTop (4);
+                {
+                    // 同期ボタン自体はフェーダーレール下部へ(v0.52)
+                    auto bar = content.removeFromTop (40);
+                    syncLabel.setBounds (bar.removeFromLeft (96));
+                    syncModeBox.setBounds (bar.removeFromLeft (100));
+                    syncMasterLabel.setBounds (bar.removeFromLeft (52));
+                    syncMasterBox.setBounds (bar.removeFromLeft (76));
+                    syncStatusLabel.setBounds (bar);
+                }
+            }
+        }
+        if (miniPlayerShown)
+        {
+            auto bar = playerBar;
             auto seekRow = bar.removeFromTop (32);
             miniPosLabel.setBounds (seekRow.removeFromRight (150));
             miniSeekBar.setBounds (seekRow.reduced (4, 0));
@@ -5796,22 +6108,54 @@ public:
         faderRailBounds = rail.reduced (2);
         {
             auto r = rail.reduced (6, 8);
-            faderLayerLabel.setBounds (r.removeFromTop (52));
+            // 同期ボタンを最下部に確保し、狭い時は見出し/状態表示から
+            // 縮める(v0.52監査: 最小窓高で同期が画面外になるのを防ぐ)
+            syncAllButton.setBounds (r.removeFromBottom (48).reduced (2)); // 「同期」
+            const bool roomy = r.getHeight() >= 300;
+            faderLayerLabel.setBounds (r.removeFromTop (roomy ? 52 : 32));
             r.removeFromTop (6);
+            const int statusH = roomy ? 56 : 0;
+            const int layerBtnH = juce::jlimit (24, 64,
+                (r.getHeight() - statusH - 24) / 3);
             for (auto& b : faderLayerButtons)
             {
-                b.setBounds (r.removeFromTop (64).reduced (2));
+                b.setBounds (r.removeFromTop (layerBtnH).reduced (2));
                 r.removeFromTop (8);
             }
-            faderLayerStatus.setBounds (r.removeFromTop (56));
+            faderLayerStatus.setBounds (statusH > 0
+                ? r.removeFromTop (statusH) : juce::Rectangle<int> {});
         }
         const int stripW = 282;  // 横表示のストリップ幅(固定)
         const int stripH = 140;  // 縦表示のストリップ高さ(下限)
+        const int quickReserve = quickVisible ? (verticalLayout ? 270 : 250) : 0;
         const int stripsW = verticalLayout
-            ? juce::jmin (760, juce::jmax (420, topArea.getWidth() - 270))
-            : juce::jmin (topArea.getWidth() - 250, nCh * stripW + plusSize + 8);
-        auto stripsArea = topArea.removeFromLeft (juce::jmax (300, stripsW));
-        mainQuickBounds = topArea.reduced (4);
+            ? juce::jmin (760, juce::jmax (420, topArea.getWidth() - quickReserve))
+            : juce::jmin (topArea.getWidth() - quickReserve, nCh * stripW + plusSize + 8);
+        juce::Rectangle<int> stripsArea;
+        if (quickVisible && quickOnLeft) // ドック移動(v0.52)
+        {
+            mainQuickBounds = topArea.removeFromLeft (quickReserve).reduced (4);
+            stripsArea = topArea.removeFromLeft (juce::jmax (300, stripsW));
+        }
+        else
+        {
+            stripsArea = topArea.removeFromLeft (juce::jmax (300, stripsW));
+            mainQuickBounds = quickVisible ? topArea.reduced (4)
+                                           : juce::Rectangle<int> {};
+        }
+        if (quickVisible)
+        {
+            auto qHead = mainQuickBounds.withHeight (30);
+            quickCloseButton.setBounds (qHead.removeFromRight (40).reduced (2));
+            quickHandle.setBounds (qHead);
+            quickHandle.toFront (false);
+            quickCloseButton.toFront (false);
+        }
+        else
+        {
+            quickHandle.setBounds ({});
+            quickCloseButton.setBounds ({});
+        }
         // 中身の大きさ: 入り切らない分はスクロールバーで送る。
         // バーの厚み分だけ中身を引いて、反対方向のバーが出ないようにする。
         int contentW, contentH;
@@ -5948,11 +6292,9 @@ public:
             // 他の部品に覆われてドラッグできない状態を防ぐ(v0.30.2)
             ch.streamSlider.toFront (false);
         }
-        // FX+窓へ移す部品は表では隠す
+        // 旧・単体部品は表では隠す。FX部品の配置はモニター/FX+窓側(v0.52)
         for (auto* c : std::initializer_list<juce::Component*> {
-                &scanButton, &categoryBox, &pluginBox, &addButton, &editorButton,
-                &bypassButton, &upButton, &downButton, &removeButton, &statusLabel, &quickAddButton, &templateButton,
-                &chainList, &spectrum, &gainSlider })
+                &spectrum, &gainSlider })
             if (c->getParentComponent() == this)
                 c->setBounds ({});
         // スクロール位置を中身の範囲へ丸める(v0.38.1)。削除・窓拡大・
@@ -5985,6 +6327,21 @@ public:
             ui::drawCard (g, mainQuickBounds.toFloat(),
                           ui::panelSoft.brighter (0.15f), ui::panelSoft,
                           ui::borderSoft);
+        if (monitorVisible && ! monitorBounds.isEmpty()
+            && clip.intersects (monitorBounds)) // モニターのカード枠(v0.52)
+        {
+            ui::drawCard (g, monitorBounds.toFloat(),
+                          ui::panelHi, ui::panel, ui::cyan.withAlpha (0.45f), 1.2f);
+            if (! monitorMinimised && monitorMode == 1
+                && chainList.getParentComponent() != this)
+            {
+                g.setColour (ui::muted);
+                g.setFont (ui::fontBody());
+                g.drawText (juce::String::fromUTF8 (
+                        "FX一覧はFX+窓で表示中です（窓を閉じるとここに戻ります）"),
+                    monitorBounds.withTrimmedTop (40), juce::Justification::centred);
+            }
+        }
         if (clip.intersects (mainQuickBounds))
             paintQuickButtons (g, mainQuickBounds, false);
         if (miniPlayerShown && ! miniSeekBar.getBounds().isEmpty())
@@ -6378,6 +6735,14 @@ private:
         root->setAttribute ("verticalLayout", verticalLayout);
         root->setAttribute ("mixMonitor", mixMonitor.load()); // 耳への出し方(v0.31)
         root->setAttribute ("faderLayer", faderLayer.load()); // v0.35 耳/配/VC
+        // モニター/ドック配置(v0.52)
+        root->setAttribute ("monitorMode", monitorMode);
+        root->setAttribute ("monitorVisible", monitorVisible);
+        root->setAttribute ("monitorMinimised", monitorMinimised);
+        root->setAttribute ("monitorBelowChannels", monitorBelowChannels);
+        root->setAttribute ("quickVisible", quickVisible);
+        root->setAttribute ("quickOnLeft", quickOnLeft);
+        root->setAttribute ("deviceInfoVisible", deviceInfoVisible);
         root->setAttribute ("muteHotkey", muteHotkey);     // ホットキー(v0.36)
         root->setAttribute ("soloHotkey", soloHotkey);
         root->setAttribute ("directHotkey", directHotkey);
@@ -6600,6 +6965,17 @@ private:
         mixMonitor.store (root.getBoolAttribute ("mixMonitor", false));
         mixMonitorToggle.setToggleState (mixMonitor.load(), juce::dontSendNotification);
         faderLayer.store (juce::jlimit (0, 2, root.getIntAttribute ("faderLayer", 1))); // v0.35 旧設定は配信
+        // モニター/ドック配置(v0.52)。旧設定は基本設定・表示あり・上・右が既定
+        monitorMode = juce::jlimit (0, 2, root.getIntAttribute ("monitorMode", 2));
+        monitorVisible = root.getBoolAttribute ("monitorVisible", true);
+        monitorMinimised = root.getBoolAttribute ("monitorMinimised", false);
+        monitorBelowChannels = root.getBoolAttribute ("monitorBelowChannels", false);
+        quickVisible = root.getBoolAttribute ("quickVisible", true);
+        quickOnLeft = root.getBoolAttribute ("quickOnLeft", false);
+        deviceInfoVisible = root.getBoolAttribute ("deviceInfoVisible", true);
+        if (monitorMode == 1 && monitorVisible && ! monitorMinimised
+            && ! (fxWindow != nullptr && fxWindow->isVisible()))
+            attachFxControlsToMonitor();
         muteHotkey   = root.getStringAttribute ("muteHotkey", "M");     // v0.36 旧設定は既定キー
         soloHotkey   = root.getStringAttribute ("soloHotkey", "S");
         directHotkey = root.getStringAttribute ("directHotkey", "D");
@@ -8806,8 +9182,8 @@ private:
                 closeButton.onClick = [this] { owner.togglePlaylistDrawer (false); };
                 closeButton.setWantsKeyboardFocus (false);
                 addAndMakeVisible (closeButton);
-                // A/Bは時刻文字が入るのでアイコン用大文字にしない
-                // (v0.45.1。360px幅では「A 12:34」が切れていた)
+                // A/Bは今は1文字だけなので大きくてよい(v0.52.2。
+                // 時刻はツールチップへ移したため切れる心配はない)
                 for (juce::TextButton* b : std::initializer_list<juce::TextButton*> {
                                  &prevButton, &playButton, &stopButton,
                                  &nextButton,
@@ -8819,6 +9195,8 @@ private:
                                  &aButton, &bButton,
                                  &addButton, &removeButton, &clearButton })
                     b->setWantsKeyboardFocus (false);
+                aButton.setComponentID ("abButton"); // v0.52.2
+                bButton.setComponentID ("abButton");
                 posLabel.setFont (ui::fontBody());
                 addAndMakeVisible (posLabel);
                 statusLabel.setFont (ui::fontSmall());
@@ -10719,9 +11097,22 @@ private:
             fxWindow->setName (juce::String::fromUTF8 ("FX+ ")
                                + channels[(size_t) c].nameEditor.getText()
                                + versionSuffix());
+            // モニターFXタブへ移っていた部品を窓へ戻す(v0.52)
+            if (auto* content = fxWindow->getContentComponent();
+                content != nullptr && chainList.getParentComponent() != content)
+            {
+                for (auto* comp : std::initializer_list<juce::Component*> {
+                        &scanButton, &categoryBox, &pluginBox, &addButton,
+                        &editorButton, &bypassButton, &upButton, &downButton,
+                        &removeButton, &statusLabel, &quickAddButton,
+                        &templateButton, &chainList, &spectrum })
+                    content->addAndMakeVisible (comp);
+                content->resized();
+            }
             chainList.updateContent();
             fxWindow->setVisible (true);
             fxWindow->toFront (true);
+            repaint(); // モニター側は「FX+窓で表示中」案内へ
             return;
         }
         struct FxContent : public juce::Component
@@ -10765,20 +11156,33 @@ private:
         };
         struct FxWindow : public juce::DocumentWindow
         {
+            MainComponent& owner;
             explicit FxWindow (MainComponent& o)
                 : DocumentWindow (juce::String::fromUTF8 ("FX+ ")
                                       + o.channels[(size_t) o.fxChannel].nameEditor.getText()
                                       + MainComponent::versionSuffix(),
-                                  ui::bg, DocumentWindow::closeButton)
+                                  ui::bg, DocumentWindow::closeButton),
+                  owner (o)
             {
                 setUsingNativeTitleBar (true);
                 setContentOwned (new FxContent (o), true);
                 centreWithSize (getWidth(), getHeight());
                 setVisible (true);
             }
-            void closeButtonPressed() override { setVisible (false); }
+            void closeButtonPressed() override
+            {
+                setVisible (false);
+                // モニターがFXタブなら部品をそちらへ戻す(v0.52)
+                if (owner.monitorVisible && ! owner.monitorMinimised
+                    && owner.monitorMode == 1)
+                {
+                    owner.attachFxControlsToMonitor();
+                    owner.resized(); owner.repaint();
+                }
+            }
         };
         fxWindow = std::make_unique<FxWindow> (*this);
+        repaint(); // モニター側の案内表示を合わせる(v0.52)
     }
 
     // ===== クイックボタン / PAD窓 =====
@@ -10885,14 +11289,7 @@ private:
     void paintQuickButtons (juce::Graphics& g, juce::Rectangle<int> bounds, bool pad)
     {
         if (bounds.isEmpty()) return;
-        if (! pad)
-        {
-            g.setColour (ui::text);
-            g.setFont (ui::fontHeading());
-            g.drawText (juce::String::fromUTF8 ("クイックボタン"),
-                        bounds.withHeight (28).withTrimmedLeft (10),
-                        juce::Justification::centredLeft);
-        }
+        // 表の見出しはドックの掴み所(quickHandle)が描く(v0.52)
         const auto grid = quickGridBounds (bounds, pad);
         if (pad) // 空きマスを薄く描いて縦横のマス目が見えるようにする
         {
@@ -11995,7 +12392,30 @@ private:
     std::atomic<int> feedForBus[3] { -1, -1, -1 }; // 共用先バス(音声スレッドが読む)
     float lastBusGain[3] = { 1.0f, 1.0f, 1.0f }; // 音声スレッド専用
     juce::TextButton tutorialButton { juce::String::fromUTF8 ("使い方") };
-    juce::MenuBarComponent menuBar { this }; // v0.35
+    // ===== モニター画面/ドック(v0.52) =====
+    // 上部エリアは切り替え式モニター: 0=スペアナ 1=FX 2=基本設定。
+    // 項目が増えたらタブを足す形。最小化(タブだけ残す)と×(完全に
+    // 消す→表示メニューのチェックで再表示)ができる。モニターは
+    // チャンネル列の上/下へ、クイックボタンは左/右へドラッグ移動。
+    int monitorMode = 2;          // 既定は基本設定(従来の上部と同じ中身)
+    bool monitorVisible = true;
+    bool monitorMinimised = false;
+    bool monitorBelowChannels = false;
+    bool quickVisible = true;
+    bool quickOnLeft = false;
+    bool deviceInfoVisible = true; // デバイス・遅延表記(v0.52 表示メニュー)
+    std::array<juce::TextButton, 3> monitorTabButtons {
+        juce::TextButton { juce::String::fromUTF8 ("スペアナ") },
+        juce::TextButton { juce::String::fromUTF8 ("FX") },
+        juce::TextButton { juce::String::fromUTF8 ("基本設定") } };
+    juce::TextButton monitorMinButton { "-" };
+    juce::TextButton monitorCloseButton { juce::String::fromUTF8 ("✕") };
+    DockHandle monitorHandle;
+    juce::Label monitorTitleLabel; // スペアナ/FXの対象ch表示
+    SpectrumComponent monitorSpectrum; // FX+窓用spectrumとは別(奪い合わない)
+    DockHandle quickHandle;
+    juce::TextButton quickCloseButton { juce::String::fromUTF8 ("✕") };
+    juce::Rectangle<int> monitorBounds; // 描画用(カード枠)
     // フェーダーレイヤー(v0.35): デジミキ式。0=耳 1=配(配信) 2=VC。
     // 表フェーダーは選択中バスの送り量を表示・操作し、各バスの値は
     // それぞれ保存される(切替で前の値が並ぶ)。既定は従来通り配信。
@@ -12087,7 +12507,7 @@ private:
     // 音声同期(v0.32): 0=OFF 1=手動 2=自動。主軸へ各chを寄せる
     juce::Label syncLabel, syncMasterLabel, syncStatusLabel;
     juce::ComboBox syncModeBox, syncMasterBox;
-    juce::TextButton syncAllButton { juce::String::fromUTF8 ("今すぐ同期") };
+    juce::TextButton syncAllButton { juce::String::fromUTF8 ("同期") }; // v0.52 レール下部へ
     std::atomic<int> syncMode { 0 }, syncMaster { 0 };
     std::array<std::unique_ptr<juce::DocumentWindow>, maxChannels> settingsWindows;
     juce::String currentProfileName;
@@ -12315,7 +12735,9 @@ private:
             : DocumentWindow (name, ui::bg, DocumentWindow::allButtons)
         {
             setUsingNativeTitleBar (true);
-            setContentOwned (new MainComponent(), true);
+            auto* comp = new MainComponent();
+            setContentOwned (comp, true);
+            setMenuBar (comp->menuModel(), 36); // ウィンドウのメニューバー(v0.52)
             setResizable (true, false);
             setResizeLimits (1100, 680, 100000, 100000); // v0.35 // 部品が消えるほど縮めない(v0.30)
             centreWithSize (getWidth(), getHeight());
