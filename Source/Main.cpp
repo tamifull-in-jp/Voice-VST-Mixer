@@ -16,7 +16,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.49.0";
+static constexpr const char* kAppVersion = "0.50.0";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -149,6 +149,12 @@ public:
         if (button.getComponentID() == "icon")
             return juce::FontOptions (juce::jlimit (22.0f, 30.0f,
                                                     buttonHeight * 0.62f),
+                                      juce::Font::bold);
+        // 表下部プレイヤー(v0.50): ボタン自体を約2/3にしたので
+        // A/B等の文字も比例して小さくする。
+        if (button.getComponentID() == "miniIcon")
+            return juce::FontOptions (juce::jlimit (13.0f, 17.0f,
+                                                    buttonHeight * 0.44f),
                                       juce::Font::bold);
         return juce::FontOptions (juce::jlimit (15.0f, 18.0f, buttonHeight * 0.42f),
                                   juce::Font::bold);
@@ -2032,6 +2038,51 @@ private:
     Kind kind;
 };
 
+// プレイリストボタン(v0.50): CDアイコンだけだと初見で分かりにくい
+// 可能性があるため、図形描画のCD+「プレイリスト」文字を併記する。
+// 絵文字は環境で欠けることがあるので使わない(v0.42の教訓)。
+class PlaylistOpenButton : public juce::TextButton
+{
+public:
+    PlaylistOpenButton() : juce::TextButton (juce::String::fromUTF8 ("プレイリスト")) {}
+    void paintButton (juce::Graphics& g, bool highlighted, bool down) override
+    {
+        auto& lf = getLookAndFeel();
+        lf.drawButtonBackground (g, *this,
+            findColour (getToggleState() ? buttonOnColourId : buttonColourId),
+            highlighted, down);
+        auto area = getLocalBounds().toFloat();
+        const float cy = area.getCentreY();
+        const float r = juce::jmin (15.0f, area.getHeight() * 0.36f);
+        const float cx = area.getX() + 10.0f + r;
+        // CD盤面: 銀色の円+シアンの反射+中心穴
+        juce::ColourGradient disc (juce::Colour (0xffe8f4ff), cx - r, cy - r,
+                                   juce::Colour (0xff8fb6d9), cx + r, cy + r, false);
+        g.setGradientFill (disc);
+        g.fillEllipse (cx - r, cy - r, r * 2.0f, r * 2.0f);
+        g.setColour (ui::cyan.withAlpha (0.55f));
+        g.drawEllipse (cx - r * 0.72f, cy - r * 0.72f, r * 1.44f, r * 1.44f, 2.0f);
+        g.setColour (ui::violet.withAlpha (0.45f));
+        juce::Path shine;
+        shine.addPieSegment (cx - r, cy - r, r * 2.0f, r * 2.0f,
+                             -0.5f, 0.55f, 0.38f);
+        g.fillPath (shine);
+        g.setColour (ui::button);
+        g.fillEllipse (cx - r * 0.24f, cy - r * 0.24f, r * 0.48f, r * 0.48f);
+        g.setColour (juce::Colours::white.withAlpha (0.85f));
+        g.drawEllipse (cx - r, cy - r, r * 2.0f, r * 2.0f, 1.2f);
+        // 文字は少し大きく(v0.50 たみ指定)
+        g.setColour (isEnabled() ? juce::Colours::white
+                                 : juce::Colours::white.withAlpha (0.4f));
+        g.setFont (juce::FontOptions (19.0f, juce::Font::bold));
+        g.drawText (getButtonText(),
+                    juce::Rectangle<float> (cx + r + 7.0f, area.getY(),
+                                            area.getRight() - (cx + r + 7.0f) - 6.0f,
+                                            area.getHeight()),
+                    juce::Justification::centredLeft);
+    }
+};
+
 class MainComponent : public juce::AudioAppComponent,
                       public juce::FileDragAndDropTarget, // v0.40 曲D&D
                       private juce::Timer,
@@ -2669,7 +2720,7 @@ public:
         loadPluginCache();
 
         // 下部ミニプレイヤー(v0.40)
-        miniTitleLabel.setFont (ui::fontBodyBold());
+        miniTitleLabel.setFont (ui::fontTitle()); // v0.50 タイトル少し拡大
         miniTitleLabel.setJustificationType (juce::Justification::centredLeft);
         miniPosLabel.setFont (ui::fontBody());
         miniPosLabel.setJustificationType (juce::Justification::centred);
@@ -2699,7 +2750,8 @@ public:
                          &miniPrevButton, &miniPlayButton, &miniStopButton,
                          &miniNextButton, &miniAButton, &miniBButton,
                          &miniShuffleButton, &miniRepeatButton })
-        { b->setComponentID ("icon"); b->setWantsKeyboardFocus (false); }
+        { b->setComponentID ("miniIcon"); b->setWantsKeyboardFocus (false); }
+        miniOpenButton.setTooltip (juce::String::fromUTF8 ("プレイリストを開く／閉じる"));
         miniAButton.setTooltip (juce::String::fromUTF8 ("A点を設定（もう一度押すと解除）"));
         miniBButton.setTooltip (juce::String::fromUTF8 ("B点を設定（もう一度押すと解除）"));
         miniShuffleButton.setTooltip (juce::String::fromUTF8 ("シャッフル"));
@@ -5680,21 +5732,23 @@ public:
         // 下部ミニプレイヤー(v0.40): 音声ファイルchがある時だけ一番下に出す
         if (miniPlayerShown)
         {
-            auto bar = area.removeFromBottom (96); // 再生バー+操作の2段(v0.41)
+            auto bar = area.removeFromBottom (74); // v0.50 ボタン類を約2/3に
             area.removeFromBottom (6);
-            auto seekRow = bar.removeFromTop (34);
+            auto seekRow = bar.removeFromTop (32);
             miniPosLabel.setBounds (seekRow.removeFromRight (150));
             miniSeekBar.setBounds (seekRow.reduced (4, 0));
             auto ctrl = bar;
-            miniOpenButton.setBounds (ctrl.removeFromRight (150).reduced (3));
-            miniRepeatButton.setBounds (ctrl.removeFromRight (62).reduced (3));
-            miniShuffleButton.setBounds (ctrl.removeFromRight (62).reduced (3));
-            miniBButton.setBounds (ctrl.removeFromRight (56).reduced (3));
-            miniAButton.setBounds (ctrl.removeFromRight (56).reduced (3));
-            miniNextButton.setBounds (ctrl.removeFromRight (62).reduced (3));
-            miniStopButton.setBounds (ctrl.removeFromRight (62).reduced (3));
-            miniPlayButton.setBounds (ctrl.removeFromRight (72).reduced (3));
-            miniPrevButton.setBounds (ctrl.removeFromRight (62).reduced (3));
+            // 操作ボタンは幅・高さとも約2/3(v0.50)。プレイリストだけは
+            // CD+文字を大きく読めるよう幅を確保する。
+            miniOpenButton.setBounds (ctrl.removeFromRight (188).reduced (3));
+            miniRepeatButton.setBounds (ctrl.removeFromRight (42).reduced (3));
+            miniShuffleButton.setBounds (ctrl.removeFromRight (42).reduced (3));
+            miniBButton.setBounds (ctrl.removeFromRight (38).reduced (3));
+            miniAButton.setBounds (ctrl.removeFromRight (38).reduced (3));
+            miniNextButton.setBounds (ctrl.removeFromRight (42).reduced (3));
+            miniStopButton.setBounds (ctrl.removeFromRight (42).reduced (3));
+            miniPlayButton.setBounds (ctrl.removeFromRight (48).reduced (3));
+            miniPrevButton.setBounds (ctrl.removeFromRight (42).reduced (3));
             miniTitleLabel.setBounds (ctrl.reduced (8, 0));
         }
         // ストリップ(v0.29 OBS式): 横表示=縦ストリップ並列(縦フェーダー+
@@ -6308,6 +6362,9 @@ private:
             root->setAttribute ("autoStart", isAutoStartRegistered()); // 表示でなく実際の登録状態
         if (! forProfile)
             root->setAttribute ("tutorialSeen", tutorialSeen); // 初回案内(v0.34)
+        if (! forProfile)
+            root->setAttribute ("playlistDeleteConfirmSkip",
+                                playlistDeleteConfirmSkip); // v0.50
         for (int b = 0; b < 3; ++b) // 出力分け(v0.34)
         {
             auto* bel = root->createNewChildElement ("outputBus");
@@ -6559,6 +6616,9 @@ private:
         }
         if (! fromProfile)
             tutorialSeen = root.getBoolAttribute ("tutorialSeen", false);
+        if (! fromProfile)
+            playlistDeleteConfirmSkip = root.getBoolAttribute (
+                "playlistDeleteConfirmSkip", false); // v0.50 旧設定は確認あり
         // 出力分け(v0.34)。旧設定は耳=メイン、配信/VC=未割当が既定。
         // 実際のデバイス適用は読込の最後にまとめて行う。
         for (int b = 0; b < 3; ++b)
@@ -7353,8 +7413,15 @@ private:
         }
         // 文字入力中はホットキーを効かせない
         if (auto* focused = juce::Component::getCurrentlyFocusedComponent())
+        {
             if (dynamic_cast<juce::TextEditor*> (focused) != nullptr)
                 return false;
+            // プレイリスト一覧のDeleteは曲削除(v0.50)。Deleteを
+            // ホットキーに割り当てていても一覧操作中はこちらを優先。
+            if (focused->getComponentID() == "playlistList"
+                && key == juce::KeyPress::deleteKey)
+                return false;
+        }
         // キーオートリピートでトグルが連打されないよう、押下中の
         // キーの再送は無視する(v0.36.1。離したことはタイマーと
         // keyStateChanged が拾って一覧から外す)
@@ -8642,7 +8709,48 @@ private:
                          private juce::Timer
         {
             MainComponent& owner;
-            juce::ListBox list;
+            // 一覧(v0.50): Deleteキーとドラッグ挿入位置の線を担当。
+            // 選択・スクロールはListBox標準(Ctrl/Shift複数選択)。
+            struct PlaylistListBox : public juce::ListBox
+            {
+                std::function<void()> onDeleteKey;
+                int dragInsertRow = -1; // ドラッグ中の挿入位置(-1=なし)
+                PlaylistListBox()
+                {
+                    setComponentID ("playlistList");
+                    setMultipleSelectionEnabled (true);
+                    setWantsKeyboardFocus (true);
+                }
+                bool keyPressed (const juce::KeyPress& key) override
+                {
+                    if (key == juce::KeyPress::deleteKey && onDeleteKey)
+                    { onDeleteKey(); return true; }
+                    return juce::ListBox::keyPressed (key);
+                }
+                void paintOverChildren (juce::Graphics& g) override
+                {
+                    if (dragInsertRow < 0) return;
+                    int y = 2;
+                    const int numRows = getListBoxModel() != nullptr ? getListBoxModel()->getNumRows() : 0;
+                    if (numRows > 0)
+                        y = dragInsertRow < numRows
+                            ? getRowPosition (dragInsertRow, true).getY()
+                            : getRowPosition (numRows - 1, true).getBottom();
+                    g.setColour (ui::cyan);
+                    g.fillRect (4, y - 2, getWidth() - 8, 4);
+                    juce::Path tri;
+                    tri.startNewSubPath (4.0f, (float) y - 7.0f);
+                    tri.lineTo (14.0f, (float) y);
+                    tri.lineTo (4.0f, (float) y + 7.0f);
+                    tri.closeSubPath();
+                    g.fillPath (tri);
+                }
+            };
+            PlaylistListBox list;
+            std::vector<int> dragRows;       // ドラッグ中の曲(複数可)
+            juce::Point<int> dragStartPos;
+            bool draggingRows = false;
+            bool deleteConfirmOpen = false;  // 確認ポップアップ二重防止
             juce::Label titleLabel, posLabel, statusLabel, hintLabel;
             juce::TextButton addButton { juce::String::fromUTF8 ("＋曲") };
             juce::TextButton removeButton { juce::String::fromUTF8 ("削除") };
@@ -8662,7 +8770,7 @@ private:
             juce::Label speedLabel, gainLabel, pitchLabel;
             explicit Content (MainComponent& o) : owner (o)
             {
-                titleLabel.setFont (ui::fontHeading());
+                titleLabel.setFont (ui::fontTitle()); // v0.50 タイトル少し拡大
                 addAndMakeVisible (titleLabel);
                 closeButton.onClick = [this] { owner.togglePlaylistDrawer (false); };
                 closeButton.setWantsKeyboardFocus (false);
@@ -8686,11 +8794,15 @@ private:
                 addAndMakeVisible (statusLabel);
                 hintLabel.setFont (ui::fontBody()); // v0.45 説明は大きく簡潔に
                 hintLabel.setText (juce::String::fromUTF8 (
-                    "流すには⚙設定でaudio typeを「音声ファイル」に。曲はD&Dでも追加可。"),
+                    "Ctrl/Shiftで複数選択、ドラッグで並び替え、Deleteで削除。曲はD&Dでも追加可。"),
                     juce::dontSendNotification);
                 addAndMakeVisible (hintLabel);
                 list.setModel (this);
                 list.setRowHeight (34);
+                list.onDeleteKey = [this] { requestDeleteSelected (true); };
+                list.addMouseListener (this, true); // ドラッグ並び替え(v0.50)
+                list.setTooltip (juce::String::fromUTF8 (
+                    "Ctrl/Shiftクリックで複数選択。ドラッグで順番変更。Deleteキーで削除"));
                 addAndMakeVisible (list);
                 addButton.onClick = [this]
                 {
@@ -8713,26 +8825,9 @@ private:
                         });
                 };
                 addAndMakeVisible (addButton);
-                removeButton.onClick = [this]
-                {
-                    const int row = list.getSelectedRow();
-                    if (row < 0 || row >= (int) owner.playlist.size()) return;
-                    const bool wasCurrent = row == owner.playlistIndex;
-                    owner.playlist.erase (owner.playlist.begin() + row);
-                    if (row < owner.playlistIndex) --owner.playlistIndex;
-                    if (wasCurrent)
-                    {
-                        owner.playerStop();
-                        owner.playlistIndex = -1;
-                        // 次の曲が読めない/無い時は消した曲を残さない(v0.39.1)
-                        if (owner.playlist.empty()
-                            || ! owner.playerLoadIndex (
-                                   juce::jmin (row, (int) owner.playlist.size() - 1),
-                                   false))
-                            owner.playerClearLoaded();
-                    }
-                    refresh();
-                };
+                removeButton.onClick = [this] { requestDeleteSelected (false); };
+                removeButton.setTooltip (juce::String::fromUTF8 (
+                    "選択した曲を削除（複数選択可）"));
                 addAndMakeVisible (removeButton);
                 clearButton.onClick = [this]
                 {
@@ -8879,6 +8974,201 @@ private:
             }
             void listBoxItemDoubleClicked (int row, const juce::MouseEvent&) override
             { owner.playerLoadIndex (row, true); refresh(); }
+            // ===== 曲の複数選択・削除・並び替え(v0.50) =====
+            std::vector<int> selectedRows() const
+            {
+                std::vector<int> rows;
+                const auto sel = list.getSelectedRows();
+                for (int i = 0; i < (int) owner.playlist.size(); ++i)
+                    if (sel.contains (i)) rows.push_back (i);
+                return rows;
+            }
+            void deleteRows (std::vector<int> rows)
+            {
+                std::sort (rows.begin(), rows.end());
+                rows.erase (std::unique (rows.begin(), rows.end()), rows.end());
+                rows.erase (std::remove_if (rows.begin(), rows.end(),
+                    [this] (int r) { return r < 0 || r >= (int) owner.playlist.size(); }),
+                    rows.end());
+                if (rows.empty()) return;
+                const int firstRemoved = rows.front();
+                const bool wasCurrent =
+                    std::find (rows.begin(), rows.end(), owner.playlistIndex)
+                        != rows.end();
+                // 残る曲の元の位置を覚え、再生中の曲の新しい位置を引く
+                std::vector<juce::File> kept;
+                int newIndex = -1;
+                for (int i = 0; i < (int) owner.playlist.size(); ++i)
+                {
+                    if (std::find (rows.begin(), rows.end(), i) != rows.end())
+                        continue;
+                    if (i == owner.playlistIndex) newIndex = (int) kept.size();
+                    kept.push_back (owner.playlist[(size_t) i]);
+                }
+                owner.playlist = std::move (kept);
+                if (wasCurrent)
+                {
+                    owner.playerStop();
+                    owner.playlistIndex = -1;
+                    // 次の曲が読めない/無い時は消した曲を残さない(v0.39.1)
+                    if (owner.playlist.empty()
+                        || ! owner.playerLoadIndex (
+                               juce::jmin (firstRemoved,
+                                           (int) owner.playlist.size() - 1),
+                               false))
+                    {
+                        owner.playlistIndex = -1;
+                        owner.playerClearLoaded();
+                    }
+                }
+                else
+                    owner.playlistIndex = newIndex;
+                refresh();
+                if (! owner.playlist.empty())
+                    list.selectRow (juce::jlimit (0,
+                        (int) owner.playlist.size() - 1, firstRemoved));
+                list.grabKeyboardFocus();
+            }
+            // confirm=trueはDeleteキー経由。はい/いいえ+「次回から
+            // 表示しない」チェック付きポップアップを出す(v0.50)。
+            // 削除ボタン経由は従来通り即削除。
+            void requestDeleteSelected (bool confirm)
+            {
+                const auto rows = selectedRows();
+                if (rows.empty() || deleteConfirmOpen) return;
+                if (! confirm || owner.playlistDeleteConfirmSkip)
+                { deleteRows (rows); return; }
+                deleteConfirmOpen = true;
+                juce::String message = juce::String::fromUTF8 ("選択した")
+                    + juce::String ((int) rows.size())
+                    + juce::String::fromUTF8 ("曲をプレイリストから削除しますか？\n");
+                const int shown = juce::jmin (3, (int) rows.size());
+                for (int i = 0; i < shown; ++i)
+                    message += juce::String::fromUTF8 ("・") + owner.playlist[(size_t) rows[(size_t) i]]
+                                           .getFileName() + "\n";
+                if ((int) rows.size() > shown)
+                    message += juce::String::fromUTF8 ("ほか")
+                             + juce::String ((int) rows.size() - shown)
+                             + juce::String::fromUTF8 ("曲\n");
+                message += juce::String::fromUTF8 (
+                    "（曲ファイル自体は消えません）");
+                auto* alert = new juce::AlertWindow (
+                    juce::String::fromUTF8 ("曲を削除"),
+                    message, juce::AlertWindow::QuestionIcon);
+                auto* skipToggle = new juce::ToggleButton (
+                    juce::String::fromUTF8 ("次回から表示しない"));
+                skipToggle->setSize (260, 34);
+                alert->addCustomComponent (skipToggle);
+                alert->addButton (juce::String::fromUTF8 ("はい"), 1);
+                alert->addButton (juce::String::fromUTF8 ("いいえ"), 0);
+                alert->enterModalState (true,
+                    juce::ModalCallbackFunction::create (
+                        [this, alert, skipToggle, rows] (int result)
+                        {
+                            const bool skip = skipToggle->getToggleState();
+                            delete skipToggle;
+                            delete alert;
+                            deleteConfirmOpen = false;
+                            if (skip && ! owner.playlistDeleteConfirmSkip)
+                            {
+                                owner.playlistDeleteConfirmSkip = true;
+                                owner.saveAutosaveNow(); // 設定保存(v0.50)
+                            }
+                            if (result == 1) deleteRows (rows);
+                            else list.grabKeyboardFocus();
+                        }), false);
+            }
+            void reorderRows (const std::vector<int>& rows, int insertBefore)
+            {
+                if (rows.empty()) return;
+                const int n = (int) owner.playlist.size();
+                insertBefore = juce::jlimit (0, n, insertBefore);
+                // 元の位置の並びを作り替えてから曲と再生位置を引く
+                std::vector<int> order, moved;
+                for (int i = 0; i < n; ++i)
+                    if (std::find (rows.begin(), rows.end(), i) == rows.end())
+                        order.push_back (i);
+                for (int r : rows)
+                    if (r >= 0 && r < n) moved.push_back (r);
+                if (moved.empty()) return;
+                int at = insertBefore;
+                for (int r : moved) if (r < insertBefore) --at;
+                at = juce::jlimit (0, (int) order.size(), at);
+                order.insert (order.begin() + at, moved.begin(), moved.end());
+                std::vector<juce::File> reordered;
+                int newIndex = -1;
+                for (int i = 0; i < n; ++i)
+                {
+                    if (order[(size_t) i] == owner.playlistIndex) newIndex = i;
+                    reordered.push_back (owner.playlist[(size_t) order[(size_t) i]]);
+                }
+                owner.playlist = std::move (reordered);
+                owner.playlistIndex = newIndex; // 再生中の曲はそのまま追随
+                refresh();
+                juce::SparseSet<int> sel;
+                sel.addRange (juce::Range<int> (at, at + (int) moved.size()));
+                list.setSelectedRows (sel, juce::dontSendNotification);
+                list.scrollToEnsureRowIsOnscreen (at);
+                list.grabKeyboardFocus();
+            }
+            // ドラッグ並び替え: 選択中の曲(複数可)を掴んで上下へ。
+            // Ctrl/Shiftクリックは複数選択操作なのでドラッグにしない。
+            void mouseDown (const juce::MouseEvent& e) override
+            {
+                dragRows.clear(); draggingRows = false;
+                list.dragInsertRow = -1;
+                if (! e.mods.isLeftButtonDown()
+                    || e.mods.isCtrlDown() || e.mods.isShiftDown()
+                    || e.mods.isCommandDown())
+                    return;
+                if (e.eventComponent != &list
+                    && ! list.isParentOf (e.eventComponent))
+                    return;
+                const auto pos = list.getLocalPoint (e.eventComponent,
+                                                     e.getPosition());
+                if (pos.x >= list.getWidth() - 18) return; // スクロールバー操作
+                const int row = list.getRowContainingPosition (pos.x, pos.y);
+                list.grabKeyboardFocus(); // Deleteキーを効かせる
+                if (row < 0 || row >= (int) owner.playlist.size()) return;
+                const auto sel = selectedRows();
+                dragRows = std::find (sel.begin(), sel.end(), row) != sel.end()
+                    ? sel : std::vector<int> { row };
+                dragStartPos = pos;
+            }
+            void mouseDrag (const juce::MouseEvent& e) override
+            {
+                if (dragRows.empty()) return;
+                const auto pos = list.getLocalPoint (e.eventComponent,
+                                                     e.getPosition());
+                if (! draggingRows
+                    && pos.getDistanceFrom (dragStartPos) < 6)
+                    return; // クリック/ダブルクリックと区別する
+                draggingRows = true;
+                const int n = (int) owner.playlist.size();
+                const int idx = list.getInsertionIndexForPosition (pos.x, pos.y);
+                const int insert = juce::jlimit (0, n,
+                    idx >= 0 ? idx : (pos.y < 0 ? 0 : n));
+                list.dragInsertRow = insert;
+                if (pos.y < 24 && insert > 0)
+                    list.scrollToEnsureRowIsOnscreen (insert - 1);
+                else if (pos.y > list.getHeight() - 24 && insert < n)
+                    list.scrollToEnsureRowIsOnscreen (insert);
+                list.repaint();
+            }
+            bool keyPressed (const juce::KeyPress& key) override
+            {
+                if (key == juce::KeyPress::deleteKey)
+                { requestDeleteSelected (true); return true; }
+                return juce::Component::keyPressed (key);
+            }
+            void mouseUp (const juce::MouseEvent&) override
+            {
+                if (draggingRows && list.dragInsertRow >= 0)
+                    reorderRows (dragRows, list.dragInsertRow);
+                dragRows.clear(); draggingRows = false;
+                list.dragInsertRow = -1;
+                list.repaint();
+            }
             void refresh()
             {
                 list.updateContent();
@@ -11213,7 +11503,7 @@ private:
                 juce::String title = playerLoadedName.isNotEmpty()
                     ? playerLoadedName
                     : juce::String::fromUTF8 ("（曲が選ばれていません。ここへ曲をドラッグ＆ドロップでも追加できます）");
-                const int widthChars = juce::jmax (10, miniTitleLabel.getWidth() / 17);
+                const int widthChars = juce::jmax (10, miniTitleLabel.getWidth() / 20); // v0.50 拡大分
                 if ((int) title.length() > widthChars)
                 {
                     const auto padded = title + "   ///   ";
@@ -11813,6 +12103,7 @@ private:
     juce::AudioFormatManager playerFormats;
     std::vector<juce::File> playlist; // UIスレッド専用
     int playlistIndex = -1;           // UIスレッド専用
+    bool playlistDeleteConfirmSkip = false; // Delete確認を次回から出さない(v0.50)
     juce::CriticalSection playerLock; // バッファ差し替え vs 音声スレッド
     juce::AudioBuffer<float> playerBuffer;
     double playerFileRate = 48000.0;
@@ -11903,7 +12194,7 @@ private:
     juce::TextButton miniAButton { "A" }, miniBButton { "B" };
     PlayerIconButton miniShuffleButton { PlayerIconButton::Kind::shuffle };
     PlayerIconButton miniRepeatButton { PlayerIconButton::Kind::repeat };
-    juce::TextButton miniOpenButton { juce::String::fromUTF8 ("プレイリスト") };
+    PlaylistOpenButton miniOpenButton; // v0.50 CD+文字
     SeekBar miniSeekBar; // 表下部の再生バー(v0.41)
     bool miniPlayerShown = false;
     int miniMarqueeTick = 0;
