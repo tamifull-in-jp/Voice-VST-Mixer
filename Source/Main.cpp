@@ -16,7 +16,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.54.0";
+static constexpr const char* kAppVersion = "0.55.0";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -52,6 +52,7 @@ namespace ui
     // 同じ段は同じ大きさにする(部品ごとに勝手な大きさにしない)。
     inline juce::FontOptions fontTitle()     { return { 20.0f, juce::Font::bold }; }
     inline juce::FontOptions fontDevice()    { return { 22.0f, juce::Font::bold }; } // v0.41 デバイス名は一番大きく
+    inline juce::FontOptions fontChannelName() { return { 26.0f, juce::Font::bold }; } // v0.55 名前欄は一番大きく(たみ指定)
     inline juce::FontOptions fontHeading()   { return { 18.0f, juce::Font::bold }; }
     inline juce::FontOptions fontBody()      { return juce::FontOptions (17.0f); }
     inline juce::FontOptions fontBodyBold()  { return { 17.0f, juce::Font::bold }; }
@@ -158,6 +159,12 @@ public:
         if (button.getComponentID() == "abButton")
             return juce::FontOptions (juce::jlimit (24.0f, 36.0f,
                                                     buttonHeight * 0.86f),
+                                      juce::Font::bold);
+        // FX+(v0.55): 3文字あるため幅基準で縮め、"F..."と
+        // 省略表示にならないようにする(高さ基準だと切れていた)。
+        if (button.getComponentID() == "stripFx")
+            return juce::FontOptions (juce::jlimit (15.0f, 20.0f,
+                                                    button.getWidth() * 0.36f),
                                       juce::Font::bold);
         // ストリップのアイコンボタン(v0.54): 細い列でも読める大きさ
         if (button.getComponentID() == "stripIcon")
@@ -1988,6 +1995,10 @@ inline void styleSingleLineEditor (juce::TextEditor& e, juce::FontOptions font)
     e.setScrollbarsShown (false);
     e.setJustification (juce::Justification::centredLeft);
     e.setFont (font);
+    // setFontは新規入力分だけに効くため、既に入っている文字
+    // (初期名「声マイク」等)にも適用する(v0.55。これが無いと
+    // 名前欄だけ既定の小さい文字のままだった)。
+    e.applyFontToAllText (font);
     e.setIndents (8, 0);
 }
 
@@ -2660,7 +2671,7 @@ public:
             ch.nameEditor.setText (c == 0 ? juce::String::fromUTF8 ("声マイク")
                                    : c == 1 ? juce::String::fromUTF8 ("楽器")
                                             : "ch" + juce::String (c + 1), false);
-            styleSingleLineEditor (ch.nameEditor, ui::fontDevice()); // v0.54 大きく
+            styleSingleLineEditor (ch.nameEditor, ui::fontChannelName()); // v0.55 一番大きく
             ch.nameEditor.setJustification (juce::Justification::centred); // 中央揃え(v0.54)
             ch.nameEditor.onTextChange = [this, c] { selectChannel (c); };
             addAndMakeVisible (ch.nameEditor);
@@ -2861,10 +2872,10 @@ public:
             addAndMakeVisible (ch.syncNowButton);
             ch.muteButton.setComponentID ("stripIcon");
             ch.soloButton.setComponentID ("stripIcon");
-            ch.fxButton.setComponentID ("stripIcon");
+            ch.fxButton.setComponentID ("stripFx"); // v0.55 幅基準フォント
             ch.removeButton.setComponentID ("stripIcon");
             ch.muteButton.setTooltip (juce::String::fromUTF8 ("M: ミュート"));
-            ch.soloButton.setTooltip (juce::String::fromUTF8 ("S: SOLO（このチャンネルだけ聞く）"));
+            ch.soloButton.setTooltip (juce::String::fromUTF8 ("S: SOLO（このチャンネルだけ聞く。音量は耳フェーダーに追従）"));
             ch.fxButton.setTooltip (juce::String::fromUTF8 ("FX+: エフェクト一覧を開く"));
             ch.muteButton.setClickingTogglesState (true);
             ch.soloButton.setClickingTogglesState (true);
@@ -4412,7 +4423,7 @@ public:
             return;
         }
         juce::String text = juce::String::fromUTF8 ("SOLO中：") + who.joinIntoString ("+")
-            + juce::String::fromUTF8 ("だけ聞こえます／他はモニターミュート（出力1系統のため、この出力もSOLOだけ）");
+            + juce::String::fromUTF8 ("だけ聞こえます（音量は耳フェーダー追従）／他はモニターミュート");
         if (! anyAudibleSolo)
             text += juce::String::fromUTF8 (" ※M中のため無音");
         soloStatusLabel.setColour (juce::Label::textColourId, ui::amber);
@@ -5797,12 +5808,13 @@ public:
             // 耳への返しはトークバックだけが担当する(v0.31)。以前は
             // デバイス音量+トークバックを同じ出力へ加算していたため、
             // トークバック0でもデバイス音量で耳に返ってしまっていた。
-            // SOLO中はトークバックが0でも耳に届くよう最低1.0で聞く。
+            // SOLO中も耳フェーダー(トークバック量)に追従する(v0.55
+            // たみ指定)。以前は最低1.0で聞く作りで、下げている
+            // 音楽chをSOLOすると急に大音量になっていた。
             // M中のチャンネルはSOLOでも無音（Mを勝手に解除しない）。
             const bool monitorMutedBySolo = anySolo && ! ch.solo.load();
             const float mon = (muted || monitorMutedBySolo) ? 0.0f
-                : (anySolo ? juce::jmax (1.0f, ch.talkbackGain.load())
-                           : ch.talkbackGain.load());
+                : ch.talkbackGain.load();
             float duckFactor = 1.0f;
             if (c == duckTarget.load())
             {
@@ -6355,7 +6367,7 @@ public:
                 // 横表示: 名前上 / 縦フェーダー+縦メーター並列 / ボタン右列
                 // 2段組み等で高さが足りない時は上部3行も縮める(v0.36.1。
                 // 固定だとボタン列の下限が効いてカードからはみ出す)
-                auto header = inner.removeFromTop (40);
+                auto header = inner.removeFromTop (44); // 名前26pt用(v0.55)
                 ch.removeButton.setBounds (header.removeFromRight (34));
                 ch.nameEditor.setBounds (header);
                 auto inputRow = inner.removeFromTop (40);
@@ -6387,7 +6399,7 @@ public:
                 // 下限が配分を破ると次ストリップに重なる(v0.36.1)。上限だけ
                 // 残し、合計が必ず ih に収まるようにする（狭い時は文字が
                 // 潰れるが重ならない。窓を広げれば戻る）
-                const int headerH = juce::jmin (30, juce::jmax (1, ih * 34 / 100));
+                const int headerH = juce::jmin (38, juce::jmax (1, ih * 34 / 100)); // 名前26pt用(v0.55)
                 const int faderH  = juce::jmin (34, juce::jmax (1, ih * 36 / 100));
                 const int meterH  = juce::jmax (1, ih - headerH - faderH);
                 auto header = inner.removeFromTop (headerH);
