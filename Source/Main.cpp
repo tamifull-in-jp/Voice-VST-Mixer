@@ -16,7 +16,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.50.0";
+static constexpr const char* kAppVersion = "0.51.0";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -150,11 +150,11 @@ public:
             return juce::FontOptions (juce::jlimit (22.0f, 30.0f,
                                                     buttonHeight * 0.62f),
                                       juce::Font::bold);
-        // 表下部プレイヤー(v0.50): ボタン自体を約2/3にしたので
-        // A/B等の文字も比例して小さくする。
+        // 表下部プレイヤー(v0.50で約2/3、v0.51でA/Bは大きく)。
+        // miniIconの文字はA/Bだけ(他は図形描画)なので大きくてよい。
         if (button.getComponentID() == "miniIcon")
-            return juce::FontOptions (juce::jlimit (13.0f, 17.0f,
-                                                    buttonHeight * 0.44f),
+            return juce::FontOptions (juce::jlimit (16.0f, 22.0f,
+                                                    buttonHeight * 0.58f),
                                       juce::Font::bold);
         return juce::FontOptions (juce::jlimit (15.0f, 18.0f, buttonHeight * 0.42f),
                                   juce::Font::bold);
@@ -289,8 +289,11 @@ public:
         g.fillRoundedRectangle (trackRect, track * 0.5f);
         g.setColour (ui::muted); // トラックの縁をはっきり出す
         g.drawRoundedRectangle (trackRect.reduced (0.5f), track * 0.5f, 2.0f);
+        // 速度スライダー(v0.51 たみ指定): 目盛りは付けず、1.00xの
+        // 位置だけ白線を引く。範囲0.25〜2.0なので1.00xは42.857%の所。
+        const bool speedSlider = slider.getComponentID() == "playerSpeed";
         // 始点・終点の目盛り（0/25/50/75/100%）。端は長く太くする
-        for (int i = 0; i <= 4; ++i)
+        for (int i = 0; ! speedSlider && i <= 4; ++i)
         {
             const float t = (float) i / 4.0f;
             const bool endTick = i == 0 || i == 4;
@@ -338,6 +341,18 @@ public:
             g.setGradientFill (grad);
             g.fillRoundedRectangle (trackRect, track * 0.5f);
             g.restoreState();
+        }
+        if (speedSlider && ! vertical)
+        {
+            // つまみ中心が1.00xで重なる位置(min/maxSliderPos基準で
+            // つまみの移動範囲と一致させる)。つまみより先に描くので
+            // 1.00xでは上下にはみ出した部分だけ見える。
+            const float cx = minSliderPos
+                + (maxSliderPos - minSliderPos) * (0.75f / 1.75f);
+            g.setColour (juce::Colours::white);
+            g.fillRect (juce::Rectangle<float> (cx - 1.25f,
+                                                trackRect.getY() - 6.0f,
+                                                2.5f, track + 12.0f));
         }
         if (style != juce::Slider::LinearBar && style != juce::Slider::LinearBarVertical)
         {
@@ -1815,6 +1830,17 @@ class StepSlider : public juce::Slider
 {
 public:
     double stepAmount = 1.0;
+    // 上下矢印は再生音量専用(v0.51 たみ指定)。スライダーやその
+    // 数値欄にフォーカスがあるとキーイベントが親へ伝播して
+    // JUCE標準の上下=値変更が効き、速度と音量が一緒に動いていた。
+    // ここで止めて、音量側(servicePlayerKeys)だけに効かせる。
+    // 速度・音程はドラッグ/バー左右クリック/数値入力で変える。
+    bool keyPressed (const juce::KeyPress& key) override
+    {
+        if (key == juce::KeyPress::upKey || key == juce::KeyPress::downKey)
+            return true;
+        return juce::Slider::keyPressed (key);
+    }
     void mouseDown (const juce::MouseEvent& e) override
     {
         steppedThisPress = false;
@@ -1851,6 +1877,20 @@ public:
     }
 private:
     bool steppedThisPress = false;
+};
+
+// 上下矢印だけ止めるスライダー(v0.51)。再生音量スライダー用で、
+// 上下はservicePlayerKeys側の音量±0.01だけに効かせ、二重に
+// 動かないようにする。マウス操作は通常スライダーのまま。
+class NoArrowSlider : public juce::Slider
+{
+public:
+    bool keyPressed (const juce::KeyPress& key) override
+    {
+        if (key == juce::KeyPress::upKey || key == juce::KeyPress::downKey)
+            return true;
+        return juce::Slider::keyPressed (key);
+    }
 };
 
 // 1行入力欄の見た目統一(v0.40): 複数行のままだと文字が上寄りになり
@@ -2038,13 +2078,13 @@ private:
     Kind kind;
 };
 
-// プレイリストボタン(v0.50): CDアイコンだけだと初見で分かりにくい
-// 可能性があるため、図形描画のCD+「プレイリスト」文字を併記する。
-// 絵文字は環境で欠けることがあるので使わない(v0.42の教訓)。
+// プレイリストボタン(v0.50はCD+文字、v0.51 たみ指定でCDのみ)。
+// 絵文字は環境で欠けることがあるので図形描画(v0.42の教訓)。
+// 文字が無い分、意味はツールチップで補う。
 class PlaylistOpenButton : public juce::TextButton
 {
 public:
-    PlaylistOpenButton() : juce::TextButton (juce::String::fromUTF8 ("プレイリスト")) {}
+    PlaylistOpenButton() : juce::TextButton (juce::String()) {}
     void paintButton (juce::Graphics& g, bool highlighted, bool down) override
     {
         auto& lf = getLookAndFeel();
@@ -2053,8 +2093,8 @@ public:
             highlighted, down);
         auto area = getLocalBounds().toFloat();
         const float cy = area.getCentreY();
-        const float r = juce::jmin (15.0f, area.getHeight() * 0.36f);
-        const float cx = area.getX() + 10.0f + r;
+        const float r = juce::jmin (16.0f, area.getHeight() * 0.42f);
+        const float cx = area.getCentreX(); // v0.51 CDのみ・中央
         // CD盤面: 銀色の円+シアンの反射+中心穴
         juce::ColourGradient disc (juce::Colour (0xffe8f4ff), cx - r, cy - r,
                                    juce::Colour (0xff8fb6d9), cx + r, cy + r, false);
@@ -2071,15 +2111,6 @@ public:
         g.fillEllipse (cx - r * 0.24f, cy - r * 0.24f, r * 0.48f, r * 0.48f);
         g.setColour (juce::Colours::white.withAlpha (0.85f));
         g.drawEllipse (cx - r, cy - r, r * 2.0f, r * 2.0f, 1.2f);
-        // 文字は少し大きく(v0.50 たみ指定)
-        g.setColour (isEnabled() ? juce::Colours::white
-                                 : juce::Colours::white.withAlpha (0.4f));
-        g.setFont (juce::FontOptions (19.0f, juce::Font::bold));
-        g.drawText (getButtonText(),
-                    juce::Rectangle<float> (cx + r + 7.0f, area.getY(),
-                                            area.getRight() - (cx + r + 7.0f) - 6.0f,
-                                            area.getHeight()),
-                    juce::Justification::centredLeft);
     }
 };
 
@@ -5738,13 +5769,13 @@ public:
             miniPosLabel.setBounds (seekRow.removeFromRight (150));
             miniSeekBar.setBounds (seekRow.reduced (4, 0));
             auto ctrl = bar;
-            // 操作ボタンは幅・高さとも約2/3(v0.50)。プレイリストだけは
-            // CD+文字を大きく読めるよう幅を確保する。
-            miniOpenButton.setBounds (ctrl.removeFromRight (188).reduced (3));
+            // 操作ボタンは幅・高さとも約2/3(v0.50)。A/Bは大きく、
+            // プレイリストはCDのみで小さく(v0.51 たみ指定)。
+            miniOpenButton.setBounds (ctrl.removeFromRight (56).reduced (3));
             miniRepeatButton.setBounds (ctrl.removeFromRight (42).reduced (3));
             miniShuffleButton.setBounds (ctrl.removeFromRight (42).reduced (3));
-            miniBButton.setBounds (ctrl.removeFromRight (38).reduced (3));
-            miniAButton.setBounds (ctrl.removeFromRight (38).reduced (3));
+            miniBButton.setBounds (ctrl.removeFromRight (56).reduced (3));
+            miniAButton.setBounds (ctrl.removeFromRight (56).reduced (3));
             miniNextButton.setBounds (ctrl.removeFromRight (42).reduced (3));
             miniStopButton.setBounds (ctrl.removeFromRight (42).reduced (3));
             miniPlayButton.setBounds (ctrl.removeFromRight (48).reduced (3));
@@ -8763,9 +8794,9 @@ private:
             PlayerIconButton repeatButton { PlayerIconButton::Kind::repeat };
             PlayerIconButton shuffleButton { PlayerIconButton::Kind::shuffle };
             juce::TextButton aButton { "A" }, bButton { "B" };
-            juce::TextButton abClearButton { juce::String::fromUTF8 ("A/B✕") }; // v0.47 \uエスケープ単体だと文字化けしたためfromUTF8化
+            // A/B解除ボタンはv0.51で削除(A/B再押で解除できるため)
             SeekBar seekBar; // A/B区間が青くなる再生バー(v0.41)
-            juce::Slider gainSlider;
+            NoArrowSlider gainSlider; // 上下は音量側だけ(v0.51)
             StepSlider speedSlider, pitchSlider; // バークリックで一定量増減(v0.40)
             juce::Label speedLabel, gainLabel, pitchLabel;
             explicit Content (MainComponent& o) : owner (o)
@@ -8785,7 +8816,7 @@ private:
                 // こちらもフォーカスを取らない(v0.42.1)。取るとクリック後の
                 // スペースが再生/一時停止でなくそのボタンの再押下になる。
                 for (juce::TextButton* b : std::initializer_list<juce::TextButton*> {
-                                 &abClearButton, &aButton, &bButton,
+                                 &aButton, &bButton,
                                  &addButton, &removeButton, &clearButton })
                     b->setWantsKeyboardFocus (false);
                 posLabel.setFont (ui::fontBody());
@@ -8868,13 +8899,6 @@ private:
                 addAndMakeVisible (aButton);
                 bButton.onClick = [this] { owner.playerToggleB(); refresh(); };
                 addAndMakeVisible (bButton);
-                abClearButton.onClick = [this]
-                {
-                    owner.playerLoopA.store (-1.0);
-                    owner.playerLoopB.store (-1.0);
-                    refresh();
-                };
-                addAndMakeVisible (abClearButton);
                 seekBar.onSeek = [this] (double ratio)
                 {
                     const double dur = owner.playerDurationSec();
@@ -8884,6 +8908,7 @@ private:
                 speedLabel.setText (juce::String::fromUTF8 ("速度"),
                                     juce::dontSendNotification);
                 addAndMakeVisible (speedLabel);
+                speedSlider.setComponentID ("playerSpeed"); // v0.51 白線・上下キー判定
                 speedSlider.setRange (0.25, 2.0, 0.01);
                 speedSlider.stepAmount = 0.05; // バー左右クリックで5%ずつ(v0.40)
                 speedSlider.setValue (owner.playerSpeed.load(),
@@ -8896,6 +8921,7 @@ private:
                 pitchLabel.setText (juce::String::fromUTF8 ("音程"),
                                     juce::dontSendNotification);
                 addAndMakeVisible (pitchLabel);
+                pitchSlider.setComponentID ("playerPitch"); // v0.51 上下キー判定
                 pitchSlider.setRange (-12.0, 12.0, 1.0); // 半音ずつ(v0.40)
                 pitchSlider.stepAmount = 1.0; // バー左右クリックで半音増減
                 pitchSlider.setValue (owner.playerPitch.load(),
@@ -8938,6 +8964,7 @@ private:
                 gainLabel.setText (juce::String::fromUTF8 ("再生音量"),
                                    juce::dontSendNotification);
                 addAndMakeVisible (gainLabel);
+                gainSlider.setComponentID ("playerGain"); // v0.51 上下キー判定
                 gainSlider.setRange (0.0, 1.5, 0.01);
                 gainSlider.setValue (owner.playerGain.load(),
                                      juce::dontSendNotification);
@@ -9210,7 +9237,6 @@ private:
                 bButton.setTooltip (juce::String::fromUTF8 ("B点（再押で解除）")
                     + (b >= 0.0 ? " " + MainComponent::playerTimeText (b)
                                 : juce::String()));
-                abClearButton.setTooltip (juce::String::fromUTF8 ("A/B両方解除"));
                 statusLabel.setText (owner.playerStatus,
                                      juce::dontSendNotification);
             }
@@ -9261,15 +9287,14 @@ private:
                 stopButton.setBounds (transport.removeFromLeft (72).reduced (3));
                 nextButton.setBounds (transport.reduced (3));
                 auto modes = area.removeFromTop (48);
-                // v0.46: 上の再生系4ボタン(72x4=288)と同じ総幅に収める。
-                // A/Bは小さく、A/B解除だけ少し横長に。
+                // v0.51: A/B解除を消し、上の再生系4ボタン(72x4=288)と
+                // 同じ総幅で4つ均等に。A/Bも押しやすい大きさになる。
                 modes = modes.withSizeKeepingCentre (
                     juce::jmin (modes.getWidth(), 4 * 72), 48);
-                repeatButton.setBounds (modes.removeFromLeft (56).reduced (3));
-                shuffleButton.setBounds (modes.removeFromLeft (56).reduced (3));
-                aButton.setBounds (modes.removeFromLeft (44).reduced (3));
-                bButton.setBounds (modes.removeFromLeft (44).reduced (3));
-                abClearButton.setBounds (modes.reduced (3)); // 残り88
+                repeatButton.setBounds (modes.removeFromLeft (72).reduced (3));
+                shuffleButton.setBounds (modes.removeFromLeft (72).reduced (3));
+                aButton.setBounds (modes.removeFromLeft (72).reduced (3));
+                bButton.setBounds (modes.reduced (3));
                 auto sliders = area.removeFromTop (44);
                 speedLabel.setBounds (sliders.removeFromLeft (56));
                 speedSlider.setBounds (sliders);
@@ -9518,10 +9543,11 @@ private:
             "<div class=\"prow\">" +
             juce::String::fromUTF8 ("<button class=\"pbtn\" data-a=\"repeat\" id=\"prepeat\">リピート: なし</button>") +
             juce::String::fromUTF8 ("<button class=\"pbtn\" data-a=\"shuffle\" id=\"pshuffle\">シャッフル: OFF</button></div>") +
-            "<div class=\"prow\">"
-            "<button class=\"pbtn\" data-a=\"setA\" id=\"pa\">A</button>"
-            "<button class=\"pbtn\" data-a=\"setB\" id=\"pb\">B</button>" +
-            juce::String::fromUTF8 ("<button class=\"pbtn\" data-a=\"clearAB\">A/B解除</button></div>") +
+            "<div class=\"prow\">" +
+            // A/B解除はv0.51で削除(A/B再押で解除。旧ページの
+            // clearAB送信はハンドラ側で受け続ける)
+            juce::String::fromUTF8 ("<button class=\"pbtn\" data-a=\"setA\" id=\"pa\">A（再押で解除）</button>") +
+            juce::String::fromUTF8 ("<button class=\"pbtn\" data-a=\"setB\" id=\"pb\">B（再押で解除）</button></div>") +
             juce::String::fromUTF8 ("<div class=\"lbl\">速度 <span id=\"pspeedv\">1.00x</span>（音程は変わりません）</div>") +
             "<input type=\"range\" id=\"pspeed\" min=\"0.25\" max=\"2\" step=\"0.05\" value=\"1\">" +
             juce::String::fromUTF8 ("<div class=\"lbl\">音程 <span id=\"ppitchv\">0</span></div>") +
@@ -11418,10 +11444,26 @@ private:
         auto* focused = juce::Component::getCurrentlyFocusedComponent();
         const bool textFocus =
             dynamic_cast<juce::TextEditor*> (focused) != nullptr;
-        const bool arrowFocus = textFocus
-            || dynamic_cast<juce::Slider*> (focused) != nullptr
-            || dynamic_cast<juce::ComboBox*> (focused) != nullptr
-            || dynamic_cast<juce::ListBox*> (focused) != nullptr;
+        // フォーカスがスライダーの数値欄(Label)等にあると、キー
+        // イベントは親スライダーへ伝播して値も動く(v0.51の不具合:
+        // 上下で速度と音量が一緒に動いた)。祖先まで見て判定する。
+        // ただし再生用スライダー(速度/音程/音量)は上下を自前で
+        // 止めているので、音量だけ効かせるためここでは奪わない。
+        bool arrowFocus = false;
+        for (auto* c = focused; c != nullptr; c = c->getParentComponent())
+        {
+            if (dynamic_cast<juce::TextEditor*> (c) != nullptr
+                || dynamic_cast<juce::ComboBox*> (c) != nullptr
+                || dynamic_cast<juce::ListBox*> (c) != nullptr)
+            { arrowFocus = true; break; }
+            if (auto* sl = dynamic_cast<juce::Slider*> (c))
+            {
+                const auto id = sl->getComponentID();
+                arrowFocus = id != "playerSpeed" && id != "playerPitch"
+                          && id != "playerGain";
+                break;
+            }
+        }
         const bool spaceDown = juce::KeyPress (juce::KeyPress::spaceKey).isCurrentlyDown();
         if (spaceDown && ! playerKeySpaceDown && ! textFocus
             && dynamic_cast<juce::Button*> (focused) == nullptr)
@@ -12194,7 +12236,7 @@ private:
     juce::TextButton miniAButton { "A" }, miniBButton { "B" };
     PlayerIconButton miniShuffleButton { PlayerIconButton::Kind::shuffle };
     PlayerIconButton miniRepeatButton { PlayerIconButton::Kind::repeat };
-    PlaylistOpenButton miniOpenButton; // v0.50 CD+文字
+    PlaylistOpenButton miniOpenButton; // v0.51 CDのみ
     SeekBar miniSeekBar; // 表下部の再生バー(v0.41)
     bool miniPlayerShown = false;
     int miniMarqueeTick = 0;
