@@ -16,7 +16,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.52.2";
+static constexpr const char* kAppVersion = "0.54.0";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -158,6 +158,11 @@ public:
         if (button.getComponentID() == "abButton")
             return juce::FontOptions (juce::jlimit (24.0f, 36.0f,
                                                     buttonHeight * 0.86f),
+                                      juce::Font::bold);
+        // ストリップのアイコンボタン(v0.54): 細い列でも読める大きさ
+        if (button.getComponentID() == "stripIcon")
+            return juce::FontOptions (juce::jlimit (17.0f, 24.0f,
+                                                    buttonHeight * 0.52f),
                                       juce::Font::bold);
         if (button.getComponentID() == "miniIcon")
             return juce::FontOptions (juce::jlimit (16.0f, 22.0f,
@@ -1776,6 +1781,76 @@ struct SyncDelay
     }
 };
 
+// 長いデバイス名を左へ流すループ表示(v0.54 たみ指定)。
+// 収まる名前は止まったまま。はみ出す時だけ、間隔を空けて
+// 同じ文字列を繰り返し描き、切れ目なく左へ流す。
+class MarqueeLabel : public juce::Component,
+                     public juce::SettableTooltipClient,
+                     private juce::Timer
+{
+public:
+    void setText (const juce::String& newText, juce::NotificationType)
+    {
+        if (text == newText) return;
+        text = newText;
+        offset = 0.0f;
+        updateTimer();
+        repaint();
+    }
+    juce::String getText() const { return text; }
+    void setFont (juce::FontOptions f) { font = juce::Font (f); updateTimer(); repaint(); }
+    void resized() override { updateTimer(); }
+    void visibilityChanged() override
+    {
+        if (isVisible()) updateTimer(); else stopTimer();
+    }
+    void paint (juce::Graphics& g) override
+    {
+        g.setColour (ui::muted);
+        g.setFont (font);
+        const float textW = textWidth();
+        const auto area = getLocalBounds().toFloat();
+        if (textW <= area.getWidth())
+        {
+            g.drawText (text, area, juce::Justification::centredLeft, false);
+            return;
+        }
+        const float cycle = textW + gap;
+        const float x = area.getX() - offset;
+        for (float dx : { x, x + cycle })
+            g.drawText (text,
+                        juce::Rectangle<float> (dx, area.getY(), textW, area.getHeight()),
+                        juce::Justification::centredLeft, false);
+    }
+private:
+    float textWidth() const
+    {
+        return juce::GlyphArrangement::getStringWidth (font, text);
+    }
+    void updateTimer()
+    {
+        if (textWidth() > (float) getWidth() && getWidth() > 0)
+            startTimer (50);
+        else
+        {
+            stopTimer();
+            offset = 0.0f;
+        }
+    }
+    void timerCallback() override
+    {
+        if (! isShowing()) return;
+        const float cycle = textWidth() + gap;
+        offset += 1.6f; // 約32px/秒
+        if (offset >= cycle) offset -= cycle;
+        repaint();
+    }
+    juce::String text;
+    juce::Font font { ui::fontHeading() };
+    float offset = 0.0f;
+    static constexpr float gap = 48.0f;
+};
+
 struct ChannelStrip
 {
     std::vector<std::unique_ptr<PluginSlot>> chain;
@@ -1784,11 +1859,11 @@ struct ChannelStrip
     juce::Label deviceLabel;
     juce::ComboBox typeBox;   // audio type（WASAPI/ASIO等）。デバイス一覧と分ける(v0.27)
     juce::Label typeLabel;
-    juce::TextButton gearButton { juce::String::fromUTF8 ("⚙ 設定") };
+    juce::TextButton gearButton { juce::String::fromUTF8 ("⚙") }; // アイコン表示(v0.54)
     juce::String desiredType, desiredName; // 選択意図（保存復元・再列挙で使う。desiredName空=メインと同じ）
     juce::TextButton deviceRefreshButton { juce::String::fromUTF8 ("更新") };
     juce::ComboBox inputBox;
-    juce::Label deviceSummaryLabel; // 表には要約だけ。選択は⚙設定の中(v0.41)
+    MarqueeLabel deviceSummaryLabel; // 表には要約だけ。長い名前は流れる(v0.54)
     juce::Slider inGainSlider, streamSlider, talkbackSlider, panSlider;
     juce::Label inGainLabel, streamLabel, talkbackLabel, panLabel, inputLabel;
     // VC送り(v0.34 出力分け): VCバスへの送り量。⚙設定で調整する
@@ -1798,10 +1873,10 @@ struct ChannelStrip
     std::atomic<float> lastVcL { 0.0f }, lastVcR { 0.0f };
     std::atomic<float> lastStreamL { 0.0f }, lastStreamR { 0.0f }; // 配信送り平滑化(v0.34)
     // DIRECT(v0.34): 耳には素の声(FX前)を返し、配信/VCは処理済みのまま
-    juce::TextButton directButton { "DIRECT" };
+    juce::TextButton directButton { "D" }; // DIRECTアイコン(v0.54)
     std::atomic<bool> direct { false };
     juce::TextButton muteButton { "M" };
-    juce::TextButton soloButton { "SOLO" };
+    juce::TextButton soloButton { "S" }; // SOLOアイコン(v0.54)
     juce::TextButton fxButton { "FX+" };
     juce::TextButton removeButton { juce::String::fromUTF8 ("✕") }; // チャンネル削除(v0.29)
     juce::Rectangle<int> bounds, meterBounds;
@@ -2585,7 +2660,8 @@ public:
             ch.nameEditor.setText (c == 0 ? juce::String::fromUTF8 ("声マイク")
                                    : c == 1 ? juce::String::fromUTF8 ("楽器")
                                             : "ch" + juce::String (c + 1), false);
-            styleSingleLineEditor (ch.nameEditor, ui::fontHeading()); // v0.40 中央揃え
+            styleSingleLineEditor (ch.nameEditor, ui::fontDevice()); // v0.54 大きく
+            ch.nameEditor.setJustification (juce::Justification::centred); // 中央揃え(v0.54)
             ch.nameEditor.onTextChange = [this, c] { selectChannel (c); };
             addAndMakeVisible (ch.nameEditor);
             ch.deviceLabel.setText (juce::String::fromUTF8 ("入力デバイス"), juce::dontSendNotification);
@@ -2633,6 +2709,8 @@ public:
             addAndMakeVisible (ch.deviceBox);
             ch.deviceRefreshButton.onClick = [this] { populateInputDevices (true); };
             addAndMakeVisible (ch.deviceRefreshButton);
+            ch.gearButton.setComponentID ("stripIcon");
+            ch.gearButton.setTooltip (juce::String::fromUTF8 ("設定（入力・耳/送り・同期）"));
             ch.gearButton.onClick = [this, c] { openChannelSettings (c); };
             addAndMakeVisible (ch.gearButton);
             ch.inputLabel.setText (juce::String::fromUTF8 ("入力チャンネル"), juce::dontSendNotification);
@@ -2652,8 +2730,6 @@ public:
             addAndMakeVisible (ch.inputBox);
             // 表にはデバイス要約だけ出し、選択は⚙設定の中で行う(v0.41)
             ch.deviceSummaryLabel.setFont (ui::fontHeading());
-            ch.deviceSummaryLabel.setColour (juce::Label::textColourId, ui::muted);
-            ch.deviceSummaryLabel.setJustificationType (juce::Justification::centredLeft);
             addAndMakeVisible (ch.deviceSummaryLabel);
             auto stripSlider = [this, c] (juce::Slider& sl, juce::Label& lb, const char* name,
                                           double lo, double hi, double def, const char* suffix,
@@ -2726,6 +2802,7 @@ public:
                 "VCバスへの送り量。⚙設定の出力分けでVCバスにデバイスを"
                 "割り当てると、そのデバイスへこの量で送られます。"));
             // DIRECT(v0.34): 耳には素の声、配信/VCは処理済みのまま
+            ch.directButton.setComponentID ("stripIcon");
             ch.directButton.setClickingTogglesState (true);
             ch.directButton.setColour (juce::TextButton::buttonOnColourId, ui::teal.darker (0.2f)); // DIRECT=ティール(v0.38)
             ch.directButton.setTooltip (juce::String::fromUTF8 (
@@ -2782,6 +2859,13 @@ public:
                 "ずれたら上の微調整スライダーで手直ししてください。"));
             ch.syncNowButton.onClick = [this, c] { snapSyncChannel (c); };
             addAndMakeVisible (ch.syncNowButton);
+            ch.muteButton.setComponentID ("stripIcon");
+            ch.soloButton.setComponentID ("stripIcon");
+            ch.fxButton.setComponentID ("stripIcon");
+            ch.removeButton.setComponentID ("stripIcon");
+            ch.muteButton.setTooltip (juce::String::fromUTF8 ("M: ミュート"));
+            ch.soloButton.setTooltip (juce::String::fromUTF8 ("S: SOLO（このチャンネルだけ聞く）"));
+            ch.fxButton.setTooltip (juce::String::fromUTF8 ("FX+: エフェクト一覧を開く"));
             ch.muteButton.setClickingTogglesState (true);
             ch.soloButton.setClickingTogglesState (true);
             // 色の意味は最初から付ける(v0.29.1)。クリック時にだけ付けると、
@@ -2842,6 +2926,9 @@ public:
                     &ch.gearButton, &ch.removeButton })
                 stripsContent.addAndMakeVisible (comp);
         stripsContent.addAndMakeVisible (addChannelButton);
+        // 枠のどこを押しても対象(青枠)になる(v0.54 たみ指定)。
+        // 子部品(ボタン/フェーダー/名前欄等)への押下も拾う。
+        stripsContent.addMouseListener (this, true);
         stripsViewport.setViewedComponent (&stripsContent, false);
         stripsViewport.setScrollBarsShown (true, true);
         stripsViewport.setScrollBarThickness (14);
@@ -3597,6 +3684,7 @@ public:
     {
         faderLayer.store (juce::jlimit (0, 2, layer));
         refreshFaderLayer();
+        refreshMonitorTabs(); // v0.53 スペアナ対象表示
     }
 
     // 窓タイトル用バージョン表記(v0.38.1: 全窓で揃える)
@@ -3612,10 +3700,28 @@ public:
         monitorMinButton.setButtonText (monitorMinimised
             ? juce::String::fromUTF8 ("＋") : juce::String ("-"));
         const int c = juce::jlimit (0, channelCount() - 1, fxChannel);
-        monitorTitleLabel.setText (monitorMode == 2 ? juce::String()
-            : juce::String::fromUTF8 ("対象: ") + channels[(size_t) c].nameEditor.getText()
-              + " (ch" + juce::String (c + 1) + ")",
-            juce::dontSendNotification);
+        juce::String title;
+        if (monitorMode == 0) // スペアナ: レイヤー全体 / SOLO中はそのchのみ(v0.53)
+        {
+            juce::StringArray soloWho;
+            for (int i = 0; i < channelCount(); ++i)
+                if (channels[(size_t) i].solo.load())
+                    soloWho.add ("ch" + juce::String (i + 1));
+            if (! soloWho.isEmpty())
+                title = juce::String::fromUTF8 ("対象: SOLO ")
+                      + soloWho.joinIntoString ("+");
+            else
+            {
+                static const char* layerNames[3] = { "耳全体", "配全体", "VC全体" };
+                title = juce::String::fromUTF8 ("対象: ")
+                      + juce::String::fromUTF8 (layerNames[juce::jlimit (0, 2, faderLayer.load())]);
+            }
+        }
+        else if (monitorMode == 1)
+            title = juce::String::fromUTF8 ("対象: ")
+                  + channels[(size_t) c].nameEditor.getText()
+                  + " (ch" + juce::String (c + 1) + ")";
+        monitorTitleLabel.setText (title, juce::dontSendNotification);
     }
     // FX一覧の部品は1組しかないため、モニターFXタブとFX+窓で
     // 付け替える。付け替え時は必ず親を移してから配置し直す。
@@ -4302,6 +4408,7 @@ public:
                 ? juce::String::fromUTF8 ("SOLOなし（ミックスも耳で聞く: 大きい方だけ、二重加算なし）")
                 : juce::String::fromUTF8 ("SOLOなし（耳=トークバックのみ。0なら返らない）"),
                 juce::dontSendNotification);
+            refreshMonitorTabs(); // v0.53
             return;
         }
         juce::String text = juce::String::fromUTF8 ("SOLO中：") + who.joinIntoString ("+")
@@ -4310,6 +4417,7 @@ public:
             text += juce::String::fromUTF8 (" ※M中のため無音");
         soloStatusLabel.setColour (juce::Label::textColourId, ui::amber);
         soloStatusLabel.setText (text, juce::dontSendNotification);
+        refreshMonitorTabs(); // v0.53 スペアナ対象表示
     }
 
     // FX+窓・スペアナ・FX一覧が対象にするチャンネル
@@ -4328,6 +4436,7 @@ public:
                                    + versionSuffix());
         }
         refreshMonitorTabs(); // v0.52 モニターの対象ch表示
+        stripsContent.repaint(); // 青枠をすぐ移す(v0.54)
         repaint();
     }
     std::vector<std::unique_ptr<PluginSlot>>& fxChain()
@@ -4660,6 +4769,7 @@ public:
         for (auto& ch : biquadState) for (auto& st : ch) st = {};
         for (auto* buf : { &inBuf, &mixBuf, &earBuf, &streamBuf, &vcBuf, &fileBuf })
             buf->setSize (2, juce::jmax (1, samplesPerBlock), false, false, true); // fileBufも事前確保(v0.39.1)
+        monitorSpecBuf.setSize (1, juce::jmax (1, samplesPerBlock), false, false, true);
         for (auto& buf : feedSumBufs)
             buf.setSize (2, juce::jmax (1, samplesPerBlock), false, false, true);
         for (auto& buf : chanBufs)
@@ -5402,6 +5512,8 @@ public:
         for (auto* buf : { &inBuf, &mixBuf, &earBuf, &streamBuf, &vcBuf })
             if (buf->getNumSamples() < num) // 通常はprepareToPlayで確保済み
                 buf->setSize (2, num, false, false, true);
+        if (monitorSpecBuf.getNumSamples() < num)
+            monitorSpecBuf.setSize (1, num, false, false, true);
         for (auto& buf : feedSumBufs)
             if (buf.getNumSamples() < num)
                 buf.setSize (2, num, false, false, true);
@@ -5609,7 +5721,6 @@ public:
             if (c == spectrumChannel.load()) // スペアナは選択中チャンネル
             {
                 spectrum.pushSamples (work.getReadPointer (0), num);
-                monitorSpectrum.pushSamples (work.getReadPointer (0), num); // v0.52 モニター用
             }
         }
         // ダッキング(v0.27.1): 両chのFX処理が終わってから、主軸ch(FX後・M考慮)の
@@ -5798,6 +5909,20 @@ public:
             const float meterGain = muted ? 0.0f
                 : layer == 0 ? mon : layer == 2 ? vcSend : stream;
             ch.meterPeak.store (ch.detectPeak.load() * meterGain * duckFactor);
+        }
+        // モニタースペアナ(v0.53): 選択中レイヤー(耳/配/VC)の
+        // ミックス全体。SOLO中だけ耳バス(=SOLOチャンネルのみ)を出す。
+        {
+            const int layer = juce::jlimit (0, 2, faderLayer.load());
+            const auto& src = anySolo ? earBuf
+                              : layer == 0 ? earBuf
+                              : layer == 2 ? vcBuf : streamBuf;
+            auto* mono = monitorSpecBuf.getWritePointer (0);
+            const auto* sl = src.getReadPointer (0);
+            const auto* sr2 = src.getReadPointer (1);
+            for (int i = 0; i < num; ++i)
+                mono[i] = 0.5f * (sl[i] + sr2[i]);
+            monitorSpectrum.pushSamples (mono, num);
         }
         if (loadMuteGate.load()) // 設定読込中は中間状態を出さない(v0.29.1)
         {
@@ -6103,7 +6228,7 @@ public:
         // 横表示=1段のまま横スクロール、縦表示=縦スクロール。
         auto topArea = area;
         // v0.37: フェーダーレイヤーの左レール(耳/配/VCを縦に並べる)
-        const int railW = 96;
+        const int railW = 84; // コンパクト化(v0.54)
         auto rail = topArea.removeFromLeft (railW);
         faderRailBounds = rail.reduced (2);
         {
@@ -6125,11 +6250,11 @@ public:
             faderLayerStatus.setBounds (statusH > 0
                 ? r.removeFromTop (statusH) : juce::Rectangle<int> {});
         }
-        const int stripW = 282;  // 横表示のストリップ幅(固定)
+        const int stripW = 216;  // 縦ストリップ幅(v0.54 細くした。旧282)
         const int stripH = 140;  // 縦表示のストリップ高さ(下限)
-        const int quickReserve = quickVisible ? (verticalLayout ? 270 : 250) : 0;
+        const int quickReserve = quickVisible ? (verticalLayout ? 240 : 220) : 0; // v0.54
         const int stripsW = verticalLayout
-            ? juce::jmin (760, juce::jmax (420, topArea.getWidth() - quickReserve))
+            ? juce::jmin (680, juce::jmax (420, topArea.getWidth() - quickReserve))
             : juce::jmin (topArea.getWidth() - quickReserve, nCh * stripW + plusSize + 8);
         juce::Rectangle<int> stripsArea;
         if (quickVisible && quickOnLeft) // ドック移動(v0.52)
@@ -6231,14 +6356,14 @@ public:
                 // 2段組み等で高さが足りない時は上部3行も縮める(v0.36.1。
                 // 固定だとボタン列の下限が効いてカードからはみ出す)
                 auto header = inner.removeFromTop (40);
-                ch.removeButton.setBounds (header.removeFromRight (38));
+                ch.removeButton.setBounds (header.removeFromRight (34));
                 ch.nameEditor.setBounds (header);
                 auto inputRow = inner.removeFromTop (40);
                 ch.deviceSummaryLabel.setBounds (inputRow); // 要約のみ(v0.41)
                 auto labelRow = inner.removeFromTop (28); // 左=デバイス音量ラベル、右=dB表示（paint）
                 ch.streamLabel.setJustificationType (juce::Justification::centredLeft);
-                ch.streamLabel.setBounds (labelRow.removeFromLeft (190));
-                auto buttons = inner.removeFromRight (80);
+                ch.streamLabel.setBounds (labelRow.removeFromLeft (130));
+                auto buttons = inner.removeFromRight (54); // アイコン列(v0.54)
                 // 5個を高さに収める(v0.34.1: 横表示2段組みでDIRECT/⚙が
                 // カードからはみ出していた)
                 const int btnH = juce::jlimit (12, 46, inner.getHeight() / 5 - 4);
@@ -6249,9 +6374,9 @@ public:
                     buttons.removeFromTop (4);
                 }
                 ch.streamSlider.setSliderStyle (juce::Slider::LinearVertical);
-                ch.streamSlider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 58, 26);
-                ch.streamSlider.setBounds (inner.removeFromLeft (68));
-                ch.meterBounds = inner.removeFromLeft (36);
+                ch.streamSlider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 52, 26);
+                ch.streamSlider.setBounds (inner.removeFromLeft (54));
+                ch.meterBounds = inner.removeFromLeft (30);
             }
             else
             {
@@ -6266,24 +6391,24 @@ public:
                 const int faderH  = juce::jmin (34, juce::jmax (1, ih * 36 / 100));
                 const int meterH  = juce::jmax (1, ih - headerH - faderH);
                 auto header = inner.removeFromTop (headerH);
-                ch.removeButton.setBounds (header.removeFromRight (30));
-                ch.gearButton.setBounds (header.removeFromRight (64));
-                ch.directButton.setBounds (header.removeFromRight (72));
-                ch.fxButton.setBounds (header.removeFromRight (54));
-                ch.soloButton.setBounds (header.removeFromRight (64));
-                ch.muteButton.setBounds (header.removeFromRight (44));
+                ch.removeButton.setBounds (header.removeFromRight (34));
+                ch.gearButton.setBounds (header.removeFromRight (42));
+                ch.directButton.setBounds (header.removeFromRight (42));
+                ch.fxButton.setBounds (header.removeFromRight (52));
+                ch.soloButton.setBounds (header.removeFromRight (42));
+                ch.muteButton.setBounds (header.removeFromRight (42));
                 // DIRECT追加でボタンが増えたため、狭い時は名前/入力欄を縮める(v0.34)
                 ch.nameEditor.setBounds (header.removeFromLeft (
-                    juce::jlimit (60, 170, header.getWidth() - 186)));
+                    juce::jlimit (60, 170, header.getWidth() - 254)));
                 ch.deviceSummaryLabel.setBounds (header); // 要約のみ(v0.41)
                 auto faderRow = inner.removeFromTop (faderH);
                 ch.streamLabel.setJustificationType (juce::Justification::centredLeft);
-                ch.streamLabel.setBounds (faderRow.removeFromLeft (190));
+                ch.streamLabel.setBounds (faderRow.removeFromLeft (130));
                 ch.streamSlider.setSliderStyle (juce::Slider::LinearHorizontal);
                 ch.streamSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 60, 28);
                 ch.streamSlider.setBounds (faderRow);
                 auto meterRow = inner.removeFromTop (meterH);
-                meterRow.removeFromLeft (190);
+                meterRow.removeFromLeft (130);
                 // 右にdB表示、下に目盛り文字の場所を残す(v0.38.1。以前は
                 // 目盛りがカードの下へはみ出して次のストリップに隠れていた)
                 ch.meterBounds = meterRow.withTrimmedRight (80)
@@ -6394,6 +6519,13 @@ public:
             g.drawRoundedRectangle (card.reduced (0.5f), ui::cardRadius,
                                     (ch.solo.load() || c == fxChannel) ? 2.2f
                                     : ch.muted.load() ? 1.6f : 1.0f);
+            // 対象chは状態色より外側に青枠を重ねる(v0.54)。
+            // M/SOLO中でも「今どれを触っているか」が分かる。
+            if (c == fxChannel)
+            {
+                g.setColour (ui::cyan);
+                g.drawRoundedRectangle (card.reduced (1.5f), ui::cardRadius, 2.6f);
+            }
             drawObsMeter (g, ch);
             // フェーダー値dB表示（OBS式に右上/メーター上）
             const float layerVal = layerGain (ch, faderLayer.load()); // v0.35
@@ -6572,6 +6704,17 @@ public:
 
     void mouseDown (const juce::MouseEvent& e) override
     {
+        // ストリップ枠内のどこを押してもそのchを対象にする(v0.54)。
+        // 部品自体の動作(ボタン/フェーダー等)はそのまま効く。
+        if (e.eventComponent == &stripsContent
+            || stripsContent.isParentOf (e.eventComponent))
+        {
+            const auto pos = stripsContent.getLocalPoint (e.eventComponent,
+                                                          e.getPosition());
+            for (int c = 0; c < channelCount(); ++c)
+                if (channels[(size_t) c].bounds.contains (pos))
+                { selectChannel (c); break; }
+        }
         if (e.eventComponent == this && mainQuickBounds.contains (e.getPosition()))
         {
             quickMouseDown (e.getPosition(), mainQuickBounds, false,
@@ -12370,6 +12513,7 @@ private:
     juce::AudioBuffer<float> inBuf, mixBuf;
     // 出力分け(v0.34): 耳/配信/VCのバスミックス
     juce::AudioBuffer<float> earBuf, streamBuf, vcBuf;
+    juce::AudioBuffer<float> monitorSpecBuf; // v0.53 モニタースペアナ用モノラル化
     // 共用デバイス行きバスの合算用(v0.36.1)。バスごとにリングへ追記すると
     // 時系列に連結されてしまうため、フィードごとに合算して1回だけ書く。
     std::array<juce::AudioBuffer<float>, 3> feedSumBufs;
