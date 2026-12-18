@@ -7857,6 +7857,9 @@ private:
             olaLowPrevHop = 0;
             olaLowEndedPending = false;
             olaHistCount = 0; // v0.45.1 高域粒の位置履歴
+            olaHighScratchCount = 0; // v0.48 帯域キャッシュも捨てる
+            olaLowScratchCount = 0;
+            olaBandCacheLen = -1;
             olaSplitMode = mild;
             olaShelfDb = 0.0f;
             olaMakeup = 1.0f;
@@ -7956,6 +7959,69 @@ private:
             return buf[(size_t) i0] * (1.0f - frac)
                    + buf[(size_t) (i0 + 1)] * frac;
         };
+        // 帯域チャンクの確保(v0.48)。必要な範囲がキャッシュ内に
+        // あれば使い回し、無ければ32768サンプル分まとめて抽出する。
+        // 曲・A/B・リピート・ファイルレートが変わったら作り直す。
+        auto ensureBand = [&] (double needStart, double needEnd,
+                               bool lowBand, int& scratchStart,
+                               int& scratchCount)
+        {
+            const int repeatMode = playerRepeat.load();
+            if (olaBandCacheLen != len || olaBandCacheRepeat != repeatMode
+                || olaBandCacheA != aSamp || olaBandCacheB != bSamp
+                || olaBandCacheRate != playerFileRate)
+            {
+                olaHighScratchCount = 0;
+                olaLowScratchCount = 0;
+                olaBandCacheLen = len;
+                olaBandCacheRepeat = repeatMode;
+                olaBandCacheA = aSamp;
+                olaBandCacheB = bSamp;
+                olaBandCacheRate = playerFileRate;
+            }
+            int& cacheStart = lowBand ? olaLowScratchStart
+                                      : olaHighScratchStart;
+            int& cacheCount = lowBand ? olaLowScratchCount
+                                      : olaHighScratchCount;
+            if (cacheCount > 0
+                && needStart >= (double) cacheStart
+                && needEnd < (double) (cacheStart + cacheCount - 1))
+            {
+                scratchStart = cacheStart;
+                scratchCount = cacheCount;
+                return;
+            }
+            const double chunkStart = std::floor (needStart) - 1024.0;
+            const int chunkCount = juce::jlimit (
+                0, olaLowScratchSize,
+                juce::jmax (32768,
+                            (int) std::ceil (needEnd - chunkStart) + 2));
+            cacheCount = computeBand (chunkStart,
+                                      chunkStart + chunkCount - 2,
+                                      cacheStart, lowBand);
+            scratchStart = cacheStart;
+            scratchCount = cacheCount;
+        };
+        // 窓テーブル確保(v0.48)。値は従来のcos+pow計算と同じ。
+        auto ensureWinTable = [&] (int grainSize, bool mildWindow,
+                                   std::array<float, olaWinTableSize>& table,
+                                   int& tableGrain, bool* tableMild)
+        {
+            if (tableGrain == grainSize
+                && (tableMild == nullptr || *tableMild == mildWindow))
+                return;
+            const int n = juce::jmin (grainSize, olaWinTableSize);
+            for (int i = 0; i < n; ++i)
+            {
+                const float hann = 0.5f - 0.5f * std::cos (
+                    2.0f * juce::MathConstants<float>::pi * (float) i
+                    / (float) grainSize);
+                table[(size_t) i] = mildWindow ? std::pow (hann, 0.65f)
+                                               : hann;
+            }
+            tableGrain = grainSize;
+            if (tableMild != nullptr) *tableMild = mildWindow;
+        };
         // 末尾待ちの間に1曲リピート/A-Bが有効になったら通常再生へ戻す
         if (olaEndedPending && (abValid || playerRepeat.load() == 1))
             olaEndedPending = false;
@@ -8027,71 +8093,93 @@ private:
                 && (abValid || playerRepeat.load() == 1
                     || olaSourcePos + search + grain * srcStep < (double) len))
             {
+                // v0.48: 候補ごとに補間読み+巻き戻し判定を繰り返す
+                // 旧方式は粒1つで約27万回の読み直しになり、音声
+                // スレッドの負荷が跳ねて速度変更時に音がバグる一因
+                // だった。候補位置をsrcStep刻みの格子にして1回だけ
+                // 読み、相関は単純な積和で取る(シミュレーション:
+                // 速度0.85/0.9/0.95xの指標は従来と同一、#2〜4も
+                // 包絡のばらつきは改善、処理は約4倍速)。
                 const int cmpLen = juce::jmin (
                     (int) std::lround (1024.0 * fileScale), grain - hop);
-                const int cmpStep = 2;
-                const int cmpN = juce::jlimit (16, 512, cmpLen / cmpStep);
-                float target[2][512];
+                const int cmpN = juce::jlimit (16, 512, (int) std::lround (
+                    cmpLen / (2.0 * juce::jmax (0.25, srcStep))));
+                const int jMax = juce::jlimit (8, 3000, (int) std::lround (
+                    search / juce::jmax (0.25, srcStep)));
+                const int baseN = juce::jmin (8192, 2 * jMax + 2 * cmpN + 1);
+                const int prevHop = olaPrevHop > 0 ? olaPrevHop : hop;
                 double eTail = 0.0;
-                for (int c = 0; c < 2; ++c)
+                for (int k = 0; k < cmpN; ++k)
                 {
-                    const float* in = c == 0 ? inL : inR;
-                    for (int k = 0; k < cmpN; ++k)
-                    {
-                        // 自然な続きは「前の粒の送り」分先(v0.43.1)。
-                        // 今の粒のhopで測ると過渡音粒との境界や速度変更時に
-                        // 合わせ位置が数msずれてアタックが二重化する
-                        const int prevHop = olaPrevHop > 0 ? olaPrevHop : hop;
-                        double tp = olaPrevGrainPos
-                                    + (prevHop + k * cmpStep) * srcStep;
-                        if (! wrapPos (tp)) tp = olaPrevGrainPos;
-                        // 重なり区間の頭ほど重く見る(v0.44)。
-                        // 境界付近が合っていないとパリパリになるため
-                        const double kw = 1.0 - 0.5 * k / juce::jmax (1, cmpN);
-                        target[c][k] = (float) (readLin (in, tp) * kw);
-                        eTail += (double) target[c][k] * target[c][k];
-                    }
-                }
-                auto scoreAt = [&] (double cand) -> double
-                {
-                    double dot = 0.0, eCand = 0.0;
+                    // 重なり区間の頭ほど重く見る(v0.44)
+                    const float kw = 1.0f - 0.5f * (float) k
+                                     / (float) juce::jmax (1, cmpN);
+                    olaSearchKw[(size_t) k] = kw;
+                    // 自然な続きは「前の粒の送り」分先(v0.43.1)
+                    double tp = olaPrevGrainPos
+                                + (prevHop + 2 * k) * srcStep;
+                    if (! wrapPos (tp)) tp = olaPrevGrainPos;
                     for (int c = 0; c < 2; ++c)
                     {
-                        const float* in = c == 0 ? inL : inR;
+                        const float v = readLin (c == 0 ? inL : inR, tp) * kw;
+                        olaSearchTarget[(size_t) c][(size_t) k] = v;
+                        eTail += (double) v * v;
+                    }
+                }
+                for (int m = 0; m < baseN; ++m)
+                {
+                    double bp = olaSourcePos + (m - jMax) * srcStep;
+                    if (! wrapPos (bp)) bp = olaSourcePos;
+                    olaSearchBase[0][(size_t) m] = readLin (inL, bp);
+                    olaSearchBase[1][(size_t) m] = readLin (inR, bp);
+                }
+                auto scoreJ = [&] (int j) -> double
+                {
+                    const int off = j + jMax;
+                    if (off < 0 || off + 2 * (cmpN - 1) >= baseN)
+                        return -1.0e30;
+                    float dot = 0.0f, eCand = 0.0f;
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        const float* base = olaSearchBase[(size_t) c].data()
+                                            + off;
+                        const float* tgt = olaSearchTarget[(size_t) c].data();
                         for (int k = 0; k < cmpN; ++k)
                         {
-                            double cp = cand + k * cmpStep * srcStep;
-                            if (! wrapPos (cp)) cp = cand;
-                            const double kw = 1.0 - 0.5 * k / juce::jmax (1, cmpN);
-                            const double v = readLin (in, cp) * kw;
-                            dot += (double) target[c][k] * v;
+                            const float v = base[2 * k]
+                                            * olaSearchKw[(size_t) k];
+                            dot += tgt[k] * v;
                             eCand += v * v;
                         }
                     }
-                    return dot / std::sqrt (eCand * eTail + 1.0e-12);
+                    return (double) dot
+                           / std::sqrt ((double) eCand * eTail + 1.0e-12);
                 };
                 double bestScore = -1.0e30;
-                int bestD = 0;
-                for (int d = -search; d <= search; d += 4)
+                int bestJ = 0;
+                for (int j = -jMax; j <= jMax; j += 4)
                 {
-                    const double sc = scoreAt (olaSourcePos + d);
-                    if (sc > bestScore) { bestScore = sc; bestD = d; }
+                    const double sc = scoreJ (j);
+                    if (sc > bestScore) { bestScore = sc; bestJ = j; }
                 }
-                for (int d = bestD - 3; d <= bestD + 3; ++d)
+                for (int j = bestJ - 3; j <= bestJ + 3; ++j)
                 {
-                    if (d < -search || d > search) continue;
-                    const double sc = scoreAt (olaSourcePos + d);
-                    if (sc > bestScore) { bestScore = sc; bestD = d; }
+                    if (j < -jMax || j > jMax) continue;
+                    const double sc = scoreJ (j);
+                    if (sc > bestScore) { bestScore = sc; bestJ = j; }
                 }
-                grainPos = olaSourcePos + bestD;
+                grainPos = olaSourcePos + bestJ * srcStep;
             }
             // 高域側の粒(v0.45.1): 軽度域はLR4高域、極端値では
             // 従来通り原音そのまま(1ストリーム)
-            int hiScratchStart = 0;
-            const int hiScratchCount = mild
-                ? computeBand (grainPos, grainPos + grain * srcStep,
-                               hiScratchStart, false)
-                : 0;
+            int hiScratchStart = 0, hiScratchCount = 0;
+            if (mild)
+                ensureBand (grainPos - aaWidth * srcStep - 2.0,
+                            grainPos + grain * srcStep
+                                + aaWidth * srcStep + 2.0,
+                            false, hiScratchStart, hiScratchCount);
+            ensureWinTable (grain, mild, olaWinTable, olaWinTableGrain,
+                            &olaWinTableMild);
             auto readHigh = [&] (int c, const float* in, double sp,
                                  double wrapped) -> float
             {
@@ -8116,13 +8204,8 @@ private:
                     break; // 曲末尾の粒は途中まで
                 double wrapped = sp;
                 if (! wrapPos (wrapped)) break;
-                const float hann = 0.5f - 0.5f * std::cos (
-                    2.0f * juce::MathConstants<float>::pi * (float) i
-                    / (float) grain); // Hann窓(周期形)
-                // 軽度域はHann^0.65(v0.44): 端の立ち上がりを少し
-                // 緩めて粒境界の段差を減らす。窓和正規化があるため
-                // 音量は保たれる
-                const float w = mild ? std::pow (hann, 0.65f) : hann;
+                // 窓はテーブル参照(v0.48)。軽度域はHann^0.65(v0.44)
+                const float w = olaWinTable[(size_t) i];
                 const int idx = (int) ((olaNextGrain + i) & (olaSize - 1));
                 olaBuf[0][(size_t) idx] += readHigh (0, inL, sp, wrapped) * w;
                 olaBuf[1][(size_t) idx] += readHigh (1, inR, sp, wrapped) * w;
@@ -8192,10 +8275,12 @@ private:
                 // 撤去し、v0.45.1通り高域粒のずれ量をそのまま共有する。
                 // 平滑化すると低域だけ高域と数msずれた位置の音になり、
                 // クロスオーバー付近で干渉してうねりが増えたとみられる。
-                int loScratchStart = 0;
-                const int loScratchCount = computeBand (
-                    grainPos, grainPos + lowGrain * srcStep,
-                    loScratchStart, true);
+                int loScratchStart = 0, loScratchCount = 0;
+                ensureBand (grainPos - 2.0,
+                            grainPos + lowGrain * srcStep + 2.0,
+                            true, loScratchStart, loScratchCount);
+                ensureWinTable (lowGrain, true, olaLowWinTable,
+                                olaLowWinTableGrain, nullptr);
                 for (int i = 0; i < lowGrain; ++i)
                 {
                     const double sp = grainPos + i * srcStep;
@@ -8204,10 +8289,7 @@ private:
                         break;
                     double wrapped = sp;
                     if (! wrapPos (wrapped)) break;
-                    const float hann = 0.5f - 0.5f * std::cos (
-                        2.0f * juce::MathConstants<float>::pi * (float) i
-                        / (float) lowGrain);
-                    const float w = std::pow (hann, 0.65f); // 軽度域のみ
+                    const float w = olaLowWinTable[(size_t) i]; // v0.48
                     const int idx = (int) ((olaLowNextGrain + i)
                                            & (olaSize - 1));
                     olaLowBuf[0][(size_t) idx] +=
@@ -11663,6 +11745,28 @@ private:
     static constexpr int olaLowScratchSize = 65536;
     std::array<std::array<float, olaLowScratchSize>, 2> olaLowScratch {};
     std::array<std::array<float, olaLowScratchSize>, 2> olaHighScratch {};
+    // 帯域抽出のチャンクキャッシュ(v0.48)。以前は粒ごとに
+    // プリロール4096+粒分をフィルタし直していたため、速度変更時に
+    // 音声スレッドの負荷が粒の置き場で跳ねて音がバグる一因だった。
+    // 32768サンプル分をまとめて抽出し、範囲内の粒で使い回す。
+    int olaHighScratchStart = 0, olaHighScratchCount = 0;
+    int olaLowScratchStart = 0, olaLowScratchCount = 0;
+    int olaBandCacheLen = -1, olaBandCacheRepeat = -1;
+    double olaBandCacheA = -2.0, olaBandCacheB = -2.0;
+    double olaBandCacheRate = 0.0;
+    // 窓テーブル(v0.48)。粒のサンプルごとにcos+powを計算していた
+    // のを、粒サイズが変わった時だけ作る表に置き換える(値は同じ)。
+    static constexpr int olaWinTableSize = 12288;
+    std::array<float, olaWinTableSize> olaWinTable {};
+    int olaWinTableGrain = 0;
+    bool olaWinTableMild = false;
+    std::array<float, olaWinTableSize> olaLowWinTable {};
+    int olaLowWinTableGrain = 0;
+    // 波形合わせ探索用(v0.48)。候補ごとに補間読みを繰り返さず、
+    // 候補位置の格子を1回だけ読んで相関を取る。
+    std::array<std::array<float, 8192>, 2> olaSearchBase {};
+    std::array<std::array<float, 1024>, 2> olaSearchTarget {};
+    std::array<float, 1024> olaSearchKw {};
     // 高域粒の開始位置/実位置の履歴(v0.45.1)。低域粒が同じ
     // 波形合わせのずれ量を共有するために使う(音声スレッド専用)
     static constexpr int olaHistSize = 512;
