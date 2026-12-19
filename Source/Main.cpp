@@ -19,7 +19,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.61.1";
+static constexpr const char* kAppVersion = "0.61.2";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -2008,7 +2008,7 @@ private:
     float fade = 0.0f;
 };
 
-// ===== VCバス→APO送信(v0.61) =====
+// ===== VCバス→APO送信(v0.61、平滑化はv0.61.2) =====
 // VCバスのミックスを共有メモリ Global\LatencyProbeApoProbeSharedV1
 // へ書き、実マイクに挟んだAPO(ApoProbe v0.2.0、LFX)がDiscord/
 // ゲームVC側のマイク音声を差し替える。仮想ケーブルなしで
@@ -2018,13 +2018,22 @@ private:
 // enabled/senderPid)。ここでは送信に必要な分だけを写している。
 // 安全側の作り:
 //  - 既定OFF。ONの時だけワーカースレッドがマッピングを開き、
-//    送信権(ミューテックス+senderPid)を取ってから有効化する。
+//    送信権(ミューテックス+senderPid)を取る。enabledは音声が
+//    溜まってから立てる(デバイス停止中に無音で差し替えない)。
 //  - ApoSender等の別送信側が生きている間は競合として送らない。
-//  - heartbeatは音声ブロックを書いた時だけ更新する。デバイス停止・
-//    アプリ終了・クラッシュでは500msでAPO側が素通し(実マイク)に
-//    戻る。終了時はenabled=0も明示する。
-//  - マッピングの作成/開放・競合判定はワーカースレッドだけ。
-//    音声スレッドは確保済みバッファとatomicだけを触る。
+//  - 音声ブロック途絶300msまでは無音を書いてheartbeatを維持し
+//    (素の声の漏れ防止)、超えたらenabled=0で実マイクへ戻す。
+//    アプリ終了・クラッシュではheartbeat切れ500msで戻る。
+//    終了時はenabled=0も明示する。
+//  - マッピングの作成/開放・競合判定・共有メモリ書き込みは
+//    ワーカースレッドだけ。音声スレッドは確保済みバッファと
+//    内部SPSCリングとatomicだけを触る(確保・ロック・I/Oなし)。
+// v0.61.2: 音声ブロック単位のバースト書き込みだと、大きいASIO
+// ブロック(2048以上)では次のブロック前にAPO側滞留(目標960、
+// 130未満で素通し復帰)が枯れて素の声が一瞬漏れた。音声側は
+// 内部リングへ入れるだけにし、ワーカーがQPCペーシングで約2ms
+// 刻みに小刻み書き込みして平滑化する。追加遅延は内部滞留の平均
+// (ブロック長/2+720フレーム。512で約20ms、2048で約36ms)。
 // 注意: 入力がAPOを入れた実マイクと同じ共有モード取得だと、
 // 差し替え後の音を自分で受け取るループになる。ASIO・排他・
 // 別デバイス入力で使うこと(たみ環境はASIO入力でループなし)。
@@ -2097,13 +2106,17 @@ struct ApoVcSender
     // 音声スレッド専用: VCバス(vcBuf、バス音量適用前)を送る。
     // gain=VCバス音量。割当先デバイスへの送りとは独立に働くので、
     // VCバス未割当でもAPOへは届く(仮想ケーブル不要が目的)。
+    // v0.61.2: 共有メモリへは直接書かない。48kHzへ変換して内部
+    // SPSCリングへ入れるだけ(RT規律: 確保・ロック・I/Oなし)。
+    // 共有メモリへの小刻みペーシング書き込みはワーカーが行う。
     void pushVcBus (const juce::AudioBuffer<float>& vc, int num,
                     double sampleRate, float gain)
     {
        #if JUCE_WINDOWS
-        if (num <= 0 || sampleRate <= 0.0) return;
+        if (num <= 0 || sampleRate <= 0.0 || vc.getNumChannels() < 2)
+            return;
         // state/inFlightは既定(seq_cst)。停止側とのすれ違いで
-        // 解放済みマッピングへ書かないための定石(Dekker型)。
+        // 送信権を失った後に古い音を溜めないための定石(Dekker型)。
         if (state.load() != 1) return;
         inFlight.fetch_add (1);
         if (state.load() != 1)
@@ -2111,13 +2124,13 @@ struct ApoVcSender
             inFlight.fetch_sub (1);
             return;
         }
-        auto* shared = sharedPtr;
-        // 別セッションの送信側に乗っ取られていたら即止める
-        if (shared != nullptr
-            && shared->senderPid.load (std::memory_order_acquire)
-                   == senderPidValue
-            && shared->enabled.load (std::memory_order_acquire) == 1)
-            writeBlock (shared, vc, num, sampleRate, gain);
+        convertAndEnqueue (vc, num, sampleRate, gain);
+        // ワーカーが「音声ブロックが来ている」ことを知るための合図。
+        // ブロック長(48kHz換算)を先に公開してから通し番号を進める。
+        const int block48k = juce::jlimit (
+            1, 1 << 20, (int) std::llround (num * 48000.0 / sampleRate));
+        lastBlockFrames48k.store (block48k, std::memory_order_release);
+        audioBlockSeq.fetch_add (1, std::memory_order_release);
         inFlight.fetch_sub (1);
        #else
         juce::ignoreUnused (vc, num, sampleRate, gain);
@@ -2129,8 +2142,23 @@ private:
     static constexpr uint32_t kVersion = 1;
     static constexpr uint32_t kRate = 48000;
     static constexpr uint32_t kChannels = 2;
-    static constexpr uint32_t kRingFrames = 48000; // 1秒
+    static constexpr uint32_t kRingFrames = 48000; // 共有リング1秒
     static constexpr uint64_t kHeartbeatTimeoutMs = 500;
+    // 内部SPSCリング(v0.61.2): 16384フレーム=約341ms。ASIOブロック
+    // 4096のバースト+ワーカーの瞬断を吸収して余る大きさ。
+    static constexpr uint32_t kInternalCap = 16384;
+    static constexpr uint32_t kInternalMask = kInternalCap - 1;
+    // 内部滞留の最低余裕(15ms)。ブロック長Bのバーストを平滑化すると
+    // 滞留は B/2+余裕 を中心に±B/2で振れるため、平均目標を
+    // B/2+720、開始(プライミング)条件を B+720 とする。追加遅延は
+    // 平均で B/2+720フレーム(例: B=512で約20ms、B=2048で約36ms)。
+    static constexpr int kMarginFrames = 720;
+    // 音声ブロックが途絶えてもこの間は無音を書いてheartbeatを維持し、
+    // APOを素通し(実マイク)へ落とさない(素の声の漏れ防止)。
+    // 超えたらenabled=0にして従来通り実マイクへフェイルセーフ復帰。
+    static constexpr uint64_t kStallSilenceMs = 300;
+    static constexpr int kMaxChunkFrames = 2400; // 1回の書き込み上限50ms
+    static constexpr double kMaxDueFrames = 4800.0; // 遅れの繰り越し上限
 
     struct SharedMemory
     {
@@ -2157,14 +2185,21 @@ private:
 
     std::atomic<bool> desired { false }, quit { false };
     std::atomic<int> status { statusOff };
-    std::atomic<int> state { 0 }; // 0=停止 1=送信可 2=停止処理中
+    std::atomic<int> state { 0 }; // 0=停止 1=送信権あり 2=停止処理中
     std::atomic<int> inFlight { 0 };
     std::atomic<bool> resetPending { true };
-    std::atomic<uint64_t> lastWriteTick { 0 };
     std::thread worker;
-    SharedMemory* sharedPtr = nullptr; // state=1の間だけ音声側が読む
-    uint32_t senderPidValue = 0;       // 送信権取得時に設定(state公開前)
-    uint64_t audioWritePos = 0;        // 音声スレッド専用(開始時に設定)
+    SharedMemory* sharedPtr = nullptr; // ワーカー専用(音声側は触らない)
+    uint32_t senderPidValue = 0;       // ワーカー専用
+
+    // 内部SPSCリング: 書き手=音声スレッド、読み手=ワーカー。
+    // ringWritePosは音声側だけ、ringReadPosはワーカーだけが進める。
+    std::atomic<uint64_t> ringWritePos { 0 };
+    std::atomic<uint64_t> ringReadPos { 0 };
+    float internalRing[kInternalCap * kChannels] {};
+    std::atomic<uint64_t> audioBlockSeq { 0 };
+    std::atomic<int> lastBlockFrames48k { 0 };
+    std::atomic<uint64_t> droppedFrames { 0 }; // 診断用(満杯/過剰滞留)
 
     // 音声スレッド専用の変換状態
     juce::AudioBuffer<float> inBuf { 2, 32768 };  // 持ち越し+今ブロック(事前確保)
@@ -2188,12 +2223,38 @@ private:
                 0.95f + 0.05f * std::tanh ((ax - 0.95f) / 0.05f), x);
         return x;
     }
-   #endif
 
-   #if JUCE_WINDOWS
-    void writeBlock (SharedMemory* shared,
-                     const juce::AudioBuffer<float>& vc, int num,
-                     double sampleRate, float gain)
+    // 音声スレッド専用: 変換済み48kHzを内部リングへ入れる。
+    // 満杯なら新しい方を捨てる(読み位置はワーカー専用のため
+    // 音声側から古い方を追い越せない。満杯はワーカーの長期停止
+    // 時のみで、その場合は過剰滞留の破棄でワーカーが鮮度を戻す)。
+    void enqueue48k (const float* left, const float* right, int frames)
+    {
+        if (frames <= 0) return;
+        const uint64_t w = ringWritePos.load (std::memory_order_relaxed);
+        const uint64_t r = ringReadPos.load (std::memory_order_acquire);
+        const uint64_t used = w >= r ? w - r : 0;
+        const uint64_t space = used < kInternalCap
+                                   ? kInternalCap - used : 0;
+        const int n = (int) juce::jmin<uint64_t> ((uint64_t) frames, space);
+        for (int i = 0; i < n; ++i)
+        {
+            const uint32_t slot =
+                (uint32_t) ((w + (uint64_t) i) & kInternalMask) * kChannels;
+            internalRing[slot] = sanitize (left[i]);
+            internalRing[slot + 1] = sanitize (right[i]);
+        }
+        if (n < frames)
+            droppedFrames.fetch_add ((uint64_t) (frames - n),
+                                     std::memory_order_relaxed);
+        ringWritePos.store (w + (uint64_t) n, std::memory_order_release);
+    }
+
+    // 音声スレッド専用: バス音量・ソフトクリップ・48kHz変換をして
+    // 内部リングへ。事前確保済みバッファに収まるスライス単位で
+    // 処理するので、想定より大きいブロックでも確保は起きない。
+    void convertAndEnqueue (const juce::AudioBuffer<float>& vc, int num,
+                            double sampleRate, float gain)
     {
         if (resetPending.exchange (false)
             || sampleRate != lastSampleRate)
@@ -2203,74 +2264,74 @@ private:
             lastSampleRate = sampleRate;
             lastGain = gain; // 開始直後に旧ゲインから跳ねない
         }
-        if (inBuf.getNumSamples() < carryFrames + num)
-            inBuf.setSize (2, carryFrames + num, true, false, true); // 持ち越し保持
-        for (int ch = 0; ch < 2; ++ch)
-            inBuf.copyFrom (ch, carryFrames, vc, ch, 0, num);
-        // VCバス音量は今ブロック分だけランプ(持ち越し分は適用済み)。
-        // 合算の爆音防止に別デバイス送りと同じソフトクリップ。
-        for (int ch = 0; ch < 2; ++ch)
+        // 1スライスの上限: 入力側は持ち越し分を除いた空き、
+        // 出力側は48kHz換算でoutBufに収まる量。
+        const int inCap = inBuf.getNumSamples();
+        const int outCap = outBuf.getNumSamples();
+        int sliceCap = (int) (outCap * sampleRate / (double) kRate);
+        sliceCap = juce::jlimit (256, juce::jmax (256, inCap - 64),
+                                 sliceCap);
+        int offset = 0;
+        while (offset < num)
         {
-            if (lastGain != gain)
-                inBuf.applyGainRamp (ch, carryFrames, num, lastGain, gain);
-            else if (gain != 1.0f)
-                inBuf.applyGain (ch, carryFrames, num, gain);
-            auto* d = inBuf.getWritePointer (ch) + carryFrames;
-            for (int i = 0; i < num; ++i)
-                d[i] = sanitize (softClip (d[i]));
-        }
-        lastGain = gain;
-        const int total = carryFrames + num;
-        const float* srcL = inBuf.getReadPointer (0);
-        const float* srcR = inBuf.getReadPointer (1);
-        int outFrames = 0;
-        const float* outL = srcL;
-        const float* outR = srcR;
-        if (sampleRate == (double) kRate)
-        {
-            outFrames = total;
-            carryFrames = 0;
-        }
-        else
-        {
-            // 48kHzへ変換。補間の先読み分を次ブロックへ持ち越す。
-            const double ratio = sampleRate / (double) kRate; // 入力/出力
-            outFrames = total > 4
-                ? (int) ((total - 4) / ratio) : 0;
-            if (outBuf.getNumSamples() < outFrames)
-                outBuf.setSize (2, outFrames, false, false, true);
-            int used = 0;
-            if (outFrames > 0)
-                for (int ch = 0; ch < 2; ++ch)
-                    used = juce::jmax (used, interp[ch].process (
-                        ratio, inBuf.getReadPointer (ch),
-                        outBuf.getWritePointer (ch), outFrames, total, 0));
-            used = juce::jlimit (0, total, used);
-            carryFrames = total - used;
+            const int room = inCap - carryFrames;
+            if (room <= 0) { carryFrames = 0; continue; } // 安全弁
+            const int slice = juce::jmin (num - offset,
+                                          juce::jmin (sliceCap, room));
+            for (int ch = 0; ch < 2; ++ch)
+                inBuf.copyFrom (ch, carryFrames, vc, ch, offset, slice);
+            // VCバス音量はブロック全体でランプ(持ち越し分は適用済み)。
+            // 合算の爆音防止に別デバイス送りと同じソフトクリップ。
+            const float gainStart = lastGain + (gain - lastGain)
+                * (float) offset / (float) num;
+            const float gainEnd = lastGain + (gain - lastGain)
+                * (float) (offset + slice) / (float) num;
             for (int ch = 0; ch < 2; ++ch)
             {
-                auto* d = inBuf.getWritePointer (ch);
-                for (int i = 0; i < carryFrames; ++i)
-                    d[i] = d[used + i];
+                if (gainStart != gainEnd)
+                    inBuf.applyGainRamp (ch, carryFrames, slice,
+                                         gainStart, gainEnd);
+                else if (gainStart != 1.0f)
+                    inBuf.applyGain (ch, carryFrames, slice, gainStart);
+                auto* d = inBuf.getWritePointer (ch) + carryFrames;
+                for (int i = 0; i < slice; ++i)
+                    d[i] = sanitize (softClip (d[i]));
             }
-            outL = outBuf.getReadPointer (0);
-            outR = outBuf.getReadPointer (1);
+            const int total = carryFrames + slice;
+            if (sampleRate == (double) kRate)
+            {
+                enqueue48k (inBuf.getReadPointer (0),
+                            inBuf.getReadPointer (1), total);
+                carryFrames = 0;
+            }
+            else
+            {
+                // 48kHzへ変換。補間の先読み分を次へ持ち越す。
+                const double ratio = sampleRate / (double) kRate;
+                int outFrames = total > 4
+                    ? (int) ((total - 4) / ratio) : 0;
+                outFrames = juce::jmin (outFrames, outCap);
+                int used = 0;
+                if (outFrames > 0)
+                    for (int ch = 0; ch < 2; ++ch)
+                        used = juce::jmax (used, interp[ch].process (
+                            ratio, inBuf.getReadPointer (ch),
+                            outBuf.getWritePointer (ch), outFrames,
+                            total, 0));
+                used = juce::jlimit (0, total, used);
+                carryFrames = total - used;
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    auto* d = inBuf.getWritePointer (ch);
+                    for (int i = 0; i < carryFrames; ++i)
+                        d[i] = d[used + i];
+                }
+                enqueue48k (outBuf.getReadPointer (0),
+                            outBuf.getReadPointer (1), outFrames);
+            }
+            offset += slice;
         }
-        if (outFrames <= 0) return;
-        // リングへ書いてからwritePosを公開する(ApoSenderと同じ順序)
-        uint64_t pos = audioWritePos;
-        for (int i = 0; i < outFrames; ++i, ++pos)
-        {
-            const uint32_t slot =
-                (uint32_t) (pos % kRingFrames) * kChannels;
-            shared->ring[slot] = sanitize (outL[i]);
-            shared->ring[slot + 1] = sanitize (outR[i]);
-        }
-        audioWritePos = pos;
-        shared->writePos.store (pos, std::memory_order_release);
-        const uint64_t now = (uint64_t) GetTickCount64();
-        shared->heartbeatTick.store (now, std::memory_order_release);
-        lastWriteTick.store (now, std::memory_order_relaxed);
+        lastGain = gain;
     }
 
     static bool sharedReady (const SharedMemory* shared)
@@ -2291,28 +2352,292 @@ private:
         return hb != 0 && hb <= now && now - hb <= kHeartbeatTimeoutMs;
     }
 
+    // ワーカー専用のペーシング状態
+    struct PacingState
+    {
+        bool episodeActive = false; // enabled=1で共有へ書いている
+        bool audioSeen = false;     // 今の送信権で音声ブロック受信済み
+        uint64_t lastSeenSeq = 0;
+        uint64_t lastAudioTick = 0;
+        uint64_t sharedWritePos = 0;
+        int peakBlock48k = 0;       // 直近の最大ブロック長(48kHz換算)
+        uint64_t peakBlockTick = 0;
+        double dueAccum = 0.0;      // 書くべきフレーム数の繰り越し
+        double lastQpcSec = 0.0;
+        double backlogEma = 0.0;    // 内部滞留の平滑値(速度調整用)
+    };
+
+    static double qpcSeconds()
+    {
+        static const double freq = []
+        {
+            LARGE_INTEGER f {};
+            QueryPerformanceFrequency (&f);
+            return f.QuadPart > 0 ? (double) f.QuadPart : 1.0;
+        }();
+        LARGE_INTEGER c {};
+        QueryPerformanceCounter (&c);
+        return (double) c.QuadPart / freq;
+    }
+
+    void flushInternalRing() // ワーカー専用
+    {
+        ringReadPos.store (ringWritePos.load (std::memory_order_acquire),
+                           std::memory_order_release);
+    }
+
+    // ワーカー専用: 1回分のペーシング処理(約2ms周期で呼ばれる)。
+    // 戻り値false=別送信側に乗っ取られた/外部停止(競合として扱う)。
+    bool pacingStep (SharedMemory* shared, PacingState& ps)
+    {
+        const uint64_t nowTick = (uint64_t) GetTickCount64();
+        const double nowSec = qpcSeconds();
+        const uint64_t seq = audioBlockSeq.load (std::memory_order_acquire);
+        if (seq != ps.lastSeenSeq)
+        {
+            ps.lastSeenSeq = seq;
+            ps.lastAudioTick = nowTick;
+            ps.audioSeen = true;
+            const int block =
+                lastBlockFrames48k.load (std::memory_order_acquire);
+            if (block > ps.peakBlock48k)
+            {
+                ps.peakBlock48k = block;
+                ps.peakBlockTick = nowTick;
+            }
+            else if (block > 0 && block < ps.peakBlock48k / 2
+                     && nowTick - ps.peakBlockTick > 2000)
+            {
+                // ブロック長が恒常的に小さくなったら目標も下げる
+                ps.peakBlock48k = block;
+                ps.peakBlockTick = nowTick;
+            }
+        }
+        const int blockEst = ps.peakBlock48k > 0 ? ps.peakBlock48k : 512;
+        const int primeThreshold =
+            juce::jmin (blockEst + kMarginFrames, 8192);
+        const double targetMean = juce::jmin (
+            blockEst * 0.5 + (double) kMarginFrames, 8192.0);
+        uint64_t backlog =
+            ringWritePos.load (std::memory_order_acquire)
+            - ringReadPos.load (std::memory_order_relaxed);
+
+        if (! ps.episodeActive)
+        {
+            ps.dueAccum = 0.0;
+            ps.lastQpcSec = nowSec;
+            ps.backlogEma = (double) backlog;
+            if (! ps.audioSeen
+                || nowTick - ps.lastAudioTick > kStallSilenceMs)
+            {
+                // 音声が来ていない/途絶えた: 古い滞留を捨てて待ち直す。
+                // enabled=0のままなのでAPOは素通し(実マイク)。
+                if (backlog > 0) flushInternalRing();
+                ps.audioSeen = false;
+                status.store (statusWaitingAudio);
+                return true;
+            }
+            if (backlog < (uint64_t) primeThreshold)
+            {
+                // プライミング: バースト1回分+余裕が溜まるまで
+                // 書き始めない(書き始め直後に滞留が枯れないため)。
+                status.store (statusWaitingAudio);
+                return true;
+            }
+            // 溜まり過ぎた分は古い方を捨ててプライミング上限に
+            // 合わせる(ブロック2個分溜まってから始めると、余分が
+            // 遅延として残るか、捨て過ぎて無音挿入になるため。
+            // 開始前なので捨てても聞こえない)。
+            if (backlog > (uint64_t) primeThreshold)
+            {
+                const uint64_t discard =
+                    backlog - (uint64_t) primeThreshold;
+                ringReadPos.store (
+                    ringReadPos.load (std::memory_order_relaxed)
+                        + discard,
+                    std::memory_order_release);
+                droppedFrames.fetch_add (discard,
+                                         std::memory_order_relaxed);
+                backlog -= discard;
+            }
+            // 送信開始。書く直前に送信権を再確認する。
+            if (shared->senderPid.load (std::memory_order_acquire)
+                    != senderPidValue)
+                return false;
+            ps.sharedWritePos =
+                shared->writePos.load (std::memory_order_acquire);
+            shared->heartbeatTick.store (nowTick,
+                                         std::memory_order_relaxed);
+            shared->enabled.store (1, std::memory_order_release);
+            ps.episodeActive = true;
+            ps.dueAccum = 240.0; // 最初の小刻み書き込みをすぐ出す
+            ps.backlogEma = (double) backlog;
+            // ここから下の書き込み処理へ続く
+        }
+        else if (nowTick - ps.lastAudioTick > kStallSilenceMs)
+        {
+            // 音声ブロック途絶: 無音heartbeatの猶予を超えたので
+            // enabled=0にして実マイクへ即フェイルセーフ復帰させる。
+            // (ワーカー自体が死んだ場合はheartbeat切れ500msで復帰)
+            if (shared->senderPid.load (std::memory_order_acquire)
+                    == senderPidValue)
+                shared->enabled.store (0, std::memory_order_release);
+            ps.episodeActive = false;
+            ps.audioSeen = false;
+            flushInternalRing();
+            status.store (statusWaitingAudio);
+            return true;
+        }
+
+        // 書くべき量をQPC経過時間から決める。内部滞留の平均が
+        // 目標より多ければ最大+0.4%、少なければ-0.4%まで速度を
+        // 微調整し、ASIOクロックとQPCのずれを吸収する(APO側の
+        // 読み速度調整±0.5%の内側に収める)。
+        double dt = nowSec - ps.lastQpcSec;
+        ps.lastQpcSec = nowSec;
+        dt = juce::jlimit (0.0, 0.1, dt); // 長い停止分の繰り越し禁止
+        const double alpha = dt / (dt + 0.25); // 時定数約250ms
+        ps.backlogEma += ((double) backlog - ps.backlogEma) * alpha;
+        const double adj = juce::jlimit (
+            -0.004, 0.004, (ps.backlogEma - targetMean) * 4.17e-6);
+        ps.dueAccum += dt * (double) kRate * (1.0 + adj);
+        if (ps.dueAccum > kMaxDueFrames) ps.dueAccum = kMaxDueFrames;
+
+        // ワーカー瞬断等で滞留が過剰になったら、古い音を捨てて
+        // プライミング上限(滞留の山の頂上)へ戻す。平均目標まで
+        // 捨てると次のブロック前に枯れて無音挿入になるため。
+        if (backlog > (uint64_t) primeThreshold + 4800)
+        {
+            const uint64_t discard =
+                backlog - (uint64_t) primeThreshold;
+            ringReadPos.store (
+                ringReadPos.load (std::memory_order_relaxed) + discard,
+                std::memory_order_release);
+            droppedFrames.fetch_add (discard,
+                                     std::memory_order_relaxed);
+            backlog -= discard;
+            ps.backlogEma = (double) backlog;
+        }
+
+        const int writeFrames = juce::jmin (
+            (int) ps.dueAccum, kMaxChunkFrames);
+        if (writeFrames <= 0)
+        {
+            status.store (statusSending);
+            return true;
+        }
+        // 書く直前の最終確認: 乗っ取り・外部停止なら書かない
+        if (shared->senderPid.load (std::memory_order_acquire)
+                != senderPidValue
+            || shared->enabled.load (std::memory_order_acquire) != 1)
+            return false;
+        ps.dueAccum -= (double) writeFrames;
+
+        const int realFrames = (int) juce::jmin<uint64_t> (
+            (uint64_t) writeFrames, backlog);
+        const uint64_t readPos =
+            ringReadPos.load (std::memory_order_relaxed);
+        uint64_t pos = ps.sharedWritePos;
+        for (int i = 0; i < realFrames; ++i, ++pos)
+        {
+            const uint32_t srcSlot = (uint32_t) (
+                (readPos + (uint64_t) i) & kInternalMask) * kChannels;
+            const uint32_t dstSlot =
+                (uint32_t) (pos % kRingFrames) * kChannels;
+            shared->ring[dstSlot] = internalRing[srcSlot];
+            shared->ring[dstSlot + 1] = internalRing[srcSlot + 1];
+        }
+        if (realFrames > 0)
+            ringReadPos.store (readPos + (uint64_t) realFrames,
+                               std::memory_order_release);
+        // 内部リングが一時的に空でも無音を書く(heartbeat維持)。
+        // 音声途絶がkStallSilenceMsを超えたら上の分岐で止まる。
+        for (int i = realFrames; i < writeFrames; ++i, ++pos)
+        {
+            const uint32_t dstSlot =
+                (uint32_t) (pos % kRingFrames) * kChannels;
+            shared->ring[dstSlot] = 0.0f;
+            shared->ring[dstSlot + 1] = 0.0f;
+        }
+        ps.sharedWritePos = pos;
+        // リングへ書いてからwritePosを公開する(ApoSenderと同じ順序)
+        shared->writePos.store (pos, std::memory_order_release);
+        shared->heartbeatTick.store (nowTick,
+                                     std::memory_order_release);
+        status.store (statusSending);
+        return true;
+    }
+
     void workerLoop()
     {
+        // 約2ms周期の書き込みが遅れるとAPO側滞留が枯れるため、
+        // 通常より一段だけ優先度を上げる(音声スレッドは超えない)。
+        SetThreadPriority (GetCurrentThread(),
+                           THREAD_PRIORITY_ABOVE_NORMAL);
         HANDLE mutexHandle = nullptr;
         HANDLE mapHandle = nullptr;
         SharedMemory* shared = nullptr;
+        PacingState pacing;
+        // 約2ms周期の待ち。高分解能タイマ(Win10 1803以降)を使う。
+        // 使えない環境ではSleepの起床が約15ms刻みになり、書く量を
+        // QPC経過で決めてもチャンク間隔が開いてAPO側滞留が枯れ
+        // 得るため、winmmのtimeBeginPeriod(1)で起床精度を上げる
+        // (動的ロードなのでリンク追加は不要。終了時に必ず戻す)。
+        HANDLE timerHandle = CreateWaitableTimerExW (
+            nullptr, nullptr, 0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/,
+            TIMER_ALL_ACCESS);
+        using TimePeriodFn = UINT (WINAPI*) (UINT);
+        HMODULE winmm = nullptr;
+        TimePeriodFn timeEndPeriodFn = nullptr;
+        if (timerHandle == nullptr)
+        {
+            winmm = LoadLibraryW (L"winmm.dll");
+            if (winmm != nullptr)
+            {
+                auto beginFn = (TimePeriodFn) GetProcAddress (
+                    winmm, "timeBeginPeriod");
+                timeEndPeriodFn = (TimePeriodFn) GetProcAddress (
+                    winmm, "timeEndPeriod");
+                if (beginFn == nullptr || beginFn (1) != 0)
+                {
+                    timeEndPeriodFn = nullptr;
+                    FreeLibrary (winmm);
+                    winmm = nullptr;
+                }
+            }
+        }
+        auto waitStep = [&]
+        {
+            if (timerHandle != nullptr)
+            {
+                LARGE_INTEGER due {};
+                due.QuadPart = -20000; // 2ms(100ns単位、相対)
+                if (SetWaitableTimer (timerHandle, &due, 0,
+                                      nullptr, nullptr, FALSE))
+                {
+                    WaitForSingleObject (timerHandle, 50);
+                    return;
+                }
+            }
+            Sleep (2);
+        };
         auto closeAll = [&]
         {
             if (shared != nullptr) UnmapViewOfFile (shared);
             if (mapHandle != nullptr) CloseHandle (mapHandle);
             if (mutexHandle != nullptr) CloseHandle (mutexHandle);
             shared = nullptr; mapHandle = nullptr; mutexHandle = nullptr;
+            sharedPtr = nullptr;
         };
         auto stopClaim = [&]
         {
-            // 音声側の書き込みが終わるまで待ってからenabledを落とす。
+            // 音声側の投入が終わるまで待ってからenabledを落とす。
             // 先に落とすと別送信側が掴んだ直後に旧ブロックが混ざる。
             if (state.load() == 1)
             {
                 state.store (2);
-                // 音声ブロックは通常数ms。解放済みへ書く事故より
-                // 待つ方を選ぶ(止まったままならheartbeat切れで
-                // APO側は実マイクへ戻る)。
+                // 音声ブロックは通常数ms。止まったままなら
+                // heartbeat切れでAPO側は実マイクへ戻る。
                 while (inFlight.load() > 0)
                     Sleep (1);
             }
@@ -2320,8 +2645,9 @@ private:
                 && shared->senderPid.load (std::memory_order_acquire)
                        == GetCurrentProcessId())
                 shared->enabled.store (0, std::memory_order_release);
+            pacing = PacingState {};
+            flushInternalRing();
             state.store (0);
-            sharedPtr = nullptr;
             closeAll();
         };
         while (! quit.load())
@@ -2337,22 +2663,29 @@ private:
             }
             if (state.load() == 1)
             {
-                // 送信中: 乗っ取り・外部停止を見張る
-                if (shared == nullptr
-                    || shared->senderPid.load (std::memory_order_acquire)
+                // 送信権保持中: 乗っ取り・形式破壊を見張りながら
+                // 小刻みにペーシング書き込みする(v0.61.2)。
+                if (shared == nullptr || ! sharedReady (shared)
+                    || shared->senderPid.load (
+                           std::memory_order_acquire)
                            != GetCurrentProcessId()
-                    || shared->enabled.load (std::memory_order_acquire) != 1)
+                    || (pacing.episodeActive
+                        && shared->enabled.load (
+                               std::memory_order_acquire) != 1))
                 {
                     stopClaim();
                     status.store (statusConflict);
                     Sleep (500);
                     continue;
                 }
-                const uint64_t now = (uint64_t) GetTickCount64();
-                const uint64_t last = lastWriteTick.load();
-                status.store (last != 0 && now >= last && now - last <= 500
-                                  ? statusSending : statusWaitingAudio);
-                Sleep (100);
+                if (! pacingStep (shared, pacing))
+                {
+                    stopClaim();
+                    status.store (statusConflict);
+                    Sleep (500);
+                    continue;
+                }
+                waitStep();
                 continue;
             }
             // 送信権の取得を試みる(失敗したら待って再試行)
@@ -2460,22 +2793,29 @@ private:
                 Sleep (1000);
                 continue;
             }
-            // 送信権を取る。別セッション同時claimの窓は音声側の
-            // senderPid照合と100ms監視で最大約1ブロック〜100msに
-            //  bounded(許容。Globalミューテックス化は将来課題)。
+            // 送信権を取る。別セッション同時claimの窓はワーカーの
+            // senderPid照合(約2ms周期)でbounded(許容。Global
+            // ミューテックス化は将来課題)。
             // writePosはリセットしない(消費者側の
             // 読み位置が単調な通し番号として意味を持ち続けるため)。
+            // v0.61.2: enabledはまだ立てない。音声が溜まって
+            // プライミングが済んでからpacingStepが立てる
+            // (音声デバイス停止中に無音でマイクを差し替えない)。
             senderPidValue = GetCurrentProcessId();
             shared->senderPid.store (senderPidValue,
                                      std::memory_order_relaxed);
-            shared->heartbeatTick.store (now, std::memory_order_relaxed);
-            shared->enabled.store (1, std::memory_order_release);
-            audioWritePos =
+            shared->heartbeatTick.store (0, std::memory_order_relaxed);
+            shared->enabled.store (0, std::memory_order_release);
+            pacing = PacingState {};
+            pacing.lastSeenSeq =
+                audioBlockSeq.load (std::memory_order_acquire);
+            pacing.sharedWritePos =
                 shared->writePos.load (std::memory_order_acquire);
-            lastWriteTick.store (0);
+            flushInternalRing();
+            lastBlockFrames48k.store (0, std::memory_order_relaxed);
             resetPending.store (true);
             sharedPtr = shared;
-            state.store (1); // sharedPtr等の公開を兼ねる
+            state.store (1); // 音声側の投入開始を許可
             status.store (statusWaitingAudio);
         }
         if (state.load() == 1 || shared != nullptr
@@ -2483,6 +2823,9 @@ private:
             stopClaim();
         else
             closeAll();
+        if (timerHandle != nullptr) CloseHandle (timerHandle);
+        if (timeEndPeriodFn != nullptr) timeEndPeriodFn (1);
+        if (winmm != nullptr) FreeLibrary (winmm);
     }
    #endif // JUCE_WINDOWS
 };
@@ -3558,6 +3901,7 @@ public:
             "ASIO・排他・別デバイス入力で使ってください。"
             "VCバスをデバイスにも割り当てていると両方へ送られます。"
             "起動・プロファイル切替ではOFFに戻ります（毎回手動でONしてください）。"
+            "平滑化のためVC側へ約15〜60msの追加遅延が入ります（ASIOブロックが大きいほど増えます）。"
             "ハウリングしたらすぐOFFにしてください。"));
         apoVcToggle.onClick = [this]
         { apoVcSender.setDesired (apoVcToggle.getToggleState()); };
