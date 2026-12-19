@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LatencyProbe VERSION 0.61.2)
+project(LatencyProbe VERSION 0.62.0)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -47,9 +47,35 @@ if(MSVC)
 endif()
 if(WIN32)
   # アプリ音声取り込み(プロセスループバック, v0.30)用。
-  # advapi32はVCバス→APO送信(v0.61)の
-  # ConvertStringSecurityDescriptorToSecurityDescriptorW用。
-  target_link_libraries(LatencyProbe PRIVATE mmdevapi ole32 advapi32)
+  # advapi32はVCバス→APO送信(v0.61)とAPO自動導入(v0.62)の
+  # レジストリ/DACL操作用。shell32はUAC昇格(ShellExecuteExW)と
+  # 引数解析(CommandLineToArgvW)用。
+  target_link_libraries(LatencyProbe PRIVATE mmdevapi ole32 advapi32 shell32)
+
+  # APO自動導入(v0.62): apo-probe v0.2.0 のDLLをビルドし、exeへ
+  # RCDATAリソースとして埋め込む。配布物はexe単体のままで済み、
+  # workflowのupload対象(exeだけ)を変えずに済む。導入時は
+  # ApoInstaller.h がリソースから展開してProgram Filesへ置く。
+  # 静的CRT必須: audiodg(SYSTEM)が読むDLLをVC++再頒布に依存させない。
+  # マニフェスト埋め込み禁止もAPOの作法通り(apo-probeと同じ)。
+  add_library(ApoProbeDll SHARED Source/Apo/ApoProbe.cpp Source/Apo/ApoProbe.def)
+  set_target_properties(ApoProbeDll PROPERTIES
+    OUTPUT_NAME ApoProbe
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  target_compile_definitions(ApoProbeDll PRIVATE NOMINMAX UNICODE _UNICODE)
+  target_link_libraries(ApoProbeDll PRIVATE ole32 advapi32)
+  if(MSVC)
+    target_link_options(ApoProbeDll PRIVATE /MANIFEST:NO)
+    target_compile_options(ApoProbeDll PRIVATE /utf-8)
+  endif()
+  # 生成.rcがDLLの実パスを指す。file(GENERATE)はジェネレータ式を
+  # 展開でき、add_dependenciesでDLL→rcコンパイルの順序を保証する。
+  # パスはスラッシュ区切りに変換する(.rcの文字列ではバックスラッシュが
+  # エスケープとして解釈され、DLLを見つけられない可能性があるため)。
+  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc"
+    CONTENT "101 RCDATA \"$<PATH:CMAKE_PATH,$<TARGET_FILE:ApoProbeDll>>\"\n")
+  target_sources(LatencyProbe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc")
+  add_dependencies(LatencyProbe ApoProbeDll)
 endif()
 target_link_libraries(LatencyProbe PRIVATE
   juce::juce_audio_utils

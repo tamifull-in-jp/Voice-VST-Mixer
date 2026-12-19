@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <rubberband/RubberBandStretcher.h> // v0.49 速度/音程変換
@@ -19,7 +20,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.61.2";
+static constexpr const char* kAppVersion = "0.62.0";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -2830,6 +2831,10 @@ private:
    #endif // JUCE_WINDOWS
 };
 
+// APO自動導入(v0.62): 設定「出力分け」タブの導入/元に戻す。
+// windows.hは上のVCバス→APO送信節で取り込み済み。
+#include "ApoInstaller.h"
+
 // ===== アプリ音声取り込み(v0.30) =====
 // Windowsのプロセスループバック(Win10 2004以降)で、ソフト単位
 // (ブラウザ/Discord/ゲーム等)の音声をチャンネル入力として取り込む。
@@ -3894,7 +3899,7 @@ public:
         apoVcToggle.setToggleState (false, juce::dontSendNotification);
         apoVcToggle.setTooltip (juce::String::fromUTF8 (
             "VCバスの音を、実マイクに挟んだAPO経由でDiscord／ゲームVCへ送ります"
-            "（仮想ケーブル不要。APOのインストールが別途必要です）。"
+            "（仮想ケーブル不要。APOはこのタブ下部の「APOを導入」で入れられます）。"
             "ONの間、相手には実マイクの素の声ではなくVCバスの音が届きます"
             "（VC送りが0のチャンネルは無音になります）。"
             "注意: 入力がAPOを入れたマイクと同じ共有モード取得だとループします。"
@@ -3909,6 +3914,42 @@ public:
         apoStatusLabel.setJustificationType (juce::Justification::centredLeft);
         apoStatusLabel.setText (juce::String::fromUTF8 ("APO送信: OFF"),
                                 juce::dontSendNotification);
+        // APO自動導入(v0.62): 設定「出力分け」タブ下部。状態は導入記録
+        // (レジストリ)から読むので、別ツールで導入済みでも表示できる。
+        apoInstallTitleLabel.setText (
+            juce::String::fromUTF8 ("APO導入（VC送信の受け口）"),
+            juce::dontSendNotification);
+        apoInstallTitleLabel.setFont (ui::fontHeading());
+        apoMicLabel.setText (juce::String::fromUTF8 ("対象マイク"),
+                             juce::dontSendNotification);
+        apoMicLabel.setFont (ui::fontBodyBold());
+        apoMicLabel.setJustificationType (juce::Justification::centredLeft);
+        apoMicBox.setTooltip (juce::String::fromUTF8 (
+            "Discord／ゲームVCでマイクとして選ぶ実マイクです。"
+            "このマイクのLFXスロットにAPOを入れます。"
+            "有効なマイクを選んでください。"));
+        apoInstallStatusLabel.setFont (ui::fontSmall());
+        apoInstallStatusLabel.setJustificationType (juce::Justification::topLeft);
+        apoInstallButton.setTooltip (juce::String::fromUTF8 (
+            "選んだマイクにAPOを導入します（管理者確認が出ます）。"
+            "触る設定はバックアップされ、「元に戻す」で戻せます。"
+            "既存のドライバAPOは上書きしません。導入後はPC再起動が必要です。"));
+        apoInstallButton.onClick = [this] { confirmApoInstall(); };
+        apoUninstallButton.setTooltip (juce::String::fromUTF8 (
+            "導入前の設定に戻します（管理者確認が出ます）。"
+            "反映にはPC再起動が必要です。"));
+        apoUninstallButton.onClick = [this] { confirmApoUninstall(); };
+        apoInstallRefreshButton.setTooltip (juce::String::fromUTF8 (
+            "マイク一覧と導入状態を取り直します。"));
+        apoInstallRefreshButton.onClick = [this] { refreshApoInstallUi(); };
+        apoInstallNoteLabel.setText (
+            juce::String::fromUTF8 (
+                "導入／元に戻すの後は、PCを再起動してください（反映に必要です）。"),
+            juce::dontSendNotification);
+        apoInstallNoteLabel.setFont (ui::fontSmallBold());
+        apoInstallNoteLabel.setColour (juce::Label::textColourId, ui::yellow);
+        apoInstallNoteLabel.setJustificationType (juce::Justification::centredLeft);
+        refreshApoInstallUi();
         // 初回チュートリアル(v0.34): 上部からいつでも再表示できる
         tutorialButton.setTooltip (juce::String::fromUTF8 ("使い方"));
         tutorialButton.onClick = [this] { openTutorial(); };
@@ -4594,6 +4635,7 @@ public:
         // 完了通知が破棄後に届いても触らないよう生存フラグを落とす。
         stopRemotePad(); // スマホPADサーバ停止(v0.37)
         scanAlive->store (false);
+        apoInstallAlive->store (false); // v0.62 導入結果の通知を止める
         scanCancel.store (true);
         if (scanThread.joinable()) scanThread.join();
         removeKeyListener (this);
@@ -5801,11 +5843,238 @@ public:
         win = std::make_unique<SettingsWindow> (*this, c);
     }
 
+
+    // ===== APO自動導入(v0.62) =====
+    // 状態表示とボタンの有効/無効を導入記録に合わせる。導入/復元は
+    // 管理者確認と待ちがあるため別スレッドで実行し、結果だけ戻す。
+    void refreshApoInstallUi()
+    {
+        if (apoInstallBusy) return;
+        const auto st = apoInstall::queryState();
+        apoInstallStateCache = st;
+        const int prevId = apoMicBox.getSelectedId();
+        const std::wstring prevGuid =
+            prevId >= 1 && prevId <= (int) apoMicGuids.size()
+                ? apoMicGuids[(size_t) prevId - 1] : std::wstring();
+        apoMicBox.clear (juce::dontSendNotification);
+        apoMicGuids.clear();
+        int selectId = 0, firstActiveId = 0;
+        for (size_t i = 0; i < st.endpoints.size(); ++i)
+        {
+            const auto& ep = st.endpoints[i];
+            const char* stateText = ep.state == 1 ? "［有効］"
+                                  : ep.state == 2 ? "［無効］"
+                                  : ep.state == 4 ? "［接続なし］"
+                                  : ep.state == 8 ? "［抜かれている］"
+                                                  : "［不明］";
+            apoMicBox.addItem (juce::String::fromUTF8 (ep.name.c_str())
+                                   + juce::String::fromUTF8 (stateText),
+                               (int) i + 1);
+            apoMicGuids.push_back (ep.guid);
+            if (firstActiveId == 0 && ep.state == 1)
+                firstActiveId = (int) i + 1;
+            if (! st.endpointGuid.empty()
+                && ep.guid == st.endpointGuid)
+                selectId = (int) i + 1;
+            else if (selectId == 0 && ! prevGuid.empty()
+                     && ep.guid == prevGuid)
+                selectId = (int) i + 1;
+        }
+        if (selectId == 0) selectId = firstActiveId;
+        if (selectId == 0 && ! st.endpoints.empty()) selectId = 1;
+        if (selectId > 0)
+            apoMicBox.setSelectedId (selectId, juce::dontSendNotification);
+
+        juce::String status;
+        juce::Colour colour = ui::text;
+        bool canInstall = false, canUninstall = false, canSelectMic = false;
+        if (! st.supported)
+        {
+            status = juce::String::fromUTF8 ("状態: APO導入はWindowsでのみ使えます。");
+        }
+        else if (st.incomplete)
+        {
+            status = juce::String::fromUTF8 (
+                "状態: 導入記録が不完全です（自動では触りません）。\n"
+                "記録は残してあります。この表示を報告してください。");
+            colour = ui::yellow;
+        }
+        else if (st.installed)
+        {
+            status = juce::String::fromUTF8 ("状態: 導入済み — ")
+                     + juce::String::fromUTF8 (st.endpointName.c_str())
+                     + juce::String::fromUTF8 ("（")
+                     + juce::String::fromUTF8 (st.slotName.c_str())
+                     + juce::String::fromUTF8 ("）");
+            if (st.slotRewritten)
+            {
+                status += juce::String::fromUTF8 (
+                    "\n※スロットが書き換わっています。「元に戻す」で確認が出ます。");
+                colour = ui::yellow;
+            }
+            else if (! st.slotMatches)
+            {
+                status += juce::String::fromUTF8 (
+                    "\n※スロット実値が一致しません。再起動前か確認してください。");
+                colour = ui::yellow;
+            }
+            else if (! st.dllExists)
+            {
+                status += juce::String::fromUTF8 (
+                    "\nDLLが見つかりません。「元に戻す」→PC再起動→「APOを導入」で入れ直してください。");
+                colour = ui::yellow;
+            }
+            else
+            {
+                status += juce::String::fromUTF8 (
+                    "\nDLL: あり。入れ直しは「元に戻す」→PC再起動→「APOを導入」の順です。");
+                colour = ui::green;
+            }
+            canUninstall = true;
+        }
+        else if (st.orphan)
+        {
+            status = juce::String::fromUTF8 (
+                "状態: 記録なしでAPOが入っています（自動では触りません）。\n"
+                "二重導入を避けるため「APOを導入」は止めています。");
+            colour = ui::yellow;
+        }
+        else
+        {
+            status = juce::String::fromUTF8 ("状態: 未導入\n")
+                     + juce::String::fromUTF8 (st.endpoints.empty()
+                         ? "録音デバイスが見つかりません。"
+                         : "対象マイクを選んで「APOを導入」を押してください（管理者確認が出ます）。");
+            canInstall = selectId > 0;
+            canSelectMic = selectId > 0;
+        }
+        apoInstallStatusLabel.setText (status, juce::dontSendNotification);
+        apoInstallStatusLabel.setColour (juce::Label::textColourId, colour);
+        apoInstallButton.setEnabled (canInstall);
+        apoUninstallButton.setEnabled (canUninstall);
+        apoMicBox.setEnabled (canSelectMic);
+        apoInstallRefreshButton.setEnabled (true);
+    }
+
+    void confirmApoInstall()
+    {
+        if (apoInstallBusy) return;
+        const int id = apoMicBox.getSelectedId();
+        if (id < 1 || id > (int) apoMicGuids.size()) return;
+        const std::wstring guid = apoMicGuids[(size_t) id - 1];
+        auto* alert = new juce::AlertWindow (
+            juce::String::fromUTF8 ("APOを導入"),
+            juce::String::fromUTF8 ("「") + apoMicBox.getText()
+                + juce::String::fromUTF8 (
+                    "」にAPOを導入します。\n"
+                    "・管理者確認（UAC）が出たら許可してください\n"
+                    "・触る設定はバックアップされ「元に戻す」で戻せます\n"
+                    "・未署名APOのため、Windowsの保護付きオーディオ"
+                    "（DisableProtectedAudioDG）を無効化します"
+                    "（「元に戻す」で戻ります）\n"
+                    "・ゲインは1.000（素通し）にそろえます"
+                    "（元の値はバックアップされます）\n"
+                    "・既存のドライバAPOは上書きしません\n"
+                    "・導入後はPC再起動が必要です\n\n続けますか？"),
+            juce::AlertWindow::QuestionIcon);
+        alert->addButton (juce::String::fromUTF8 ("導入する"), 1);
+        alert->addButton (juce::String::fromUTF8 ("やめる"), 0);
+        alert->enterModalState (true,
+            juce::ModalCallbackFunction::create ([this, alert, guid] (int result)
+            {
+                delete alert;
+                if (result == 1) runApoOperation (true, guid, false);
+            }), false);
+    }
+
+    void confirmApoUninstall()
+    {
+        if (apoInstallBusy) return;
+        auto* alert = new juce::AlertWindow (
+            juce::String::fromUTF8 ("元に戻す"),
+            juce::String::fromUTF8 ("「")
+                + juce::String::fromUTF8 (apoInstallStateCache.endpointName.c_str())
+                + juce::String::fromUTF8 (
+                    "」のAPOを外し、導入前の設定に戻します。\n"
+                    "・管理者確認（UAC）が出たら許可してください\n"
+                    "・反映にはPC再起動が必要です\n\n続けますか？"),
+            juce::AlertWindow::QuestionIcon);
+        alert->addButton (juce::String::fromUTF8 ("元に戻す"), 1);
+        alert->addButton (juce::String::fromUTF8 ("やめる"), 0);
+        alert->enterModalState (true,
+            juce::ModalCallbackFunction::create ([this, alert] (int result)
+            {
+                delete alert;
+                if (result == 1) runApoOperation (false, std::wstring(), false);
+            }), false);
+    }
+
+    void runApoOperation (bool install, std::wstring guid, bool force)
+    {
+        if (apoInstallBusy) return;
+        apoInstallBusy = true;
+        apoInstallButton.setEnabled (false);
+        apoUninstallButton.setEnabled (false);
+        apoInstallRefreshButton.setEnabled (false);
+        apoMicBox.setEnabled (false);
+        apoInstallStatusLabel.setText (
+            juce::String::fromUTF8 ("処理中…（管理者確認が出たら許可してください）"),
+            juce::dontSendNotification);
+        apoInstallStatusLabel.setColour (juce::Label::textColourId, ui::text);
+        auto alive = apoInstallAlive;
+        std::thread ([this, alive, install, guid, force]
+        {
+            const auto result = install ? apoInstall::runInstall (guid, force)
+                                        : apoInstall::runUninstall (force);
+            if (! alive->load()) return;
+            juce::MessageManager::callAsync (
+                [this, alive, install, guid, result]
+                {
+                    if (! alive->load()) return;
+                    finishApoOperation (install, guid, result);
+                });
+        }).detach();
+    }
+
+    void finishApoOperation (bool install, const std::wstring& guid,
+                             const apoInstall::Result& result)
+    {
+        apoInstallBusy = false;
+        refreshApoInstallUi();
+        if (result.code == apoInstall::codeNeedsForce)
+        {
+            auto* alert = new juce::AlertWindow (
+                juce::String::fromUTF8 (install ? "APO導入の確認" : "元に戻す確認"),
+                juce::String::fromUTF8 (result.message.c_str())
+                    + (apoInstall::isAdmin()
+                           ? juce::String()
+                           : juce::String::fromUTF8 ("\n（もう一度管理者確認が出ます）")),
+                juce::AlertWindow::WarningIcon);
+            alert->addButton (juce::String::fromUTF8 (
+                                  install ? "それでも導入する" : "それでも元に戻す"), 1);
+            alert->addButton (juce::String::fromUTF8 ("やめる"), 0);
+            alert->enterModalState (true,
+                juce::ModalCallbackFunction::create (
+                    [this, alert, install, guid] (int chosen)
+                    {
+                        delete alert;
+                        if (chosen == 1) runApoOperation (install, guid, true);
+                    }), false);
+            return;
+        }
+        juce::AlertWindow::showMessageBoxAsync (
+            result.code == apoInstall::codeOk ? juce::AlertWindow::InfoIcon
+                                              : juce::AlertWindow::WarningIcon,
+            juce::String::fromUTF8 (install ? "APOを導入" : "元に戻す"),
+            juce::String::fromUTF8 (result.message.c_str()));
+    }
+
     // メイン設定窓(v0.30): デバイス設定・バッファ提案・遅延内訳を集約。
     // 部品そのものを移すので二重管理・同期ずれが無い。
     void openMainSettings()
     {
         populateOutputDevices(); // 後から接続した出力デバイスも一覧に出す(v0.34)
+        refreshApoInstallUi();   // APO導入状態を取り直す(v0.62)
         if (mainSettingsWindow != nullptr)
         {
             mainSettingsWindow->setVisible (true);
@@ -5866,6 +6135,27 @@ public:
                             owner.apoVcToggle.setBounds (r.removeFromLeft (360));
                             owner.apoStatusLabel.setBounds (r);
                         }
+                        {   // APO自動導入(v0.62)
+                            area.removeFromTop (14);
+                            owner.apoInstallTitleLabel.setBounds (
+                                area.removeFromTop (36));
+                            auto r = area.removeFromTop (48);
+                            owner.apoMicLabel.setBounds (r.removeFromLeft (150));
+                            owner.apoMicBox.setBounds (r.reduced (0, 4));
+                            owner.apoInstallStatusLabel.setBounds (
+                                area.removeFromTop (56));
+                            auto br = area.removeFromTop (52);
+                            owner.apoInstallButton.setBounds (
+                                br.removeFromLeft (200).reduced (0, 4));
+                            br.removeFromLeft (12);
+                            owner.apoUninstallButton.setBounds (
+                                br.removeFromLeft (200).reduced (0, 4));
+                            br.removeFromLeft (12);
+                            owner.apoInstallRefreshButton.setBounds (
+                                br.removeFromLeft (200).reduced (0, 4));
+                            owner.apoInstallNoteLabel.setBounds (
+                                area.removeFromTop (40));
+                        }
                     }
                     else if (notePtr != nullptr)
                         notePtr->setBounds (area);
@@ -5900,6 +6190,14 @@ public:
                 }
                 busPage->addAndMakeVisible (owner.apoVcToggle); // v0.61
                 busPage->addAndMakeVisible (owner.apoStatusLabel);
+                busPage->addAndMakeVisible (owner.apoInstallTitleLabel); // v0.62
+                busPage->addAndMakeVisible (owner.apoMicLabel);
+                busPage->addAndMakeVisible (owner.apoMicBox);
+                busPage->addAndMakeVisible (owner.apoInstallStatusLabel);
+                busPage->addAndMakeVisible (owner.apoInstallButton);
+                busPage->addAndMakeVisible (owner.apoUninstallButton);
+                busPage->addAndMakeVisible (owner.apoInstallRefreshButton);
+                busPage->addAndMakeVisible (owner.apoInstallNoteLabel);
                 note.setMultiLine (true);
                 note.setReadOnly (true);
                 note.setScrollbarsShown (true);
@@ -5916,7 +6214,7 @@ public:
                     "【出力分け（耳／配信／VC）】\n"
                     "・配信バス=仮想ケーブル→OBSのマイク\n"
                     "・VCバス=別の仮想ケーブル→Discordのマイク\n"
-                    "・または出力分けタブ下部の「VCバスをAPOへ送る」で実マイク経由（仮想ケーブル不要、APO導入が別途必要）\n"
+                    "・または出力分けタブ下部の「VCバスをAPOへ送る」で実マイク経由（仮想ケーブル不要。APOは同タブの「APOを導入」で入れる）\n"
                     "・仮想デバイスは一覧先頭に★で出る\n"
                     "・見つからなければ仮想ケーブルの導入が必要（同梱なし）\n\n"
                     "【注意】\n"
@@ -5935,7 +6233,7 @@ public:
                 addAndMakeVisible (tabs);
                 setWantsKeyboardFocus (true); // 設定窓でもホットキー(v0.36.1)
                 addKeyListener (&owner);
-                setSize (880, 760); // v0.35 タブ化(旧800x980から縦を縮小)
+                setSize (880, 860); // v0.35 タブ化、v0.62 APO導入欄の分だけ縦を伸ばした
             }
             void resized() override { tabs.setBounds (getLocalBounds()); }
         };
@@ -14475,6 +14773,21 @@ private:
         juce::String::fromUTF8 ("VCバスをAPOへ送る（Discord／ゲームVC）") };
     juce::Label apoStatusLabel;
     ApoVcSender apoVcSender;
+    // APO自動導入(v0.62): 設定「出力分け」タブ下部
+    juce::Label apoInstallTitleLabel, apoMicLabel;
+    juce::Label apoInstallStatusLabel, apoInstallNoteLabel;
+    juce::ComboBox apoMicBox;
+    juce::TextButton apoInstallButton {
+        juce::String::fromUTF8 ("APOを導入") };
+    juce::TextButton apoUninstallButton {
+        juce::String::fromUTF8 ("元に戻す") };
+    juce::TextButton apoInstallRefreshButton {
+        juce::String::fromUTF8 ("状態を再確認") };
+    std::vector<std::wstring> apoMicGuids; // コンボ項目id-1が添字
+    apoInstall::State apoInstallStateCache;
+    bool apoInstallBusy = false;
+    std::shared_ptr<std::atomic<bool>> apoInstallAlive {
+        std::make_shared<std::atomic<bool>> (true) };
     std::unique_ptr<juce::DocumentWindow> mainSettingsWindow;
     juce::ToggleButton autoStartToggle { juce::String::fromUTF8 ("自動起動") };
     juce::Label soloStatusLabel;
@@ -14709,6 +15022,11 @@ public:
     const juce::String getApplicationVersion() override { return kAppVersion; }
     void initialise (const juce::String&) override
     {
+        // APO自動導入の昇格子(v0.62): GUIを開かず導入/復元だけして
+        // 終了する(通常起動では引数が合わず素通りする)。
+        int helperExitCode = 0;
+        if (apoInstall::handleHelperCommandLine (helperExitCode))
+            std::_Exit (helperExitCode);
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)
         // タイトルにバージョンを出す（古いexeを起動していないか一目で分かるように）
         mainWindow.reset (new MainWindow (getApplicationName() + " v" + getApplicationVersion()));
