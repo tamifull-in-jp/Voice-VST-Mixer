@@ -16,7 +16,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.57.2";
+static constexpr const char* kAppVersion = "0.58.0";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -644,11 +644,15 @@ public:
 class IconButton : public juce::TextButton
 {
 public:
-    enum class Kind { device, mute, solo, close, minus, plus, refresh, sync, trash,
-                      clearAll, openWindow, power, up, down, save, swap,
-                      copy, gridPlus, grid, help, musicPlus };
+    enum class Kind { gear, mute, solo, direct, ear, stream, vc, close, minus,
+                      plus, refresh, sync, trash, clearAll, openWindow, power,
+                      up, down, save, swap, copy, gridPlus, grid, help,
+                      musicPlus };
     explicit IconButton (Kind k) : kind (k) { setComponentID ("icon"); }
     void setKind (Kind k) { if (kind != k) { kind = k; repaint(); } }
+    // OFF時のアイコン色指定(v0.58)。レイヤーボタンはOFFでも
+    // 状態色(耳シアン/配紫/VC緑)で出し、ONは白+状態色背景にする。
+    void setOffIconColour (juce::Colour c) { offColour = c; useOffColour = true; repaint(); }
     void paintButton (juce::Graphics& g, bool highlighted, bool down) override
     {
         auto& lf = getLookAndFeel();
@@ -660,7 +664,8 @@ public:
         const float r = juce::jmin (area.getWidth(), area.getHeight()) * 0.30f;
         const float lw = juce::jmax (2.0f, r * 0.30f); // 線の太さ
         const auto col = isEnabled()
-            ? (getToggleState() ? juce::Colours::white : ui::text)
+            ? (getToggleState() ? juce::Colours::white
+                                : (useOffColour ? offColour : ui::text))
             : ui::muted.withAlpha (0.6f);
         g.setColour (col);
         auto line = [&] (float x1, float y1, float x2, float y2)
@@ -715,22 +720,33 @@ public:
         };
         switch (kind)
         {
-            case Kind::device:
+            case Kind::gear:
             {
-                // デバイス/オーディオIF(v0.57.1 たみ指定): 丸い歯車は
-                // 設定と連想しにくいため、筐体+つまみ2個+ジャックにする。
-                g.drawRoundedRectangle (cx - r * 1.22f, cy - r * 0.88f,
-                                        r * 2.44f, r * 1.76f, r * 0.28f, lw);
-                for (float kx : { cx - r * 0.62f, cx + r * 0.18f })
+                // 設定の歯車(v0.58 たみ指定): デバイス図形(v0.57.1)は
+                // 何か分からなかったため、記号文字ではなく図形描画の
+                // 歯車に戻す。8枚歯+中央の穴(偶奇塗りで背景を透かす)。
+                juce::Path gearPath;
+                gearPath.setUsingNonZeroWinding (false);
+                for (int i = 0; i < 8; ++i)
                 {
-                    g.drawEllipse (kx - r * 0.34f, cy - r * 0.34f,
-                                   r * 0.68f, r * 0.68f, lw * 0.9f);
-                    line (kx, cy, kx + r * 0.22f, cy - r * 0.22f);
+                    const float a = (float) i * juce::MathConstants<float>::pi * 0.25f;
+                    const float offs[6] = { -0.30f, -0.16f, -0.13f,
+                                             0.13f,  0.16f,  0.30f };
+                    const float rads[6] = { 0.78f, 0.78f, 1.08f,
+                                            1.08f, 0.78f, 0.78f };
+                    for (int j = 0; j < 6; ++j)
+                    {
+                        const float ang = a + offs[j];
+                        const float px = cx + r * rads[j] * std::sin (ang);
+                        const float py = cy - r * rads[j] * std::cos (ang);
+                        if (i == 0 && j == 0) gearPath.startNewSubPath (px, py);
+                        else                  gearPath.lineTo (px, py);
+                    }
                 }
-                g.fillEllipse (cx + r * 0.78f, cy - r * 0.18f,
-                               r * 0.36f, r * 0.36f); // ジャック/LED
-                line (cx - r * 0.92f, cy + r * 0.58f,
-                      cx + r * 0.92f, cy + r * 0.58f); // 下辺の溝
+                gearPath.closeSubPath();
+                gearPath.addEllipse (cx - r * 0.38f, cy - r * 0.38f,
+                                     r * 0.76f, r * 0.76f);
+                g.fillPath (gearPath);
                 break;
             }
             case Kind::mute:
@@ -770,6 +786,96 @@ public:
                             cx + r * 1.18f, baseY + r * 0.12f, lw * 0.7f);
                 break;
             }
+            case Kind::direct:
+            {
+                // DIRECT(v0.58 たみ指定): 並列回路のバイパス図。
+                // 下のまっすぐな矢印が素の声の経路で、上の箱(FX)には
+                // ×が付く。箱が潰れないようこのアイコンだけ1.25倍で描く。
+                const float rr = r * 1.25f;
+                const float bw = lw * 0.7f;
+                auto pt = [&] (float x, float y)
+                { return juce::Point<float> (cx + x * rr, cy + y * rr); };
+                auto seg = [&] (float x1, float y1, float x2, float y2, float w)
+                { g.drawLine (juce::Line<float> (pt (x1, y1), pt (x2, y2)), w); };
+                // 上の分岐(FXを通る経路)
+                seg (-0.85f, 0.55f, -0.85f, -0.55f, bw);
+                seg (-0.85f, -0.55f, -0.5f, -0.55f, bw);
+                seg ( 0.5f,  -0.55f,  0.85f, -0.55f, bw);
+                seg ( 0.85f, -0.55f,  0.85f,  0.55f, bw);
+                g.drawRoundedRectangle (cx - rr * 0.5f, cy - rr * 1.05f,
+                                        rr * 1.0f, rr * 1.0f, rr * 0.12f, bw);
+                g.setColour (getToggleState() ? juce::Colours::white : ui::red);
+                seg (-0.27f, -0.82f, 0.27f, -0.28f, lw * 0.8f);
+                seg ( 0.27f, -0.82f, -0.27f, -0.28f, lw * 0.8f);
+                g.setColour (col);
+                // 下のまっすぐな矢印(素の声)
+                seg (-1.18f, 0.55f, 0.85f, 0.55f, lw * 0.9f);
+                arrowHead (cx + rr * 1.22f, cy + rr * 0.55f,
+                           1.0f, 0.0f, rr * 0.42f);
+                for (float jx : { -0.85f, 0.85f })
+                    g.fillEllipse (cx + jx * rr - rr * 0.12f,
+                                   cy + rr * 0.43f, rr * 0.24f, rr * 0.24f);
+                break;
+            }
+            case Kind::ear:
+            {
+                // 耳レイヤー(v0.58): 耳の輪郭+内側のうねり。
+                auto pt = [&] (float x, float y)
+                { return juce::Point<float> (cx + x * r, cy + y * r); };
+                juce::Path outer;
+                outer.startNewSubPath (pt (-0.25f, -0.95f));
+                outer.cubicTo (pt (0.35f, -1.25f), pt (0.95f, -0.75f),
+                               pt (0.88f, -0.05f));
+                outer.cubicTo (pt (0.82f, 0.45f), pt (0.45f, 0.62f),
+                               pt (0.30f, 0.92f));
+                outer.cubicTo (pt (0.18f, 1.18f), pt (-0.35f, 1.15f),
+                               pt (-0.42f, 0.82f));
+                g.strokePath (outer, juce::PathStrokeType (lw * 0.9f,
+                    juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                juce::Path inner;
+                inner.startNewSubPath (pt (0.05f, -0.55f));
+                inner.cubicTo (pt (0.45f, -0.62f), pt (0.55f, -0.25f),
+                               pt (0.38f, 0.05f));
+                inner.cubicTo (pt (0.25f, 0.28f), pt (0.02f, 0.30f),
+                               pt (-0.05f, 0.52f));
+                g.strokePath (inner, juce::PathStrokeType (lw * 0.75f,
+                    juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                break;
+            }
+            case Kind::stream:
+            {
+                // 配レイヤー(v0.58): 配信画面+再生三角。
+                g.drawRoundedRectangle (cx - r * 1.15f, cy - r * 0.88f,
+                                        r * 2.3f, r * 1.5f, r * 0.18f, lw * 0.85f);
+                juce::Path play;
+                play.startNewSubPath (cx - r * 0.28f, cy - r * 0.45f);
+                play.lineTo (cx - r * 0.28f, cy + r * 0.22f);
+                play.lineTo (cx + r * 0.38f, cy - r * 0.12f);
+                play.closeSubPath();
+                g.fillPath (play);
+                break;
+            }
+            case Kind::vc:
+            {
+                // VCレイヤー(v0.58): 吹き出し2つ(通話)。
+                g.drawRoundedRectangle (cx - r * 0.15f, cy - r * 1.0f,
+                                        r * 1.27f, r * 1.05f, r * 0.3f, lw * 0.7f);
+                g.fillRoundedRectangle (cx - r * 1.12f, cy - r * 0.55f,
+                                        r * 1.67f, r * 1.1f, r * 0.3f);
+                juce::Path tail;
+                tail.startNewSubPath (cx - r * 0.75f, cy + r * 0.5f);
+                tail.lineTo (cx - r * 0.85f, cy + r * 1.0f);
+                tail.lineTo (cx - r * 0.25f, cy + r * 0.55f);
+                tail.closeSubPath();
+                g.fillPath (tail);
+                // 点は背景色で抜く(ON時は状態色背景、白アイコンに緑/白の点)
+                g.setColour (findColour (getToggleState() ? buttonOnColourId
+                                                           : buttonColourId));
+                for (float dx : { -0.62f, -0.28f, 0.06f })
+                    g.fillEllipse (cx + dx * r - r * 0.11f, cy - r * 0.11f,
+                                   r * 0.22f, r * 0.22f);
+                break;
+            }
             case Kind::close:
                 line (cx - r * 0.78f, cy - r * 0.78f, cx + r * 0.78f, cy + r * 0.78f);
                 line (cx + r * 0.78f, cy - r * 0.78f, cx - r * 0.78f, cy + r * 0.78f);
@@ -785,9 +891,35 @@ public:
                 arcArrow (40.0f, 330.0f);
                 break;
             case Kind::sync:
-                arcArrow (20.0f, 165.0f);
-                arcArrow (200.0f, 345.0f);
+            {
+                // 同期(v0.58 たみ指定): 循環矢印は分かりにくかったため、
+                // 上下2つの波形の山が縦の破線で揃う絵にする
+                // (=タイミングを合わせる)。
+                for (float yo : { -0.5f, 0.5f })
+                {
+                    const float xs[8] = { -1.15f, -0.75f, -0.45f, -0.15f,
+                                           0.12f,  0.55f,  0.80f,  1.05f };
+                    const float ys[8] = { 0.0f, 0.0f, -0.38f, 0.30f,
+                                          0.0f, 0.0f, -0.25f, 0.0f };
+                    juce::Path wave;
+                    for (int i = 0; i < 8; ++i)
+                    {
+                        const float px = cx + xs[i] * r;
+                        const float py = cy + (yo + ys[i]) * r;
+                        if (i == 0) wave.startNewSubPath (px, py);
+                        else        wave.lineTo (px, py);
+                    }
+                    g.strokePath (wave, juce::PathStrokeType (lw * 0.7f,
+                        juce::PathStrokeType::curved,
+                        juce::PathStrokeType::rounded));
+                }
+                g.setColour (col.withAlpha (0.55f));
+                for (float y = -0.95f; y < 0.95f; y += 0.32f)
+                    g.drawLine (cx - r * 0.45f, cy + y * r,
+                                cx - r * 0.45f, cy + (y + 0.17f) * r,
+                                lw * 0.5f);
                 break;
+            }
             case Kind::trash:    trashCan (false); break;
             case Kind::clearAll: trashCan (true);  break;
             case Kind::openWindow:
@@ -893,6 +1025,8 @@ public:
     }
 private:
     Kind kind;
+    juce::Colour offColour;
+    bool useOffColour = false;
 };
 
 class PluginEditorWindow : public juce::DocumentWindow
@@ -2222,7 +2356,7 @@ struct ChannelStrip
     juce::Label deviceLabel;
     juce::ComboBox typeBox;   // audio type（WASAPI/ASIO等）。デバイス一覧と分ける(v0.27)
     juce::Label typeLabel;
-    IconButton gearButton { IconButton::Kind::device }; // デバイス図形(v0.57.1)
+    IconButton gearButton { IconButton::Kind::gear }; // 設定の歯車(v0.58)
     juce::String desiredType, desiredName; // 選択意図（保存復元・再列挙で使う。desiredName空=メインと同じ）
     IconButton deviceRefreshButton { IconButton::Kind::refresh };
     juce::ComboBox inputBox;
@@ -2236,7 +2370,7 @@ struct ChannelStrip
     std::atomic<float> lastVcL { 0.0f }, lastVcR { 0.0f };
     std::atomic<float> lastStreamL { 0.0f }, lastStreamR { 0.0f }; // 配信送り平滑化(v0.34)
     // DIRECT(v0.34): 耳には素の声(FX前)を返し、配信/VCは処理済みのまま
-    juce::TextButton directButton { "D" }; // DIRECTアイコン(v0.54)
+    IconButton directButton { IconButton::Kind::direct }; // DIRECTバイパス図(v0.58)
     std::atomic<bool> direct { false };
     IconButton muteButton { IconButton::Kind::mute }; // スピーカー+斜線(v0.57.1)
     IconButton soloButton { IconButton::Kind::solo }; // スペアナ棒グラフ(v0.57.2)
@@ -2665,6 +2799,7 @@ public:
                 b.setRadioGroupId (7351);
                 b.setColour (juce::TextButton::buttonOnColourId,
                              ui::layerColour (i).darker (0.25f)); // レイヤー色(v0.38)
+                b.setOffIconColour (ui::layerColour (i)); // OFFでも状態色(v0.58)
                 b.setTooltip (juce::String::fromUTF8 (tips[i]));
                 b.onClick = [this, i] { setFaderLayer (i); };
                 addAndMakeVisible (b);
@@ -3044,7 +3179,7 @@ public:
         { syncMaster.store (juce::jmax (0, syncMasterBox.getSelectedId() - 1)); };
         addAndMakeVisible (syncMasterBox);
         syncAllButton.setTooltip (juce::String::fromUTF8 (
-            "今の推定遅延から全チャンネルを主軸へ寄せます（約10msの"
+            "同期: 今の推定遅延から全チャンネルを主軸へ寄せます（約10msの"
             "クロスフェードで切り替わるのでぶつ切りになりません）。"
             "OFFの時は手動モードに切り替わります。"));
         syncAllButton.onClick = [this] { snapSyncAll(); };
@@ -3206,7 +3341,7 @@ public:
             ch.directButton.setClickingTogglesState (true);
             ch.directButton.setColour (juce::TextButton::buttonOnColourId, ui::teal.darker (0.2f)); // DIRECT=ティール(v0.38)
             ch.directButton.setTooltip (juce::String::fromUTF8 (
-                "DIRECT: 耳への返しだけFX前の素の声にします（最速）。"
+                "DIRECT（Dキー）: 耳への返しだけFX前の素の声にします（最速）。"
                 "配信/VCへは処理済みの音がそのまま出ます。"
                 "ONにした時にトークバックが0なら1.0にします。"));
             ch.directButton.onClick = [this, c]
@@ -3255,7 +3390,7 @@ public:
                 "プラスでこのチャンネルをさらに遅らせます。"));
             addAndMakeVisible (ch.syncInfoLabel);
             ch.syncNowButton.setTooltip (juce::String::fromUTF8 (
-                "このチャンネルを今の推定遅延で主軸へ寄せます。"
+                "同期: このチャンネルを今の推定遅延で主軸へ寄せます。"
                 "ずれたら上の微調整スライダーで手直ししてください。"));
             ch.syncNowButton.onClick = [this, c] { snapSyncChannel (c); };
             addAndMakeVisible (ch.syncNowButton);
@@ -4076,7 +4211,7 @@ public:
                                       juce::dontSendNotification);
             ch.streamSlider.setDoubleClickReturnValue (true, layer == 0 ? 0.0 : 1.0);
             ch.streamSlider.setTooltip (juce::String::fromUTF8 (status[layer])
-                + juce::String::fromUTF8 ("。耳/配/VCボタンで切替、各バスの値は保存されます。"));
+                + juce::String::fromUTF8 ("。左の耳／配信／VCアイコンで切替、各バスの値は保存されます。"));
         }
         repaint();
     }
@@ -4519,10 +4654,10 @@ public:
                     "・入力ゲイン=FX前の増幅、PAN=左右\n\n"
                     "【耳・送り】\n"
                     "・トークバック=耳への返し（0で無音）\n"
-                    "・デバイス音量=配信への量（表フェーダー「配」）\n"
+                    "・デバイス音量=配信への量（表フェーダーを配信アイコンにした時）\n"
                     "・VC送り=VCバスへの量\n"
                     "・取り出し=耳の返しをFX前／FX後／空間系のみから選ぶ\n"
-                    "・DIRECT=耳は素の声、配信／VCは処理済み\n\n"
+                    "・DIRECT（バイパス図）=耳は素の声、配信／VCは処理済み\n\n"
                     "【同期】\n"
                     "・同期微調整=主軸とのずれをmsで手直し"),
                     false);
@@ -13049,10 +13184,10 @@ private:
     // それぞれ保存される(切替で前の値が並ぶ)。既定は従来通り配信。
     std::atomic<int> faderLayer { 1 };
     juce::Label faderLayerLabel;
-    std::array<juce::TextButton, 3> faderLayerButtons {
-        juce::TextButton { juce::String::fromUTF8 ("耳") },
-        juce::TextButton { juce::String::fromUTF8 ("配") },
-        juce::TextButton { juce::String::fromUTF8 ("VC") } };
+    std::array<IconButton, 3> faderLayerButtons {
+        IconButton { IconButton::Kind::ear },
+        IconButton { IconButton::Kind::stream },
+        IconButton { IconButton::Kind::vc } }; // 耳/配/VCアイコン(v0.58)
     juce::Label faderLayerStatus;
     juce::Rectangle<int> faderRailBounds; // v0.37 左レールの描画範囲
     juce::Label busGuideLabel; // v0.37 出力分けの仮想候補案内
@@ -13101,7 +13236,7 @@ private:
     juce::TextButton layoutButton { juce::String::fromUTF8 ("横表示（クリックで縦）") };
     IconButton padButton { IconButton::Kind::grid }; // PAD窓
     juce::TextButton rescanButton { juce::String::fromUTF8 ("プラグイン再スキャン") };
-    IconButton mainSettingsButton { IconButton::Kind::device }; // デバイス設定窓
+    IconButton mainSettingsButton { IconButton::Kind::gear }; // 設定窓(歯車 v0.58)
     juce::Label bufferAdviceLabel, latencyDetailLabel; // 設定窓の中身(v0.30)
     juce::TextButton minBufferButton { juce::String::fromUTF8 ("最小バッファにする") };
     juce::TextButton asioFastButton { juce::String::fromUTF8 ("推奨: ASIO最速（メイン入出力）") };
