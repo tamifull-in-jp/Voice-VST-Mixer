@@ -16,7 +16,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.59.2";
+static constexpr const char* kAppVersion = "0.60.0";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -2779,9 +2779,11 @@ public:
         // v0.37: 耳/配/VCは上部ではなくストリップ列の横(左レール)に置く
         faderLayerLabel.setText (juce::String::fromUTF8 ("フェーダー\n調整"),
                                  juce::dontSendNotification);
-        faderLayerLabel.setFont (ui::fontHeading());
+        faderLayerLabel.setFont (juce::FontOptions (16.0f, juce::Font::bold));
         faderLayerLabel.setJustificationType (juce::Justification::centred);
-        addAndMakeVisible (faderLayerLabel);
+        faderLayerLabel.setColour (juce::Label::textColourId, ui::text);
+        faderLayerLabel.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (faderLayerLabel); // 見出し復活(v0.59.3)
         {
             const char* tips[3] = {
                 "表フェーダーで各chのトークバック（自分の耳への返し量）を調整します。右クリックで名前を変更できます",
@@ -2842,6 +2844,7 @@ public:
         { monitorVisible = false; resized(); repaint(); };
         addAndMakeVisible (monitorCloseButton);
         monitorTitleLabel.setFont (ui::fontBodyBold());
+        faderLayerLabel.setColour (juce::Label::textColourId, ui::text);
         monitorTitleLabel.setColour (juce::Label::textColourId, ui::accent);
         monitorTitleLabel.setJustificationType (juce::Justification::centredLeft);
         addAndMakeVisible (monitorTitleLabel);
@@ -2880,6 +2883,18 @@ public:
             updateSoloStatus();
         };
         addAndMakeVisible (mixMonitorToggle);
+        // DIRECT押下時の耳音量(v0.60 たみ指定): 初期状態はOFF=
+        // 現在の耳フェーダーの量のまま。ONの時だけ、DIRECTを
+        // 押した瞬間に耳フェーダーを1.00へ書き換える。
+        // 設定を切り替えただけでは音量は変わらない(次に押した時から)。
+        directAutoUnityToggle.setToggleState (false, juce::dontSendNotification);
+        directAutoUnityToggle.setTooltip (juce::String::fromUTF8 (
+            "OFF（初期状態）: DIRECTを押しても耳の音量は現在の耳フェーダーの量のままです（0なら無音）。"
+            "ON: DIRECTを押した時に耳フェーダーが自動で1.00になります"
+            "（元の量には戻りません）。急な大音量を避けたい場合はOFFのままにしてください。"));
+        directAutoUnityToggle.onClick = [this]
+        { directAutoUnity.store (directAutoUnityToggle.getToggleState()); };
+        addAndMakeVisible (directAutoUnityToggle);
         // 初回チュートリアル(v0.34): 上部からいつでも再表示できる
         tutorialButton.setTooltip (juce::String::fromUTF8 ("使い方"));
         tutorialButton.onClick = [this] { openTutorial(); };
@@ -3304,7 +3319,10 @@ public:
                 selectChannel (c); repaint();
             };
             ch.streamSlider.setSliderSnapsToMousePosition (true);
-            ch.streamSlider.setDoubleClickReturnValue (true, 1.0);
+            // ストリップのフェーダーだけダブルクリックで1.00へ戻さない
+            // (v0.60 たみ指定: 誤操作で急に大音量になるのを防ぐ)。
+            // 設定窓側や速度・音程等の他スライダーは従来通り。
+            ch.streamSlider.setDoubleClickReturnValue (false, 1.0);
             ch.streamLabel.setFont (ui::fontSmallBold());
             ch.streamLabel.setJustificationType (juce::Justification::centred);
             // トークバック初期OFF。耳への返しはこれだけが担当する(v0.31)。
@@ -3342,13 +3360,21 @@ public:
             ch.directButton.setTooltip (juce::String::fromUTF8 (
                 "DIRECT（Dキー）: 耳への返しだけFX前の素の声にします（最速）。"
                 "配信/VCへは処理済みの音がそのまま出ます。"
-                "ONにした時にトークバックが0なら1.0にします。"));
+                "耳の音量は、初期状態では現在の耳フェーダーの量のままです"
+                "（モニター「基本設定」の「DIRECT時に耳フェーダーを1.00にする」を"
+                "ONにすると、押した時に耳フェーダーが1.00になります）。"));
             ch.directButton.onClick = [this, c]
             {
                 auto& cc = channels[(size_t) c];
                 const bool on = cc.directButton.getToggleState();
                 cc.direct.store (on);
-                if (on && cc.talkbackGain.load() <= 0.001f)
+                // v0.60 たみ指定: DIRECT押下時の耳音量を設定で切替。
+                // 初期状態(OFF)=現在の耳フェーダーの量のまま聞く
+                // (0なら無音。勝手に上げない=耳を守る)。
+                // ON=押した時に耳フェーダーを1.00へ書き換える
+                // (下げていても上げていても1.00。OFFに戻しても
+                //  元の量には戻らない)。ホットキーもonClick経由で同じ。
+                if (on && directAutoUnity.load())
                 {
                     cc.talkbackSlider.setValue (1.0, juce::dontSendNotification);
                     cc.talkbackGain.store (1.0f);
@@ -4211,9 +4237,10 @@ public:
                                       ui::layerColour (layer)); // v0.38
             ch.streamSlider.setValue (layerGain (ch, layer),
                                       juce::dontSendNotification);
-            ch.streamSlider.setDoubleClickReturnValue (true, layer == 0 ? 0.0 : 1.0);
+            // ストリップ内だけダブルクリックリセット無し(v0.60)
+            ch.streamSlider.setDoubleClickReturnValue (false, 1.0);
             ch.streamSlider.setTooltip (status
-                + juce::String::fromUTF8 ("。左のレイヤーボタンで切替（右クリックで名前変更）、各バスの値は保存されます。"));
+                + juce::String::fromUTF8 ("。左のレイヤーボタンで切替（右クリックで名前変更）、各バスの値は保存されます。ダブルクリックでは戻りません。"));
         }
         repaint();
     }
@@ -4721,7 +4748,7 @@ public:
                     "・デバイス音量=配信への量（表フェーダーのレイヤーを配信にした時）\n"
                     "・VC送り=VCバスへの量\n"
                     "・取り出し=耳の返しをFX前／FX後／空間系のみから選ぶ\n"
-                    "・DIRECT（バイパス図）=耳は素の声、配信／VCは処理済み\n\n"
+                    "・DIRECT（バイパス図）=耳は素の声、配信／VCは処理済み。耳の音量は初期状態では耳フェーダーの量のまま（基本設定で押した時に1.00へもできる）\n\n"
                     "【同期】\n"
                     "・同期微調整=主軸とのずれをmsで手直し"),
                     false);
@@ -6692,7 +6719,7 @@ public:
         { for (auto* c : comps) c->setBounds ({}); };
         auto hideBasic = [&]
         {
-            hideComps ({ &mixMonitorToggle, &autoStartToggle,
+            hideComps ({ &mixMonitorToggle, &autoStartToggle, &directAutoUnityToggle,
                 &profileLabel, &profileBox, &profileNameEditor,
                 &profileSaveButton, &profileLoadButton, &profileDeleteButton,
                 &duckToggle, &duckSourceLabel, &duckSourceBox,
@@ -6808,6 +6835,7 @@ public:
                     auto bar = content.removeFromTop (40);
                     mixMonitorToggle.setBounds (bar.removeFromLeft (260));
                     autoStartToggle.setBounds (bar.removeFromLeft (160));
+                    directAutoUnityToggle.setBounds (bar.removeFromLeft (380));
                 }
                 content.removeFromTop (4);
                 {
@@ -6885,7 +6913,9 @@ public:
             // 縮める(v0.52監査: 最小窓高で同期が画面外になるのを防ぐ)
             syncAllButton.setBounds (r.removeFromBottom (48).reduced (2)); // 「同期」
             const bool roomy = r.getHeight() >= 300;
-            faderLayerLabel.setBounds (r.removeFromTop (roomy ? 52 : 32));
+            faderLayerLabelBounds = r.removeFromTop (roomy ? 52 : 44);
+            faderLayerLabel.setBounds (faderLayerLabelBounds);
+            faderLayerLabel.setVisible (false); // 見出しはpaintで描く(v0.59.3、二重描画回避)
             r.removeFromTop (6);
             // VCと同期の間の隙間(v0.58.3): 以前「調整中」表示があった
             // 場所は文字を消して空けたままにする(ボタンの光りで分かる)。
@@ -7109,6 +7139,17 @@ public:
             ui::drawCard (g, faderRailBounds.toFloat(),
                           ui::panelSoft.brighter (0.15f), ui::panelSoft,
                           ui::borderSoft);
+        if (! faderLayerLabelBounds.isEmpty()
+            && clip.intersects (faderLayerLabelBounds))
+        {
+            // 見出しは親描画でも出す(v0.59.3: ラベルが消えた報告への対策。
+            // 部品の重なり/色貼り直しに影響されず必ず見える)
+            g.setColour (ui::text);
+            g.setFont (juce::FontOptions (16.0f, juce::Font::bold));
+            g.drawFittedText (juce::String::fromUTF8 ("フェーダー\n調整"),
+                              faderLayerLabelBounds,
+                              juce::Justification::centred, 2);
+        }
         if (! mainQuickBounds.isEmpty() && clip.intersects (mainQuickBounds))
             ui::drawCard (g, mainQuickBounds.toFloat(),
                           ui::panelSoft.brighter (0.15f), ui::panelSoft,
@@ -7565,6 +7606,7 @@ private:
         root->setAttribute ("profile", currentProfileName);
         root->setAttribute ("verticalLayout", verticalLayout);
         root->setAttribute ("mixMonitor", mixMonitor.load()); // 耳への出し方(v0.31)
+        root->setAttribute ("directAutoUnity", directAutoUnity.load()); // DIRECT押下時の耳音量(v0.60)
         root->setAttribute ("faderLayer", faderLayer.load()); // v0.35 耳/配/VC
         for (int i = 0; i < 3; ++i) // レイヤー名(v0.58.1 自分で決められる)
             root->setAttribute ("layerName" + juce::String (i),
@@ -7799,6 +7841,12 @@ private:
             : juce::String::fromUTF8 ("横表示（クリックで縦）"));
         mixMonitor.store (root.getBoolAttribute ("mixMonitor", false));
         mixMonitorToggle.setToggleState (mixMonitor.load(), juce::dontSendNotification);
+        // DIRECT押下時の耳音量(v0.60)。旧設定は初期状態=耳フェーダーのまま。
+        // 復元でDIRECTがONでも、ここでは耳音量を書き換えない
+        // (起動・プロファイル切替の瞬間に急に鳴らさないため)。
+        directAutoUnity.store (root.getBoolAttribute ("directAutoUnity", false));
+        directAutoUnityToggle.setToggleState (directAutoUnity.load(),
+                                              juce::dontSendNotification);
         faderLayer.store (juce::jlimit (0, 2, root.getIntAttribute ("faderLayer", 1))); // v0.35 旧設定は配信
         for (int i = 0; i < 3; ++i) // レイヤー名(v0.58.1 旧設定は既定の耳/配/VC)
         {
@@ -13298,6 +13346,7 @@ private:
         juce::String::fromUTF8 ("VC") };
     std::array<LayerNameButton, 3> faderLayerButtons;
     juce::Rectangle<int> faderRailBounds; // v0.37 左レールの描画範囲
+    juce::Rectangle<int> faderLayerLabelBounds; // v0.59.3 見出し描画範囲
     juce::Label busGuideLabel; // v0.37 出力分けの仮想候補案内
     std::unique_ptr<juce::DocumentWindow> tutorialWindow;
     bool tutorialSeen = false;
@@ -13353,6 +13402,11 @@ private:
     std::atomic<float> feedTargetFactor { 1.0f }; // 別デバイス溜まり目標(v0.31)
     juce::ToggleButton mixMonitorToggle { juce::String::fromUTF8 ("ミックスを耳で聞く") };
     std::atomic<bool> mixMonitor { false }; // OFF=耳はトークバックのみ(v0.31)
+    // DIRECT押下時の耳音量(v0.60): OFF(初期)=耳フェーダーの量のまま、
+    // ON=押した時に耳フェーダーを1.00へ書き換える
+    juce::ToggleButton directAutoUnityToggle {
+        juce::String::fromUTF8 ("DIRECT時に耳フェーダーを1.00にする") };
+    std::atomic<bool> directAutoUnity { false };
     std::unique_ptr<juce::DocumentWindow> mainSettingsWindow;
     juce::ToggleButton autoStartToggle { juce::String::fromUTF8 ("自動起動") };
     juce::Label soloStatusLabel;
