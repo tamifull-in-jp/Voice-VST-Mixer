@@ -16,7 +16,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.60.0";
+static constexpr const char* kAppVersion = "0.60.1";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -193,6 +193,53 @@ public:
         setColour (juce::TabbedButtonBar::frontOutlineColourId, ui::accent);
         setColour (juce::TabbedButtonBar::tabTextColourId, ui::muted);
         setColour (juce::TabbedButtonBar::frontTextColourId, ui::text);
+        // アイコン説明(ツールチップ v0.60.1): テーマに合わせる
+        setColour (juce::TooltipWindow::backgroundColourId, ui::panel);
+        setColour (juce::TooltipWindow::textColourId, ui::text);
+        setColour (juce::TooltipWindow::outlineColourId, ui::border);
+    }
+
+    // アイコン説明の文字(v0.60.1 たみ指定): マウスを0.5秒静止させると
+    // 出る説明文。既定の13ptは小さいため15pt太字にし、長い説明は
+    // 440pxで折り返す。表示位置は既定と同じ考え方(カーソルの反対側)。
+    juce::TextLayout createTooltipText (const juce::String& tip,
+                                        juce::Colour colour) const
+    {
+        juce::AttributedString text;
+        text.setJustification (juce::Justification::centredLeft);
+        text.append (tip, juce::Font (juce::FontOptions (15.0f, juce::Font::bold)),
+                     colour);
+        juce::TextLayout layout;
+        layout.createLayout (text, 440.0f);
+        return layout;
+    }
+    juce::Rectangle<int> getTooltipBounds (const juce::String& tipText,
+                                           juce::Point<int> screenPos,
+                                           juce::Rectangle<int> parentArea) override
+    {
+        const auto layout = createTooltipText (tipText, juce::Colours::black);
+        const int w = (int) (layout.getWidth() + 18.0f);
+        const int h = (int) (layout.getHeight() + 10.0f);
+        return juce::Rectangle<int> (
+                   screenPos.x > parentArea.getCentreX() ? screenPos.x - (w + 12)
+                                                         : screenPos.x + 24,
+                   screenPos.y > parentArea.getCentreY() ? screenPos.y - (h + 6)
+                                                         : screenPos.y + 6,
+                   w, h)
+                   .constrainedWithin (parentArea);
+    }
+    void drawTooltip (juce::Graphics& g, const juce::String& text,
+                      int width, int height) override
+    {
+        const juce::Rectangle<float> bounds (0.0f, 0.0f,
+                                             (float) width, (float) height);
+        g.setColour (findColour (juce::TooltipWindow::backgroundColourId));
+        g.fillRoundedRectangle (bounds, 6.0f);
+        g.setColour (findColour (juce::TooltipWindow::outlineColourId));
+        g.drawRoundedRectangle (bounds.reduced (0.5f), 6.0f, 1.0f);
+        createTooltipText (text,
+                           findColour (juce::TooltipWindow::textColourId))
+            .draw (g, bounds.reduced (9.0f, 5.0f));
     }
 
     // ボタン文字も階層に合わせる(v0.38)。以前は高さ比例で最大32ptまで
@@ -662,7 +709,7 @@ public:
     enum class Kind { gear, mute, solo, direct, close, minus,
                       plus, refresh, sync, trash, clearAll, openWindow, power,
                       up, down, save, swap, copy, gridPlus, grid, help,
-                      musicPlus };
+                      musicPlus, ear, stream, vc };
     explicit IconButton (Kind k) : kind (k) { setComponentID ("icon"); }
     void setKind (Kind k) { if (kind != k) { kind = k; repaint(); } }
     void paintButton (juce::Graphics& g, bool highlighted, bool down) override
@@ -672,11 +719,37 @@ public:
             findColour (getToggleState() ? buttonOnColourId : buttonColourId),
             highlighted, down);
         const auto area = getLocalBounds().toFloat();
-        const float cx = area.getCentreX(), cy = area.getCentreY();
-        const float r = juce::jmin (area.getWidth(), area.getHeight()) * 0.30f;
+        // フェーダーレイヤー(v0.60.1 たみ指定): アイコン+名前の二段表示。
+        // 名前は自分で決められる(v0.58.1)ため文字も残す。背が低い時は
+        // アイコン左・名前右の横並びにして、どちらも潰さない。
+        const bool layerKind = kind == Kind::ear || kind == Kind::stream
+                            || kind == Kind::vc;
+        const bool layerTall = layerKind && area.getHeight() >= 42.0f;
+        juce::Rectangle<float> layerNameArea;
+        float cx = area.getCentreX(), cy = area.getCentreY();
+        float r = juce::jmin (area.getWidth(), area.getHeight()) * 0.30f;
+        if (layerTall)
+        {
+            const float iconH = area.getHeight() - 22.0f; // 下22pxが名前
+            cy = area.getY() + iconH * 0.52f;
+            r = juce::jmin (area.getWidth(), iconH) * 0.34f;
+            layerNameArea = { area.getX() + 2.0f, area.getBottom() - 22.0f,
+                              area.getWidth() - 4.0f, 20.0f };
+        }
+        else if (layerKind)
+        {
+            cx = area.getX() + 17.0f;
+            r = juce::jmin (32.0f, area.getHeight()) * 0.32f;
+            layerNameArea = { area.getX() + 31.0f, area.getY(),
+                              area.getWidth() - 33.0f, area.getHeight() };
+        }
         const float lw = juce::jmax (2.0f, r * 0.30f); // 線の太さ
+        // レイヤーはOFFでも状態色(耳シアン/配紫/VC緑)で描く。
+        // 色はボタンへ貼ったtextColourOffIdを読む(refreshFaderLayer)。
         const auto col = isEnabled()
-            ? (getToggleState() ? juce::Colours::white : ui::text)
+            ? (getToggleState() ? juce::Colours::white
+                                : layerKind ? findColour (textColourOffId)
+                                            : ui::text)
             : ui::muted.withAlpha (0.6f);
         g.setColour (col);
         auto line = [&] (float x1, float y1, float x2, float y2)
@@ -987,19 +1060,111 @@ public:
                 g.drawLine (px, py - r * 0.34f, px, py + r * 0.34f, lw);
                 break;
             }
+            case Kind::ear:
+            {
+                // 耳(v0.60.1): 外側のC字と内側のうずまき。名前と
+                // 説明文(0.5秒静止)でも補う。
+                auto pt = [&] (float x, float y)
+                { return juce::Point<float> (cx + x * r, cy + y * r); };
+                juce::Path outer;
+                outer.startNewSubPath (pt (0.55f, -0.78f));
+                outer.cubicTo (pt (-0.15f, -1.25f), pt (-1.05f, -0.55f),
+                               pt (-0.88f, 0.25f));
+                outer.cubicTo (pt (-0.78f, 0.85f), pt (-0.05f, 0.72f),
+                               pt (0.18f, 1.08f));
+                g.strokePath (outer, juce::PathStrokeType (lw,
+                    juce::PathStrokeType::curved,
+                    juce::PathStrokeType::rounded));
+                juce::Path inner;
+                inner.startNewSubPath (pt (0.28f, -0.45f));
+                inner.cubicTo (pt (-0.25f, -0.72f), pt (-0.58f, -0.28f),
+                               pt (-0.42f, 0.18f));
+                inner.cubicTo (pt (-0.32f, 0.48f), pt (0.12f, 0.42f),
+                               pt (0.02f, 0.72f));
+                g.strokePath (inner, juce::PathStrokeType (lw * 0.85f,
+                    juce::PathStrokeType::curved,
+                    juce::PathStrokeType::rounded));
+                break;
+            }
+            case Kind::stream:
+            {
+                // 配信(v0.60.1): 配信画面+再生三角+スタンド
+                g.drawRoundedRectangle (cx - r * 1.25f, cy - r * 0.92f,
+                                        r * 2.5f, r * 1.7f, r * 0.25f, lw);
+                juce::Path play;
+                play.startNewSubPath (cx - r * 0.32f, cy - r * 0.55f);
+                play.lineTo (cx - r * 0.32f, cy + r * 0.31f);
+                play.lineTo (cx + r * 0.48f, cy - r * 0.12f);
+                play.closeSubPath();
+                g.fillPath (play);
+                line (cx, cy + r * 0.78f, cx, cy + r * 1.02f);
+                line (cx - r * 0.55f, cy + r * 1.08f,
+                      cx + r * 0.55f, cy + r * 1.08f);
+                break;
+            }
+            case Kind::vc:
+            {
+                // VC(v0.60.1): 吹き出し2つ(奥は薄く、手前は点3つ)
+                g.setColour (col.withAlpha (0.5f));
+                g.drawRoundedRectangle (cx - r * 0.15f, cy - r * 1.05f,
+                                        r * 1.4f, r * 1.0f, r * 0.35f,
+                                        lw * 0.85f);
+                g.setColour (col);
+                const juce::Rectangle<float> front (cx - r * 1.25f,
+                                                    cy - r * 0.55f,
+                                                    r * 1.8f, r * 1.17f);
+                // 奥の吹き出しと重なる部分を背景色で隠してから描く
+                g.setColour (findColour (getToggleState() ? buttonOnColourId
+                                                           : buttonColourId));
+                g.fillRoundedRectangle (front, r * 0.35f);
+                g.setColour (col);
+                g.drawRoundedRectangle (front, r * 0.35f, lw);
+                juce::Path tail;
+                tail.startNewSubPath (cx - r * 0.75f, cy + r * 0.60f);
+                tail.lineTo (cx - r * 0.85f, cy + r * 1.08f);
+                tail.lineTo (cx - r * 0.25f, cy + r * 0.62f);
+                tail.closeSubPath();
+                g.fillPath (tail);
+                for (float dx : { -0.72f, -0.35f, 0.02f })
+                    g.fillEllipse (cx + dx * r - r * 0.13f,
+                                   cy - r * 0.02f - r * 0.13f,
+                                   r * 0.26f, r * 0.26f);
+                break;
+            }
+        }
+        if (layerKind)
+        {
+            // 名前(自分で決めた名前 v0.58.1)。長い名前は幅に合わせて
+            // 縮める(8文字上限)。既定名は17pt太字で読める大きさ。
+            const auto name = getButtonText();
+            float size = layerTall ? 17.0f : 15.0f;
+            const float avail = juce::jmax (16.0f, layerNameArea.getWidth());
+            juce::GlyphArrangement glyphs;
+            glyphs.addLineOfText (
+                juce::Font (juce::FontOptions (size, juce::Font::bold)),
+                name, 0.0f, 0.0f);
+            const float w = glyphs.getBoundingBox (0, glyphs.getNumGlyphs(),
+                                                   true).getWidth();
+            if (w > avail && w > 0.0f)
+                size = juce::jmax (8.0f, size * avail / w); // 8文字でも切らない
+            g.setColour (col);
+            g.setFont (juce::FontOptions (size, juce::Font::bold));
+            g.drawText (name, layerNameArea.toNearestInt(),
+                        juce::Justification::centred, true);
         }
     }
 private:
     Kind kind;
 };
 
-// フェーダーレイヤーボタン(v0.58.1 たみ指定): 耳/配/VCはアイコン化
-// せず文字に戻し、名前は自分で決められるようにする。右クリックは
+// フェーダーレイヤーボタン(v0.60.1 たみ指定): アイコン+名前の二段
+// 表示にし、名前は自分で決められるままにする(v0.58.1)。右クリックは
 // レイヤー切替に使わず、名前変更メニューを開く(左クリックだけ切替)。
-class LayerNameButton : public juce::TextButton
+class LayerNameButton : public IconButton
 {
 public:
-    LayerNameButton() { setComponentID ("layerName"); }
+    explicit LayerNameButton (IconButton::Kind k) : IconButton (k)
+    { setComponentID ("layerName"); }
     std::function<void (juce::Point<int>)> onRightClick;
     void mouseDown (const juce::MouseEvent& e) override
     {
@@ -1009,12 +1174,12 @@ public:
             if (onRightClick) onRightClick (e.getScreenPosition());
             return; // 右クリックでレイヤーを切り替えない
         }
-        juce::TextButton::mouseDown (e);
+        IconButton::mouseDown (e);
     }
     void mouseUp (const juce::MouseEvent& e) override
     {
         if (swallowUp) { swallowUp = false; return; }
-        juce::TextButton::mouseUp (e);
+        IconButton::mouseUp (e);
     }
 private:
     bool swallowUp = false;
@@ -2794,7 +2959,7 @@ public:
                 auto& b = faderLayerButtons[(size_t) i];
                 b.setClickingTogglesState (true);
                 b.setRadioGroupId (7351);
-                b.setButtonText (faderLayerNames[(size_t) i]); // 文字表示(v0.58.1)
+                b.setButtonText (faderLayerNames[(size_t) i]); // アイコン+名前(v0.60.1)
                 b.setColour (juce::TextButton::buttonOnColourId,
                              ui::layerColour (i).darker (0.25f)); // レイヤー色(v0.38)
                 b.setColour (juce::TextButton::textColourOffId,
@@ -2828,6 +2993,11 @@ public:
             b.setClickingTogglesState (true);
             b.setRadioGroupId (7352);
             b.setWantsKeyboardFocus (false); // スペース再生と競合させない
+            static const char* tabTips[3] = {
+                "選択中レイヤー全体のスペアナ（SOLO中はそのchだけ）",
+                "選択中チャンネルのFXチェーン",
+                "ミックスを耳で聞く／自動起動／プロファイル／ダッキング／音声同期" };
+            b.setTooltip (juce::String::fromUTF8 (tabTips[i]));
             b.onClick = [this, i] { setMonitorMode (i); };
             addAndMakeVisible (b);
         }
@@ -3544,6 +3714,9 @@ public:
         miniShuffleButton.setTooltip (juce::String::fromUTF8 ("シャッフル"));
         miniRepeatButton.setTooltip (juce::String::fromUTF8 ("リピート（オフ→全曲→1曲）"));
         miniPlayButton.setTooltip (juce::String::fromUTF8 ("再生 / 一時停止（スペース）"));
+        miniPrevButton.setTooltip (juce::String::fromUTF8 ("前の曲へ"));
+        miniStopButton.setTooltip (juce::String::fromUTF8 ("停止"));
+        miniNextButton.setTooltip (juce::String::fromUTF8 ("次の曲へ"));
         for (auto* comp : std::initializer_list<juce::Component*> {
                  &miniTitleLabel, &miniPosLabel, &miniPrevButton,
                  &miniPlayButton, &miniStopButton, &miniNextButton,
@@ -10141,6 +10314,10 @@ private:
                     refresh();
                 };
                 addAndMakeVisible (clearButton);
+                prevButton.setTooltip (juce::String::fromUTF8 ("前の曲へ"));
+                playButton.setTooltip (juce::String::fromUTF8 ("再生 / 一時停止"));
+                stopButton.setTooltip (juce::String::fromUTF8 ("停止"));
+                nextButton.setTooltip (juce::String::fromUTF8 ("次の曲へ"));
                 prevButton.onClick = [this] { owner.playerPrev(); refresh(); };
                 addAndMakeVisible (prevButton);
                 playButton.onClick = [this]
@@ -13344,7 +13521,10 @@ private:
     std::array<juce::String, 3> faderLayerNames {
         juce::String::fromUTF8 ("耳"), juce::String::fromUTF8 ("配"),
         juce::String::fromUTF8 ("VC") };
-    std::array<LayerNameButton, 3> faderLayerButtons;
+    std::array<LayerNameButton, 3> faderLayerButtons {
+        LayerNameButton { IconButton::Kind::ear },
+        LayerNameButton { IconButton::Kind::stream },
+        LayerNameButton { IconButton::Kind::vc } };
     juce::Rectangle<int> faderRailBounds; // v0.37 左レールの描画範囲
     juce::Rectangle<int> faderLayerLabelBounds; // v0.59.3 見出し描画範囲
     juce::Label busGuideLabel; // v0.37 出力分けの仮想候補案内
@@ -13703,6 +13883,11 @@ private:
         }
         MainComponent* comp = nullptr; // 所有はDocumentWindow側
         juce::Label menuLatencyLabel;
+        // アイコン説明(v0.60.1 たみ指定): 同じアイコンの上でマウスを
+        // 0.5秒静止させると説明文が出る。以前はツールチップの文字を
+        // 各部品へ付けていたが、表示する窓自体が無く出ていなかった。
+        // 親なし(デスクトップ)で1つだけ置き、設定/FX等の別窓でも効く。
+        juce::TooltipWindow tooltipWindow { nullptr, 500 };
     };
 
     MixerLookAndFeel lookAndFeel; // mainWindowより先に宣言(後から破棄される順にする)
