@@ -10,13 +10,16 @@
 #include <map>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <string>
 #include <rubberband/RubberBandStretcher.h> // v0.49 速度/音程変換
 
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.60.1";
+static constexpr const char* kAppVersion = "0.61.0";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -2005,6 +2008,480 @@ private:
     float fade = 0.0f;
 };
 
+// ===== VCバス→APO送信(v0.61) =====
+// VCバスのミックスを共有メモリ Global\LatencyProbeApoProbeSharedV1
+// へ書き、実マイクに挟んだAPO(ApoProbe v0.2.0、LFX)がDiscord/
+// ゲームVC側のマイク音声を差し替える。仮想ケーブルなしで
+// 「同じ声をゲームにも配信にも」届けるための送信側。
+// 契約は apo-probe/Source/ApoShared.h と同一(レイアウト・magic・
+// 48kHzステレオfloat32・リング48000フレーム・writePos/heartbeat/
+// enabled/senderPid)。ここでは送信に必要な分だけを写している。
+// 安全側の作り:
+//  - 既定OFF。ONの時だけワーカースレッドがマッピングを開き、
+//    送信権(ミューテックス+senderPid)を取ってから有効化する。
+//  - ApoSender等の別送信側が生きている間は競合として送らない。
+//  - heartbeatは音声ブロックを書いた時だけ更新する。デバイス停止・
+//    アプリ終了・クラッシュでは500msでAPO側が素通し(実マイク)に
+//    戻る。終了時はenabled=0も明示する。
+//  - マッピングの作成/開放・競合判定はワーカースレッドだけ。
+//    音声スレッドは確保済みバッファとatomicだけを触る。
+// 注意: 入力がAPOを入れた実マイクと同じ共有モード取得だと、
+// 差し替え後の音を自分で受け取るループになる。ASIO・排他・
+// 別デバイス入力で使うこと(たみ環境はASIO入力でループなし)。
+#if JUCE_WINDOWS
+ #include <sddl.h> // ConvertStringSecurityDescriptorToSecurityDescriptorW
+#endif
+
+struct ApoVcSender
+{
+    enum Status : int
+    {
+        statusOff = 0,          // OFF
+        statusWaiting = 1,      // APO側マッピング待ち
+        statusSending = 2,      // 送信中
+        statusWaitingAudio = 3, // 送信権あり・音声ブロック待ち
+        statusConflict = 4,     // 別送信側が送信中
+        statusError = 5,        // 形式不一致等
+        statusUnsupported = 6   // Windows以外
+    };
+
+    ApoVcSender()
+    {
+       #if JUCE_WINDOWS
+        try { worker = std::thread ([this] { workerLoop(); }); }
+        catch (...) { status.store (statusError); }
+       #else
+        status.store (statusUnsupported);
+       #endif
+    }
+    ~ApoVcSender()
+    {
+        quit.store (true);
+        desired.store (false);
+        if (worker.joinable()) worker.join();
+    }
+    ApoVcSender (const ApoVcSender&) = delete;
+    ApoVcSender& operator= (const ApoVcSender&) = delete;
+
+    void setDesired (bool on)
+    {
+       #if JUCE_WINDOWS
+        desired.store (on);
+        if (! on && state.load() == 0)
+            status.store (statusOff);
+       #else
+        juce::ignoreUnused (on);
+        status.store (statusUnsupported);
+       #endif
+    }
+    bool isDesired() const { return desired.load(); }
+    int getStatus() const { return status.load(); }
+    // prepareToPlayから呼ぶ: 音声スレッドで確保しないよう先に広げる
+    void prepare (int samplesPerBlock, double sampleRate)
+    {
+        const int inNeed = juce::jmax (32768, samplesPerBlock + 16);
+        if (inBuf.getNumSamples() < inNeed)
+            inBuf.setSize (2, inNeed, false, false, true);
+        const int outNeed = sampleRate > 0.0
+            ? (int) (samplesPerBlock * 48000.0 / sampleRate) + 16 : 65536;
+        if (outBuf.getNumSamples() < juce::jmax (65536, outNeed))
+            outBuf.setSize (2, juce::jmax (65536, outNeed),
+                            false, false, true);
+    }
+
+    // 音声スレッド専用: VCバス(vcBuf、バス音量適用前)を送る。
+    // gain=VCバス音量。割当先デバイスへの送りとは独立に働くので、
+    // VCバス未割当でもAPOへは届く(仮想ケーブル不要が目的)。
+    void pushVcBus (const juce::AudioBuffer<float>& vc, int num,
+                    double sampleRate, float gain)
+    {
+       #if JUCE_WINDOWS
+        if (num <= 0 || sampleRate <= 0.0) return;
+        // state/inFlightは既定(seq_cst)。停止側とのすれ違いで
+        // 解放済みマッピングへ書かないための定石(Dekker型)。
+        if (state.load() != 1) return;
+        inFlight.fetch_add (1);
+        if (state.load() != 1)
+        {
+            inFlight.fetch_sub (1);
+            return;
+        }
+        auto* shared = sharedPtr;
+        // 別セッションの送信側に乗っ取られていたら即止める
+        if (shared != nullptr
+            && shared->senderPid.load (std::memory_order_acquire)
+                   == senderPidValue
+            && shared->enabled.load (std::memory_order_acquire) == 1)
+            writeBlock (shared, vc, num, sampleRate, gain);
+        inFlight.fetch_sub (1);
+       #else
+        juce::ignoreUnused (vc, num, sampleRate, gain);
+       #endif
+    }
+
+private:
+    static constexpr uint32_t kMagic = 0x4C504153u; // 'LPAS'
+    static constexpr uint32_t kVersion = 1;
+    static constexpr uint32_t kRate = 48000;
+    static constexpr uint32_t kChannels = 2;
+    static constexpr uint32_t kRingFrames = 48000; // 1秒
+    static constexpr uint64_t kHeartbeatTimeoutMs = 500;
+
+    struct SharedMemory
+    {
+        std::atomic<uint32_t> magic;
+        uint32_t version;
+        uint32_t sampleRate;
+        uint32_t channels;
+        std::atomic<uint64_t> writePos;
+        std::atomic<uint64_t> heartbeatTick;
+        std::atomic<uint32_t> enabled;
+        std::atomic<uint32_t> senderPid;
+        float ring[kRingFrames * kChannels];
+    };
+    static_assert (std::atomic<uint32_t>::is_always_lock_free,
+                   "shared-memory atomics must be lock-free");
+    static_assert (std::atomic<uint64_t>::is_always_lock_free,
+                   "shared-memory atomics must be lock-free");
+    // ApoShared.hとのレイアウト一致を固定する(契約変更時の無言ずれ防止)
+    static_assert (offsetof (SharedMemory, writePos) == 16, "layout");
+    static_assert (offsetof (SharedMemory, heartbeatTick) == 24, "layout");
+    static_assert (offsetof (SharedMemory, enabled) == 32, "layout");
+    static_assert (offsetof (SharedMemory, senderPid) == 36, "layout");
+    static_assert (offsetof (SharedMemory, ring) == 40, "layout");
+
+    std::atomic<bool> desired { false }, quit { false };
+    std::atomic<int> status { statusOff };
+    std::atomic<int> state { 0 }; // 0=停止 1=送信可 2=停止処理中
+    std::atomic<int> inFlight { 0 };
+    std::atomic<bool> resetPending { true };
+    std::atomic<uint64_t> lastWriteTick { 0 };
+    std::thread worker;
+    SharedMemory* sharedPtr = nullptr; // state=1の間だけ音声側が読む
+    uint32_t senderPidValue = 0;       // 送信権取得時に設定(state公開前)
+    uint64_t audioWritePos = 0;        // 音声スレッド専用(開始時に設定)
+
+    // 音声スレッド専用の変換状態
+    juce::AudioBuffer<float> inBuf { 2, 32768 };  // 持ち越し+今ブロック(事前確保)
+    juce::AudioBuffer<float> outBuf { 2, 65536 }; // 48kHz変換後(事前確保)
+    juce::LagrangeInterpolator interp[2];
+    int carryFrames = 0;
+    double lastSampleRate = 0.0;
+    float lastGain = 1.0f;
+
+   #if JUCE_WINDOWS
+    static float sanitize (float x)
+    {
+        if (! std::isfinite (x)) return 0.0f;
+        return juce::jlimit (-1.0f, 1.0f, x);
+    }
+    static float softClip (float x)
+    {
+        const float ax = std::abs (x);
+        if (ax > 0.95f)
+            return std::copysign (
+                0.95f + 0.05f * std::tanh ((ax - 0.95f) / 0.05f), x);
+        return x;
+    }
+   #endif
+
+   #if JUCE_WINDOWS
+    void writeBlock (SharedMemory* shared,
+                     const juce::AudioBuffer<float>& vc, int num,
+                     double sampleRate, float gain)
+    {
+        if (resetPending.exchange (false)
+            || sampleRate != lastSampleRate)
+        {
+            interp[0].reset(); interp[1].reset();
+            carryFrames = 0;
+            lastSampleRate = sampleRate;
+            lastGain = gain; // 開始直後に旧ゲインから跳ねない
+        }
+        if (inBuf.getNumSamples() < carryFrames + num)
+            inBuf.setSize (2, carryFrames + num, true, false, true); // 持ち越し保持
+        for (int ch = 0; ch < 2; ++ch)
+            inBuf.copyFrom (ch, carryFrames, vc, ch, 0, num);
+        // VCバス音量は今ブロック分だけランプ(持ち越し分は適用済み)。
+        // 合算の爆音防止に別デバイス送りと同じソフトクリップ。
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            if (lastGain != gain)
+                inBuf.applyGainRamp (ch, carryFrames, num, lastGain, gain);
+            else if (gain != 1.0f)
+                inBuf.applyGain (ch, carryFrames, num, gain);
+            auto* d = inBuf.getWritePointer (ch) + carryFrames;
+            for (int i = 0; i < num; ++i)
+                d[i] = sanitize (softClip (d[i]));
+        }
+        lastGain = gain;
+        const int total = carryFrames + num;
+        const float* srcL = inBuf.getReadPointer (0);
+        const float* srcR = inBuf.getReadPointer (1);
+        int outFrames = 0;
+        const float* outL = srcL;
+        const float* outR = srcR;
+        if (sampleRate == (double) kRate)
+        {
+            outFrames = total;
+            carryFrames = 0;
+        }
+        else
+        {
+            // 48kHzへ変換。補間の先読み分を次ブロックへ持ち越す。
+            const double ratio = sampleRate / (double) kRate; // 入力/出力
+            outFrames = total > 4
+                ? (int) ((total - 4) / ratio) : 0;
+            if (outBuf.getNumSamples() < outFrames)
+                outBuf.setSize (2, outFrames, false, false, true);
+            int used = 0;
+            if (outFrames > 0)
+                for (int ch = 0; ch < 2; ++ch)
+                    used = juce::jmax (used, interp[ch].process (
+                        ratio, inBuf.getReadPointer (ch),
+                        outBuf.getWritePointer (ch), outFrames, total, 0));
+            used = juce::jlimit (0, total, used);
+            carryFrames = total - used;
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                auto* d = inBuf.getWritePointer (ch);
+                for (int i = 0; i < carryFrames; ++i)
+                    d[i] = d[used + i];
+            }
+            outL = outBuf.getReadPointer (0);
+            outR = outBuf.getReadPointer (1);
+        }
+        if (outFrames <= 0) return;
+        // リングへ書いてからwritePosを公開する(ApoSenderと同じ順序)
+        uint64_t pos = audioWritePos;
+        for (int i = 0; i < outFrames; ++i, ++pos)
+        {
+            const uint32_t slot =
+                (uint32_t) (pos % kRingFrames) * kChannels;
+            shared->ring[slot] = sanitize (outL[i]);
+            shared->ring[slot + 1] = sanitize (outR[i]);
+        }
+        audioWritePos = pos;
+        shared->writePos.store (pos, std::memory_order_release);
+        const uint64_t now = (uint64_t) GetTickCount64();
+        shared->heartbeatTick.store (now, std::memory_order_release);
+        lastWriteTick.store (now, std::memory_order_relaxed);
+    }
+
+    static bool sharedReady (const SharedMemory* shared)
+    {
+        return shared != nullptr
+            && shared->magic.load (std::memory_order_acquire) == kMagic
+            && shared->version == kVersion
+            && shared->sampleRate == kRate
+            && shared->channels == kChannels;
+    }
+    static bool senderAlive (const SharedMemory* shared, uint64_t now)
+    {
+        if (! sharedReady (shared)) return false;
+        if (shared->enabled.load (std::memory_order_acquire) != 1)
+            return false;
+        const uint64_t hb =
+            shared->heartbeatTick.load (std::memory_order_acquire);
+        return hb != 0 && hb <= now && now - hb <= kHeartbeatTimeoutMs;
+    }
+
+    void workerLoop()
+    {
+        HANDLE mutexHandle = nullptr;
+        HANDLE mapHandle = nullptr;
+        SharedMemory* shared = nullptr;
+        auto closeAll = [&]
+        {
+            if (shared != nullptr) UnmapViewOfFile (shared);
+            if (mapHandle != nullptr) CloseHandle (mapHandle);
+            if (mutexHandle != nullptr) CloseHandle (mutexHandle);
+            shared = nullptr; mapHandle = nullptr; mutexHandle = nullptr;
+        };
+        auto stopClaim = [&]
+        {
+            // 音声側の書き込みが終わるまで待ってからenabledを落とす。
+            // 先に落とすと別送信側が掴んだ直後に旧ブロックが混ざる。
+            if (state.load() == 1)
+            {
+                state.store (2);
+                // 音声ブロックは通常数ms。解放済みへ書く事故より
+                // 待つ方を選ぶ(止まったままならheartbeat切れで
+                // APO側は実マイクへ戻る)。
+                while (inFlight.load() > 0)
+                    Sleep (1);
+            }
+            if (shared != nullptr
+                && shared->senderPid.load (std::memory_order_acquire)
+                       == GetCurrentProcessId())
+                shared->enabled.store (0, std::memory_order_release);
+            state.store (0);
+            sharedPtr = nullptr;
+            closeAll();
+        };
+        while (! quit.load())
+        {
+            if (! desired.load())
+            {
+                if (state.load() == 1 || shared != nullptr
+                    || mutexHandle != nullptr)
+                    stopClaim();
+                status.store (statusOff);
+                Sleep (100);
+                continue;
+            }
+            if (state.load() == 1)
+            {
+                // 送信中: 乗っ取り・外部停止を見張る
+                if (shared == nullptr
+                    || shared->senderPid.load (std::memory_order_acquire)
+                           != GetCurrentProcessId()
+                    || shared->enabled.load (std::memory_order_acquire) != 1)
+                {
+                    stopClaim();
+                    status.store (statusConflict);
+                    Sleep (500);
+                    continue;
+                }
+                const uint64_t now = (uint64_t) GetTickCount64();
+                const uint64_t last = lastWriteTick.load();
+                status.store (last != 0 && now >= last && now - last <= 500
+                                  ? statusSending : statusWaitingAudio);
+                Sleep (100);
+                continue;
+            }
+            // 送信権の取得を試みる(失敗したら待って再試行)
+            if (mutexHandle == nullptr)
+            {
+                // ApoSenderと同じミューテックスで二重送信を防ぐ。
+                // 新規作成成功時にGetLastErrorが消える保証はないため
+                // 先に消す(消さないとOFF→ONで古いALREADY_EXISTSを
+                // 読んで永久に競合判定になる。監査指摘)。
+                SetLastError (ERROR_SUCCESS);
+                mutexHandle = CreateMutexW (
+                    nullptr, FALSE,
+                    L"Local\\LatencyProbeApoProbeSenderV1");
+                if (mutexHandle == nullptr)
+                {
+                    status.store (statusError);
+                    Sleep (500);
+                    continue;
+                }
+                if (GetLastError() == ERROR_ALREADY_EXISTS)
+                {
+                    CloseHandle (mutexHandle);
+                    mutexHandle = nullptr;
+                    status.store (statusConflict);
+                    Sleep (1000);
+                    continue;
+                }
+            }
+            if (shared == nullptr)
+            {
+                // APO側(audiodg)が作るのが通常。こちらで作れた場合だけ
+                // 初期化し、既存マッピングは決して初期化し直さない。
+                PSECURITY_DESCRIPTOR descriptor = nullptr;
+                if (! ConvertStringSecurityDescriptorToSecurityDescriptorW (
+                        L"D:(A;;GA;;;AU)(A;;GA;;;LS)(A;;GA;;;SY)",
+                        SDDL_REVISION_1, &descriptor, nullptr))
+                {
+                    status.store (statusError);
+                    Sleep (500);
+                    continue;
+                }
+                SECURITY_ATTRIBUTES attrs {};
+                attrs.nLength = sizeof (attrs);
+                attrs.lpSecurityDescriptor = descriptor;
+                attrs.bInheritHandle = FALSE;
+                SetLastError (ERROR_SUCCESS);
+                mapHandle = CreateFileMappingW (
+                    INVALID_HANDLE_VALUE, &attrs, PAGE_READWRITE, 0,
+                    (DWORD) sizeof (SharedMemory),
+                    L"Global\\LatencyProbeApoProbeSharedV1");
+                const DWORD err = GetLastError();
+                LocalFree (descriptor);
+                if (mapHandle == nullptr)
+                {
+                    // Global作成権限が無い通常ケース。Discord等の
+                    // マイク使用が始まってAPOが作るまで待つ。
+                    status.store (statusWaiting);
+                    Sleep (500);
+                    continue;
+                }
+                void* view = MapViewOfFile (mapHandle, FILE_MAP_ALL_ACCESS,
+                                            0, 0, sizeof (SharedMemory));
+                if (view == nullptr)
+                {
+                    CloseHandle (mapHandle);
+                    mapHandle = nullptr;
+                    status.store (statusError);
+                    Sleep (500);
+                    continue;
+                }
+                shared = static_cast<SharedMemory*> (view);
+                if (err != ERROR_ALREADY_EXISTS)
+                {
+                    shared->version = kVersion;
+                    shared->sampleRate = kRate;
+                    shared->channels = kChannels;
+                    shared->writePos.store (0, std::memory_order_relaxed);
+                    shared->heartbeatTick.store (0, std::memory_order_relaxed);
+                    shared->enabled.store (0, std::memory_order_relaxed);
+                    shared->senderPid.store (0, std::memory_order_relaxed);
+                    std::memset (shared->ring, 0, sizeof (shared->ring));
+                    shared->magic.store (kMagic, std::memory_order_release);
+                }
+            }
+            if (! sharedReady (shared))
+            {
+                const bool wrongFormat =
+                    shared->magic.load (std::memory_order_acquire) == kMagic;
+                status.store (wrongFormat ? statusError : statusWaiting);
+                if (wrongFormat)
+                {
+                    closeAll(); // 形式が合う側が作り直すまで手を引く
+                    Sleep (1000);
+                }
+                else
+                    Sleep (200); // 作成側の初期化待ち
+                continue;
+            }
+            const uint64_t now = (uint64_t) GetTickCount64();
+            if (senderAlive (shared, now)
+                && shared->senderPid.load (std::memory_order_acquire)
+                       != GetCurrentProcessId())
+            {
+                status.store (statusConflict);
+                Sleep (1000);
+                continue;
+            }
+            // 送信権を取る。別セッション同時claimの窓は音声側の
+            // senderPid照合と100ms監視で最大約1ブロック〜100msに
+            //  bounded(許容。Globalミューテックス化は将来課題)。
+            // writePosはリセットしない(消費者側の
+            // 読み位置が単調な通し番号として意味を持ち続けるため)。
+            senderPidValue = GetCurrentProcessId();
+            shared->senderPid.store (senderPidValue,
+                                     std::memory_order_relaxed);
+            shared->heartbeatTick.store (now, std::memory_order_relaxed);
+            shared->enabled.store (1, std::memory_order_release);
+            audioWritePos =
+                shared->writePos.load (std::memory_order_acquire);
+            lastWriteTick.store (0);
+            resetPending.store (true);
+            sharedPtr = shared;
+            state.store (1); // sharedPtr等の公開を兼ねる
+            status.store (statusWaitingAudio);
+        }
+        if (state.load() == 1 || shared != nullptr
+            || mutexHandle != nullptr)
+            stopClaim();
+        else
+            closeAll();
+    }
+   #endif // JUCE_WINDOWS
+};
+
 // ===== アプリ音声取り込み(v0.30) =====
 // Windowsのプロセスループバック(Win10 2004以降)で、ソフト単位
 // (ブラウザ/Discord/ゲーム等)の音声をチャンネル入力として取り込む。
@@ -3065,6 +3542,24 @@ public:
         directAutoUnityToggle.onClick = [this]
         { directAutoUnity.store (directAutoUnityToggle.getToggleState()); };
         addAndMakeVisible (directAutoUnityToggle);
+        // VCバス→APO送信(v0.61): 既定OFF。設定「出力分け」タブに置く。
+        apoVcToggle.setToggleState (false, juce::dontSendNotification);
+        apoVcToggle.setTooltip (juce::String::fromUTF8 (
+            "VCバスの音を、実マイクに挟んだAPO経由でDiscord／ゲームVCへ送ります"
+            "（仮想ケーブル不要。APOのインストールが別途必要です）。"
+            "ONの間、相手には実マイクの素の声ではなくVCバスの音が届きます"
+            "（VC送りが0のチャンネルは無音になります）。"
+            "注意: 入力がAPOを入れたマイクと同じ共有モード取得だとループします。"
+            "ASIO・排他・別デバイス入力で使ってください。"
+            "VCバスをデバイスにも割り当てていると両方へ送られます。"
+            "起動・プロファイル切替ではOFFに戻ります（毎回手動でONしてください）。"
+            "ハウリングしたらすぐOFFにしてください。"));
+        apoVcToggle.onClick = [this]
+        { apoVcSender.setDesired (apoVcToggle.getToggleState()); };
+        apoStatusLabel.setFont (ui::fontSmall());
+        apoStatusLabel.setJustificationType (juce::Justification::centredLeft);
+        apoStatusLabel.setText (juce::String::fromUTF8 ("APO送信: OFF"),
+                                juce::dontSendNotification);
         // 初回チュートリアル(v0.34): 上部からいつでも再表示できる
         tutorialButton.setTooltip (juce::String::fromUTF8 ("使い方"));
         tutorialButton.onClick = [this] { openTutorial(); };
@@ -5017,6 +5512,11 @@ public:
                                                            .withTrimmedLeft (220));
                             area.removeFromTop (10);
                         }
+                        {   // VCバス→APO送信(v0.61)
+                            auto r = area.removeFromTop (44);
+                            owner.apoVcToggle.setBounds (r.removeFromLeft (360));
+                            owner.apoStatusLabel.setBounds (r);
+                        }
                     }
                     else if (notePtr != nullptr)
                         notePtr->setBounds (area);
@@ -5049,6 +5549,8 @@ public:
                     busPage->addAndMakeVisible (bus.gainSlider);
                     busPage->addAndMakeVisible (bus.statusLabel);
                 }
+                busPage->addAndMakeVisible (owner.apoVcToggle); // v0.61
+                busPage->addAndMakeVisible (owner.apoStatusLabel);
                 note.setMultiLine (true);
                 note.setReadOnly (true);
                 note.setScrollbarsShown (true);
@@ -5065,10 +5567,12 @@ public:
                     "【出力分け（耳／配信／VC）】\n"
                     "・配信バス=仮想ケーブル→OBSのマイク\n"
                     "・VCバス=別の仮想ケーブル→Discordのマイク\n"
+                    "・または出力分けタブ下部の「VCバスをAPOへ送る」で実マイク経由（仮想ケーブル不要、APO導入が別途必要）\n"
                     "・仮想デバイスは一覧先頭に★で出る\n"
                     "・見つからなければ仮想ケーブルの導入が必要（同梱なし）\n\n"
                     "【注意】\n"
-                    "・未割当のバスは無音\n"
+                    "・未割当のバスは無音（APO送信ONのVCバスだけは未割当でも届く）\n"
+                    "・APO送信中は相手にVCバスの音が届く（VC送り0は無音）。入力が同じマイクの共有モード取得だとループするのでASIO等で。ハウリングしたらすぐOFF\n"
                     "・別デバイス送りは少し遅延が増える（耳はメインが最速）\n"
                     "・同じデバイスを複数バスで選ぶと合算される\n"
                     "・配信／VCを「メインと同じ出力」にすると二重に聞こえる"),
@@ -5625,6 +6129,7 @@ public:
         for (auto* buf : { &inBuf, &mixBuf, &earBuf, &streamBuf, &vcBuf, &fileBuf })
             buf->setSize (2, juce::jmax (1, samplesPerBlock), false, false, true); // fileBufも事前確保(v0.39.1)
         monitorSpecBuf.setSize (1, juce::jmax (1, samplesPerBlock), false, false, true);
+        apoVcSender.prepare (samplesPerBlock, sampleRate); // v0.61 事前確保
         for (auto& buf : feedSumBufs)
             buf.setSize (2, juce::jmax (1, samplesPerBlock), false, false, true);
         for (auto& buf : chanBufs)
@@ -6785,6 +7290,14 @@ public:
             for (auto* buf : { &earBuf, &streamBuf, &vcBuf })
             { buf->clear (0, 0, num); buf->clear (1, 0, num); }
         }
+        // VCバス→APO送信(v0.61): バス音量適用前のvcBufを渡し、
+        // 送信側でVCバス音量を掛ける。未割当でも送れるよう割当先への
+        // 送りとは独立。OFF時はatomic1回の確認だけで素通りする。
+        // 読込中は送らない: heartbeatが切れて実マイクに戻る方が、
+        // 無音を送り続けるより安全(監査指摘)。
+        if (! loadMuteGate.load())
+            apoVcSender.pushVcBus (vcBuf, num, currentSampleRate,
+                                   outputBuses[2].gain.load());
         // 出力分け(v0.34): 各バスを割当先へ送る。メインと同じバスは
         // メイン出力へ合算、別デバイスはリングバッファ経由、未割当は捨てる。
         // バスマスター量はブロック内ランプ、合算の爆音防止にソフトクリップ。
@@ -7780,6 +8293,7 @@ private:
         root->setAttribute ("verticalLayout", verticalLayout);
         root->setAttribute ("mixMonitor", mixMonitor.load()); // 耳への出し方(v0.31)
         root->setAttribute ("directAutoUnity", directAutoUnity.load()); // DIRECT押下時の耳音量(v0.60)
+        root->setAttribute ("apoVcSend", false); // VCバス→APO送信(v0.61): 安全のため保存復元しない(起動/切替でOFF)
         root->setAttribute ("faderLayer", faderLayer.load()); // v0.35 耳/配/VC
         for (int i = 0; i < 3; ++i) // レイヤー名(v0.58.1 自分で決められる)
             root->setAttribute ("layerName" + juce::String (i),
@@ -8020,6 +8534,12 @@ private:
         directAutoUnity.store (root.getBoolAttribute ("directAutoUnity", false));
         directAutoUnityToggle.setToggleState (directAutoUnity.load(),
                                               juce::dontSendNotification);
+        // VCバス→APO送信(v0.61): 起動・プロファイル切替では必ずOFF。
+        // ONのまま終了/切替しても、無操作で相手の聞く音がVCバス
+        // (VC送り0なら無音)に切り替わらないようにする(監査指摘)。
+        // 使う時は設定「出力分け」で毎回手動ONする。
+        apoVcToggle.setToggleState (false, juce::dontSendNotification);
+        apoVcSender.setDesired (false);
         faderLayer.store (juce::jlimit (0, 2, root.getIntAttribute ("faderLayer", 1))); // v0.35 旧設定は配信
         for (int i = 0; i < 3; ++i) // レイヤー名(v0.58.1 旧設定は既定の耳/配/VC)
         {
@@ -12980,6 +13500,20 @@ private:
     }
     void timerCallback() override
     {
+        {   // VCバス→APO送信の状態表示(v0.61)
+            const char* apoTexts[] = {
+                "APO送信: OFF",
+                "APO送信: APO待ち（Discord等のマイク使用を開始）",
+                "APO送信: 送信中（相手にはVCバスの音）",
+                "APO送信: 音声待ち（止まると実マイクに戻ります）",
+                "APO送信: 別送信側が送信中のため待機",
+                "APO送信: エラー（状態を確認してください）",
+                "APO送信: Windows以外では使えません" };
+            const int apoSt = juce::jlimit (0, 6, apoVcSender.getStatus());
+            const auto apoText = juce::String::fromUTF8 (apoTexts[apoSt]);
+            if (apoStatusLabel.getText() != apoText)
+                apoStatusLabel.setText (apoText, juce::dontSendNotification);
+        }
         servicePlayerKeys(); // スペース/矢印(v0.41)
         // マウスを離したのにmouseUpが届かなかった場合(Alt+Tab等)の
         // アンラッチ残り防止(v0.38.1)。PAD窓経由の押下も拾う。
@@ -13587,6 +14121,11 @@ private:
     juce::ToggleButton directAutoUnityToggle {
         juce::String::fromUTF8 ("DIRECT時に耳フェーダーを1.00にする") };
     std::atomic<bool> directAutoUnity { false };
+    // VCバス→APO送信(v0.61): 既定OFF、設定「出力分け」タブ
+    juce::ToggleButton apoVcToggle {
+        juce::String::fromUTF8 ("VCバスをAPOへ送る（Discord／ゲームVC）") };
+    juce::Label apoStatusLabel;
+    ApoVcSender apoVcSender;
     std::unique_ptr<juce::DocumentWindow> mainSettingsWindow;
     juce::ToggleButton autoStartToggle { juce::String::fromUTF8 ("自動起動") };
     juce::Label soloStatusLabel;
