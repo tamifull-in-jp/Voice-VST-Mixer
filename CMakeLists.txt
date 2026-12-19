@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LatencyProbe VERSION 0.61.0)
+project(LatencyProbe VERSION 0.61.1)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -46,8 +46,10 @@ if(MSVC)
   target_compile_options(LatencyProbe PRIVATE /utf-8)
 endif()
 if(WIN32)
-  # アプリ音声取り込み(プロセスループバック, v0.30)用
-  target_link_libraries(LatencyProbe PRIVATE mmdevapi ole32)
+  # アプリ音声取り込み(プロセスループバック, v0.30)用。
+  # advapi32はVCバス→APO送信(v0.61)の
+  # ConvertStringSecurityDescriptorToSecurityDescriptorW用。
+  target_link_libraries(LatencyProbe PRIVATE mmdevapi ole32 advapi32)
 endif()
 target_link_libraries(LatencyProbe PRIVATE
   juce::juce_audio_utils

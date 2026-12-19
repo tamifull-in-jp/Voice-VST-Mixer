@@ -19,7 +19,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.61.0";
+static constexpr const char* kAppVersion = "0.61.1";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -2029,6 +2029,11 @@ private:
 // 差し替え後の音を自分で受け取るループになる。ASIO・排他・
 // 別デバイス入力で使うこと(たみ環境はASIO入力でループなし)。
 #if JUCE_WINDOWS
+ // v0.61.1: sddl.hやHANDLE/DWORD/Sleep等のWin32宣言はwindows.hが
+ // 前提。JuceHeaderはwindows.hを取り込まないため、ここで明示する
+ // (v0.61.0はこれが無くMSVCで未宣言エラーになった)。
+ // NOMINMAXはファイル冒頭とCMakeで定義済み。
+ #include <windows.h>
  #include <sddl.h> // ConvertStringSecurityDescriptorToSecurityDescriptorW
 #endif
 
