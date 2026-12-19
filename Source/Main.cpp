@@ -16,13 +16,13 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.58.0";
+static constexpr const char* kAppVersion = "0.59.2";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
 //   M=赤 / SOLO=アンバー / DIRECT=ティール / 警告=黄・赤
 //   フェーダーレイヤー: 耳=シアン / 配=紫 / VC=緑(選択中ボタン・
-//   ストリップ上端・調整中表示が同じ色になり、今どの量を触って
+//   ストリップ上端が同じ色になり、今どの量を触って
 //   いるか一目で分かる)。補助操作は控えめ、主操作だけ明るく。
 namespace ui
 {
@@ -213,6 +213,21 @@ public:
             return juce::FontOptions (juce::jlimit (24.0f, 36.0f,
                                                     buttonHeight * 0.86f),
                                       juce::Font::bold);
+        // レイヤー名(v0.58.1): 自分で付けた名前が細いレール
+        // (ボタン幅約68px)で切れないよう、文字幅を測って縮める。
+        if (button.getComponentID() == "layerName")
+        {
+            float size = juce::jlimit (15.0f, 22.0f, buttonHeight * 0.50f);
+            const float avail = juce::jmax (20.0f, button.getWidth() - 14.0f);
+            juce::GlyphArrangement glyphs;
+            glyphs.addLineOfText (juce::Font (juce::FontOptions (size, juce::Font::bold)),
+                                  button.getButtonText(), 0.0f, 0.0f);
+            const float w = glyphs.getBoundingBox (0, glyphs.getNumGlyphs(), true)
+                                .getWidth();
+            if (w > avail && w > 0.0f)
+                size = juce::jmax (11.0f, size * avail / w);
+            return juce::FontOptions (size, juce::Font::bold);
+        }
         // FX+(v0.55): 3文字あるため幅基準で縮め、"F..."と
         // 省略表示にならないようにする(高さ基準だと切れていた)。
         if (button.getComponentID() == "stripFx")
@@ -644,15 +659,12 @@ public:
 class IconButton : public juce::TextButton
 {
 public:
-    enum class Kind { gear, mute, solo, direct, ear, stream, vc, close, minus,
+    enum class Kind { gear, mute, solo, direct, close, minus,
                       plus, refresh, sync, trash, clearAll, openWindow, power,
                       up, down, save, swap, copy, gridPlus, grid, help,
                       musicPlus };
     explicit IconButton (Kind k) : kind (k) { setComponentID ("icon"); }
     void setKind (Kind k) { if (kind != k) { kind = k; repaint(); } }
-    // OFF時のアイコン色指定(v0.58)。レイヤーボタンはOFFでも
-    // 状態色(耳シアン/配紫/VC緑)で出し、ONは白+状態色背景にする。
-    void setOffIconColour (juce::Colour c) { offColour = c; useOffColour = true; repaint(); }
     void paintButton (juce::Graphics& g, bool highlighted, bool down) override
     {
         auto& lf = getLookAndFeel();
@@ -664,8 +676,7 @@ public:
         const float r = juce::jmin (area.getWidth(), area.getHeight()) * 0.30f;
         const float lw = juce::jmax (2.0f, r * 0.30f); // 線の太さ
         const auto col = isEnabled()
-            ? (getToggleState() ? juce::Colours::white
-                                : (useOffColour ? offColour : ui::text))
+            ? (getToggleState() ? juce::Colours::white : ui::text)
             : ui::muted.withAlpha (0.6f);
         g.setColour (col);
         auto line = [&] (float x1, float y1, float x2, float y2)
@@ -817,65 +828,6 @@ public:
                                    cy + rr * 0.43f, rr * 0.24f, rr * 0.24f);
                 break;
             }
-            case Kind::ear:
-            {
-                // 耳レイヤー(v0.58): 耳の輪郭+内側のうねり。
-                auto pt = [&] (float x, float y)
-                { return juce::Point<float> (cx + x * r, cy + y * r); };
-                juce::Path outer;
-                outer.startNewSubPath (pt (-0.25f, -0.95f));
-                outer.cubicTo (pt (0.35f, -1.25f), pt (0.95f, -0.75f),
-                               pt (0.88f, -0.05f));
-                outer.cubicTo (pt (0.82f, 0.45f), pt (0.45f, 0.62f),
-                               pt (0.30f, 0.92f));
-                outer.cubicTo (pt (0.18f, 1.18f), pt (-0.35f, 1.15f),
-                               pt (-0.42f, 0.82f));
-                g.strokePath (outer, juce::PathStrokeType (lw * 0.9f,
-                    juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-                juce::Path inner;
-                inner.startNewSubPath (pt (0.05f, -0.55f));
-                inner.cubicTo (pt (0.45f, -0.62f), pt (0.55f, -0.25f),
-                               pt (0.38f, 0.05f));
-                inner.cubicTo (pt (0.25f, 0.28f), pt (0.02f, 0.30f),
-                               pt (-0.05f, 0.52f));
-                g.strokePath (inner, juce::PathStrokeType (lw * 0.75f,
-                    juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-                break;
-            }
-            case Kind::stream:
-            {
-                // 配レイヤー(v0.58): 配信画面+再生三角。
-                g.drawRoundedRectangle (cx - r * 1.15f, cy - r * 0.88f,
-                                        r * 2.3f, r * 1.5f, r * 0.18f, lw * 0.85f);
-                juce::Path play;
-                play.startNewSubPath (cx - r * 0.28f, cy - r * 0.45f);
-                play.lineTo (cx - r * 0.28f, cy + r * 0.22f);
-                play.lineTo (cx + r * 0.38f, cy - r * 0.12f);
-                play.closeSubPath();
-                g.fillPath (play);
-                break;
-            }
-            case Kind::vc:
-            {
-                // VCレイヤー(v0.58): 吹き出し2つ(通話)。
-                g.drawRoundedRectangle (cx - r * 0.15f, cy - r * 1.0f,
-                                        r * 1.27f, r * 1.05f, r * 0.3f, lw * 0.7f);
-                g.fillRoundedRectangle (cx - r * 1.12f, cy - r * 0.55f,
-                                        r * 1.67f, r * 1.1f, r * 0.3f);
-                juce::Path tail;
-                tail.startNewSubPath (cx - r * 0.75f, cy + r * 0.5f);
-                tail.lineTo (cx - r * 0.85f, cy + r * 1.0f);
-                tail.lineTo (cx - r * 0.25f, cy + r * 0.55f);
-                tail.closeSubPath();
-                g.fillPath (tail);
-                // 点は背景色で抜く(ON時は状態色背景、白アイコンに緑/白の点)
-                g.setColour (findColour (getToggleState() ? buttonOnColourId
-                                                           : buttonColourId));
-                for (float dx : { -0.62f, -0.28f, 0.06f })
-                    g.fillEllipse (cx + dx * r - r * 0.11f, cy - r * 0.11f,
-                                   r * 0.22f, r * 0.22f);
-                break;
-            }
             case Kind::close:
                 line (cx - r * 0.78f, cy - r * 0.78f, cx + r * 0.78f, cy + r * 0.78f);
                 line (cx + r * 0.78f, cy - r * 0.78f, cx - r * 0.78f, cy + r * 0.78f);
@@ -892,32 +844,46 @@ public:
                 break;
             case Kind::sync:
             {
-                // 同期(v0.58 たみ指定): 循環矢印は分かりにくかったため、
-                // 上下2つの波形の山が縦の破線で揃う絵にする
-                // (=タイミングを合わせる)。
-                for (float yo : { -0.5f, 0.5f })
+                // 同期(v0.58.2 たみ指定): x/yグラフのような細かい格子線の
+                // 上に、少しずれた太い波を2つ重ねる(=タイミングのずれを
+                // 合わせる)。ずれた方は薄く描いて主の波と区別する。
+                const float gx0 = cx - r * 1.45f, gx1 = cx + r * 1.45f;
+                const float gy0 = cy - r * 1.12f, gy1 = cy + r * 1.12f;
+                g.setColour (col.withAlpha (0.22f));
+                for (int i = 0; i <= 6; ++i)
                 {
-                    const float xs[8] = { -1.15f, -0.75f, -0.45f, -0.15f,
-                                           0.12f,  0.55f,  0.80f,  1.05f };
-                    const float ys[8] = { 0.0f, 0.0f, -0.38f, 0.30f,
-                                          0.0f, 0.0f, -0.25f, 0.0f };
+                    const float x = gx0 + (gx1 - gx0) * (float) i / 6.0f;
+                    g.drawLine (x, gy0, x, gy1, lw * 0.22f);
+                }
+                for (int i = 0; i <= 4; ++i)
+                {
+                    const float y = gy0 + (gy1 - gy0) * (float) i / 4.0f;
+                    g.drawLine (gx0, y, gx1, y, lw * 0.22f);
+                }
+                // 軸(x軸・y軸)も格子と同じ細い線(v0.58.2 たみ指定:
+                // 左と下の軸線は太くしない)。波だけを太く描く。
+                g.setColour (col.withAlpha (0.55f));
+                g.drawLine (gx0, gy0, gx0, gy1, lw * 0.22f);
+                g.drawLine (gx0, gy1, gx1, gy1, lw * 0.22f);
+                // 波2つ: 同じ形で右へ0.30rずれた薄い方を先に描く
+                for (int w = 0; w < 2; ++w)
+                {
+                    const float shift = w == 0 ? 0.30f : 0.0f;
                     juce::Path wave;
-                    for (int i = 0; i < 8; ++i)
+                    for (int i = 0; i <= 48; ++i)
                     {
-                        const float px = cx + xs[i] * r;
-                        const float py = cy + (yo + ys[i]) * r;
+                        const float t = (float) i / 48.0f;
+                        const float px = cx + (-1.30f + 2.30f * t + shift) * r;
+                        const float py = cy - std::sin (t * juce::MathConstants<float>::pi * 3.0f)
+                                               * r * 0.62f;
                         if (i == 0) wave.startNewSubPath (px, py);
                         else        wave.lineTo (px, py);
                     }
-                    g.strokePath (wave, juce::PathStrokeType (lw * 0.7f,
+                    g.setColour (w == 0 ? col.withAlpha (0.45f) : col);
+                    g.strokePath (wave, juce::PathStrokeType (lw * 0.85f,
                         juce::PathStrokeType::curved,
                         juce::PathStrokeType::rounded));
                 }
-                g.setColour (col.withAlpha (0.55f));
-                for (float y = -0.95f; y < 0.95f; y += 0.32f)
-                    g.drawLine (cx - r * 0.45f, cy + y * r,
-                                cx - r * 0.45f, cy + (y + 0.17f) * r,
-                                lw * 0.5f);
                 break;
             }
             case Kind::trash:    trashCan (false); break;
@@ -1025,8 +991,33 @@ public:
     }
 private:
     Kind kind;
-    juce::Colour offColour;
-    bool useOffColour = false;
+};
+
+// フェーダーレイヤーボタン(v0.58.1 たみ指定): 耳/配/VCはアイコン化
+// せず文字に戻し、名前は自分で決められるようにする。右クリックは
+// レイヤー切替に使わず、名前変更メニューを開く(左クリックだけ切替)。
+class LayerNameButton : public juce::TextButton
+{
+public:
+    LayerNameButton() { setComponentID ("layerName"); }
+    std::function<void (juce::Point<int>)> onRightClick;
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu())
+        {
+            swallowUp = true;
+            if (onRightClick) onRightClick (e.getScreenPosition());
+            return; // 右クリックでレイヤーを切り替えない
+        }
+        juce::TextButton::mouseDown (e);
+    }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (swallowUp) { swallowUp = false; return; }
+        juce::TextButton::mouseUp (e);
+    }
+private:
+    bool swallowUp = false;
 };
 
 class PluginEditorWindow : public juce::DocumentWindow
@@ -2769,6 +2760,10 @@ class MainComponent : public juce::AudioAppComponent,
 public:
     // ウィンドウのメニューバー用(v0.52)。モデルはMainComponent自身。
     juce::MenuBarModel* menuModel() { return this; }
+    // メニューバー右端の遅延表示(v0.59): 全体(最大)とズレ(最大-最小)だけ。
+    juce::String menuLatencyText() const { return menuLatencySummary; }
+    juce::Colour menuLatencyColour() const { return menuLatencySummaryColour; }
+    bool menuLatencyVisible() const { return deviceInfoVisible; }
     MainComponent()
     {
         juce::addDefaultFormatsToManager (formatManager);
@@ -2789,26 +2784,30 @@ public:
         addAndMakeVisible (faderLayerLabel);
         {
             const char* tips[3] = {
-                "耳: 表フェーダーで各chのトークバック（自分の耳への返し量）を調整します",
-                "配: 表フェーダーで各chのデバイス音量（配信への送り量）を調整します",
-                "VC: 表フェーダーで各chのVC送り（通話への送り量）を調整します" };
+                "表フェーダーで各chのトークバック（自分の耳への返し量）を調整します。右クリックで名前を変更できます",
+                "表フェーダーで各chのデバイス音量（配信への送り量）を調整します。右クリックで名前を変更できます",
+                "表フェーダーで各chのVC送り（通話への送り量）を調整します。右クリックで名前を変更できます" };
             for (int i = 0; i < 3; ++i)
             {
                 auto& b = faderLayerButtons[(size_t) i];
                 b.setClickingTogglesState (true);
                 b.setRadioGroupId (7351);
+                b.setButtonText (faderLayerNames[(size_t) i]); // 文字表示(v0.58.1)
                 b.setColour (juce::TextButton::buttonOnColourId,
                              ui::layerColour (i).darker (0.25f)); // レイヤー色(v0.38)
-                b.setOffIconColour (ui::layerColour (i)); // OFFでも状態色(v0.58)
+                b.setColour (juce::TextButton::textColourOffId,
+                             ui::layerColour (i)); // OFFでも状態色の文字
+                b.setColour (juce::TextButton::textColourOnId,
+                             juce::Colours::white);
                 b.setTooltip (juce::String::fromUTF8 (tips[i]));
                 b.onClick = [this, i] { setFaderLayer (i); };
+                b.onRightClick = [this, i] (juce::Point<int> pos)
+                { showLayerNameMenu (i, pos); }; // 名前変更(v0.58.1)
                 addAndMakeVisible (b);
             }
         }
-        faderLayerStatus.setFont (ui::fontHeading());
-        faderLayerStatus.setJustificationType (juce::Justification::centred);
-        faderLayerStatus.setColour (juce::Label::textColourId, ui::cyan);
-        addAndMakeVisible (faderLayerStatus);
+        // VCと同期の間の「調整中」表示は廃止(v0.58.3 たみ指定:
+        // 選択中レイヤーはボタンが光るので分かる)。隙間はレイアウト側で残す。
         // モニター画面/ドック(v0.52): タブ切替・最小化・×・ドラッグ移動
         monitorHandle.title = juce::String::fromUTF8 ("モニター");
         monitorHandle.setTooltip (juce::String::fromUTF8 (
@@ -2938,7 +2937,9 @@ public:
         addAndMakeVisible (gainSlider);
         infoLabel.setJustificationType (juce::Justification::centredLeft);
         infoLabel.setFont (ui::fontSmall()); // 8ch分の入力表示が収まる段(v0.38)
-        addAndMakeVisible (infoLabel);
+        // v0.59: 一番上の詳細情報は格納し、設定「遅延」タブへ移す。
+        // 表には出さない(メニューバー右端に全体/ズレだけ)。
+        addChildComponent (infoLabel);
 
         scanButton.onClick = [this] { scanPlugins(); }; // スキャン中は中止ボタンになる(v0.36)
         addAndMakeVisible (scanButton);
@@ -3052,8 +3053,6 @@ public:
             }
         };
         addAndMakeVisible (autoStartToggle);
-        latencyLabel.setFont (ui::fontSmallBold());
-        addAndMakeVisible (latencyLabel);
         layoutButton.setClickingTogglesState (true);
         layoutButton.onClick = [this]
         {
@@ -4187,20 +4186,23 @@ public:
         const int layer = juce::jlimit (0, 2, faderLayer.load());
         static const char* names[3] = {
             "耳への返し", "デバイス音量（配信）", "VC送り（通話）" };
-        static const char* status[3] = {
-            "調整中: 耳（トークバック＝自分の耳への返し）",
-            "調整中: 配（デバイス音量＝配信への送り）",
-            "調整中: VC（VC送り＝通話への送り）" };
-        static const char* railStatus[3] = {
-            "調整中\n耳", "調整中\n配", "調整中\nVC" }; // v0.37 左レール用
+        static const char* statusTail[3] = {
+            "（トークバック＝自分の耳への返し）",
+            "（デバイス音量＝配信への送り）",
+            "（VC送り＝通話への送り）" };
+        const auto status = juce::String::fromUTF8 ("調整中: ")
+            + faderLayerNames[(size_t) layer]
+            + juce::String::fromUTF8 (statusTail[layer]);
         for (int i = 0; i < 3; ++i)
-            faderLayerButtons[(size_t) i].setToggleState (i == layer,
-                                                          juce::dontSendNotification);
-        faderLayerStatus.setText (juce::String::fromUTF8 (railStatus[layer]),
-                                  juce::dontSendNotification);
-        faderLayerStatus.setColour (juce::Label::textColourId,
-                                    ui::layerColour (layer)); // v0.38
-        faderLayerStatus.setTooltip (juce::String::fromUTF8 (status[layer]));
+        {
+            auto& b = faderLayerButtons[(size_t) i];
+            b.setButtonText (faderLayerNames[(size_t) i]); // 自分で付けた名前(v0.58.1)
+            b.setColour (juce::TextButton::buttonOnColourId,
+                         ui::layerColour (i).darker (0.25f));
+            b.setColour (juce::TextButton::textColourOffId, ui::layerColour (i));
+            b.setColour (juce::TextButton::textColourOnId, juce::Colours::white);
+            b.setToggleState (i == layer, juce::dontSendNotification);
+        }
         for (auto& ch : channels)
         {
             ch.streamLabel.setText (juce::String::fromUTF8 (names[layer]),
@@ -4210,8 +4212,8 @@ public:
             ch.streamSlider.setValue (layerGain (ch, layer),
                                       juce::dontSendNotification);
             ch.streamSlider.setDoubleClickReturnValue (true, layer == 0 ? 0.0 : 1.0);
-            ch.streamSlider.setTooltip (juce::String::fromUTF8 (status[layer])
-                + juce::String::fromUTF8 ("。左の耳／配信／VCアイコンで切替、各バスの値は保存されます。"));
+            ch.streamSlider.setTooltip (status
+                + juce::String::fromUTF8 ("。左のレイヤーボタンで切替（右クリックで名前変更）、各バスの値は保存されます。"));
         }
         repaint();
     }
@@ -4220,6 +4222,68 @@ public:
         faderLayer.store (juce::jlimit (0, 2, layer));
         refreshFaderLayer();
         refreshMonitorTabs(); // v0.53 スペアナ対象表示
+    }
+    // レイヤー名の変更(v0.58.1 たみ指定): 耳/配/VCの名前は自分で
+    // 決められる。右クリック→名前を変更／既定に戻す。保存は自動保存と
+    // プロファイルの両方(createStateXmlのlayerName0〜2)。
+    static juce::String defaultLayerName (int layer)
+    {
+        static const char* names[3] = { "耳", "配", "VC" };
+        return juce::String::fromUTF8 (names[juce::jlimit (0, 2, layer)]);
+    }
+    void applyLayerName (int layer, const juce::String& raw)
+    {
+        if (layer < 0 || layer > 2) return;
+        auto name = raw.trim();
+        if (name.isEmpty()) name = defaultLayerName (layer); // 空は既定に戻す
+        if (name.length() > 8) name = name.substring (0, 8); // レール幅の上限
+        faderLayerNames[(size_t) layer] = name;
+        refreshFaderLayer();
+        refreshMonitorTabs(); // スペアナ対象表示も追随
+        saveAutosaveNow();
+    }
+    void showLayerNameMenu (int layer, juce::Point<int> screenPos)
+    {
+        juce::PopupMenu menu;
+        menu.addSectionHeader (juce::String::fromUTF8 ("レイヤー名: ")
+                               + faderLayerNames[(size_t) layer]);
+        menu.addItem (1, juce::String::fromUTF8 ("名前を変更"));
+        menu.addItem (2, juce::String::fromUTF8 ("既定に戻す（")
+                             + defaultLayerName (layer) + ")");
+        menu.showMenuAsync (juce::PopupMenu::Options()
+                                .withTargetScreenArea ({ screenPos.x, screenPos.y, 1, 1 }),
+                            [this, layer] (int result)
+                            {
+                                if (result == 1) renameLayer (layer);
+                                else if (result == 2)
+                                    applyLayerName (layer, defaultLayerName (layer));
+                            });
+    }
+    void renameLayer (int layer)
+    {
+        auto* alert = new juce::AlertWindow (
+            juce::String::fromUTF8 ("レイヤー名を変更"),
+            juce::String::fromUTF8 ("左レールのボタンに表示する名前です（8文字まで。長い名前は文字が小さくなります）。\n空にすると既定の名前に戻ります。"),
+            juce::AlertWindow::NoIcon);
+        alert->addTextEditor ("layerName", faderLayerNames[(size_t) layer],
+                              juce::String::fromUTF8 ("名前"));
+        alert->addButton (juce::String::fromUTF8 ("変更"), 1,
+                          juce::KeyPress (juce::KeyPress::returnKey));
+        alert->addButton (juce::String::fromUTF8 ("キャンセル"), 0,
+                          juce::KeyPress (juce::KeyPress::escapeKey));
+        alert->enterModalState (true,
+            juce::ModalCallbackFunction::create (
+                [this, alert, layer] (int result)
+                {
+                    const auto text = alert->getTextEditorContents ("layerName");
+                    delete alert;
+                    if (result == 1) applyLayerName (layer, text);
+                }), false);
+        if (auto* editor = alert->getTextEditor ("layerName"))
+        {
+            editor->setSelectAllWhenFocused (true);
+            editor->grabKeyboardFocus();
+        }
     }
 
     // 窓タイトル用バージョン表記(v0.38.1: 全窓で揃える)
@@ -4247,9 +4311,9 @@ public:
                       + soloWho.joinIntoString ("+");
             else
             {
-                static const char* layerNames[3] = { "耳全体", "配全体", "VC全体" };
                 title = juce::String::fromUTF8 ("対象: ")
-                      + juce::String::fromUTF8 (layerNames[juce::jlimit (0, 2, faderLayer.load())]);
+                      + faderLayerNames[(size_t) juce::jlimit (0, 2, faderLayer.load())]
+                      + juce::String::fromUTF8 ("全体");
             }
         }
         else if (monitorMode == 1)
@@ -4388,7 +4452,7 @@ public:
             menu.addItem (30, juce::String::fromUTF8 ("クイックボタンを右"),
                           true, ! quickOnLeft);
             menu.addSeparator();
-            menu.addItem (28, juce::String::fromUTF8 ("デバイス・遅延表示"),
+            menu.addItem (28, juce::String::fromUTF8 ("メニューバーに遅延表示（全体／ズレ）"),
                           true, deviceInfoVisible);
             {   // 色テーマ(v0.57): ON/状態の色分けは全テーマ共通
                 juce::PopupMenu themeMenu;
@@ -4654,7 +4718,7 @@ public:
                     "・入力ゲイン=FX前の増幅、PAN=左右\n\n"
                     "【耳・送り】\n"
                     "・トークバック=耳への返し（0で無音）\n"
-                    "・デバイス音量=配信への量（表フェーダーを配信アイコンにした時）\n"
+                    "・デバイス音量=配信への量（表フェーダーのレイヤーを配信にした時）\n"
                     "・VC送り=VCバスへの量\n"
                     "・取り出し=耳の返しをFX前／FX後／空間系のみから選ぶ\n"
                     "・DIRECT（バイパス図）=耳は素の声、配信／VCは処理済み\n\n"
@@ -4731,8 +4795,10 @@ public:
                         owner.feedTargetLabel.setBounds (r2.removeFromLeft (190));
                         owner.feedTargetSlider.setBounds (r2.removeFromLeft (420));
                     }
-                    else if (mode == 1) // 遅延
+                    else if (mode == 1) // 遅延(v0.59: 表から格納した詳細もここ)
                     {
+                        owner.infoLabel.setBounds (area.removeFromTop (84));
+                        area.removeFromTop (8);
                         owner.latencyDetailLabel.setBounds (area);
                     }
                     else if (mode == 2) // 出力分け
@@ -4768,6 +4834,7 @@ public:
                 devicePage->addAndMakeVisible (owner.asioFastButton);
                 devicePage->addAndMakeVisible (owner.feedTargetLabel);
                 devicePage->addAndMakeVisible (owner.feedTargetSlider);
+                latencyPage->addAndMakeVisible (owner.infoLabel);
                 latencyPage->addAndMakeVisible (owner.latencyDetailLabel);
                 busTitle.setText (juce::String::fromUTF8 (
                     "出力分け（耳／配信／VC）: バスごとにデバイスと音量"),
@@ -6644,21 +6711,13 @@ public:
                     &templateButton, &chainList })
                 if (c->getParentComponent() == this) c->setBounds ({});
         };
-        // デバイス・遅延表記(v0.52 表示メニューでオン/オフ)
-        if (deviceInfoVisible)
-        {
-            infoLabel.setBounds (area.removeFromTop (64));
-            area.removeFromTop (4);
-        }
-        else
+        // v0.59: 一番上のデバイス・遅延詳細は格納(設定「遅延」タブ)。
+        // メニューバー右端に全体遅延とズレだけ表示する。
+        // 設定窓へ移っているinfoLabelには触らない。
+        if (infoLabel.getParentComponent() == this)
             infoLabel.setBounds ({});
-        {   // 状態行: 左=お知らせ/エラー、右=遅延合計(表記オン時のみ)
+        {   // 状態行: お知らせ/エラー/SOLO状態だけ
             auto bar = area.removeFromTop (36);
-            if (deviceInfoVisible)
-                latencyLabel.setBounds (bar.removeFromRight (
-                    juce::jmin (540, bar.getWidth() / 2)));
-            else
-                latencyLabel.setBounds ({});
             soloStatusLabel.setBounds (bar);
             area.removeFromTop (4);
         }
@@ -6828,18 +6887,19 @@ public:
             const bool roomy = r.getHeight() >= 300;
             faderLayerLabel.setBounds (r.removeFromTop (roomy ? 52 : 32));
             r.removeFromTop (6);
-            const int statusH = roomy ? 56 : 0;
+            // VCと同期の間の隙間(v0.58.3): 以前「調整中」表示があった
+            // 場所は文字を消して空けたままにする(ボタンの光りで分かる)。
+            const int gapH = roomy ? 56 : 0;
             const int layerBtnH = juce::jlimit (24, 64,
-                (r.getHeight() - statusH - 24) / 3);
+                (r.getHeight() - gapH - 24) / 3);
             for (auto& b : faderLayerButtons)
             {
                 b.setBounds (r.removeFromTop (layerBtnH).reduced (2));
                 r.removeFromTop (8);
             }
-            faderLayerStatus.setBounds (statusH > 0
-                ? r.removeFromTop (statusH) : juce::Rectangle<int> {});
+            r.removeFromTop (gapH); // 隙間を確保するだけ(何も描かない)
         }
-        const int stripW = 216;  // 縦ストリップ幅(v0.54 細くした。旧282)
+        const int stripW = 192;  // 縦ストリップ幅(v0.59.1 さらに細く。旧216)
         const int stripH = 140;  // 縦表示のストリップ高さ(下限)
         const int quickReserve = quickVisible ? (verticalLayout ? 240 : 220) : 0; // v0.54
         const int stripsW = verticalLayout
@@ -6949,7 +7009,20 @@ public:
                 auto labelRow = inner.removeFromTop (28); // 左=デバイス音量ラベル、右=dB表示（paint）
                 ch.streamLabel.setJustificationType (juce::Justification::centredLeft);
                 ch.streamLabel.setBounds (labelRow.removeFromLeft (130));
-                auto buttons = inner.removeFromRight (54); // アイコン列(v0.54)
+                // v0.59.1: ボタン列をメーター(シグナル)側へ寄せ、
+                // フェーダー/メーター+目盛り/ボタンの列間隔を等しくする。
+                // 内幅168 = フェーダー48 + 間隔6 + メーター28 + 目盛り32
+                //           + 間隔6 + ボタン48。余りを作らないので、
+                // ボタンだけ右端に離れて見える状態にならない。
+                const int colGap = 6;
+                const int buttonW = 48;
+                const int meterW = 28;
+                const int scaleW = 32;
+                const int faderW = inner.getWidth() - colGap * 2
+                                   - buttonW - meterW - scaleW;
+                auto buttons = juce::Rectangle<int> (
+                    inner.getRight() - buttonW, inner.getY(),
+                    buttonW, inner.getHeight());
                 // 5個を高さに収める(v0.34.1: 横表示2段組みでDIRECT/⚙が
                 // カードからはみ出していた)
                 const int btnH = juce::jlimit (12, 46, inner.getHeight() / 5 - 4);
@@ -6960,9 +7033,11 @@ public:
                     buttons.removeFromTop (4);
                 }
                 ch.streamSlider.setSliderStyle (juce::Slider::LinearVertical);
-                ch.streamSlider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 52, 26);
-                ch.streamSlider.setBounds (inner.removeFromLeft (54));
-                ch.meterBounds = inner.removeFromLeft (30);
+                ch.streamSlider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 46, 26);
+                ch.streamSlider.setBounds (inner.withWidth (faderW));
+                ch.meterBounds = juce::Rectangle<int> (
+                    inner.getX() + faderW + colGap, inner.getY(),
+                    meterW, inner.getHeight());
             }
             else
             {
@@ -7210,7 +7285,7 @@ public:
                             juce::Rectangle<float> (r.getX() + r.getWidth() * f - 14.0f,
                                                     r.getBottom() + 1.0f, 28.0f, 11.0f),
                             juce::Justification::centred);
-            else if (ch.bounds.getWidth() > 190)
+            else if (ch.bounds.getWidth() > 170) // v0.59.1 細幅でも目盛りを出す
                 g.drawText (juce::String ((int) mark),
                             juce::Rectangle<float> (r.getRight() + 3.0f,
                                                     r.getBottom() - r.getHeight() * f - 6.0f,
@@ -7491,6 +7566,9 @@ private:
         root->setAttribute ("verticalLayout", verticalLayout);
         root->setAttribute ("mixMonitor", mixMonitor.load()); // 耳への出し方(v0.31)
         root->setAttribute ("faderLayer", faderLayer.load()); // v0.35 耳/配/VC
+        for (int i = 0; i < 3; ++i) // レイヤー名(v0.58.1 自分で決められる)
+            root->setAttribute ("layerName" + juce::String (i),
+                                faderLayerNames[(size_t) i]);
         // モニター/ドック配置(v0.52)
         root->setAttribute ("monitorMode", monitorMode);
         root->setAttribute ("monitorVisible", monitorVisible);
@@ -7722,6 +7800,13 @@ private:
         mixMonitor.store (root.getBoolAttribute ("mixMonitor", false));
         mixMonitorToggle.setToggleState (mixMonitor.load(), juce::dontSendNotification);
         faderLayer.store (juce::jlimit (0, 2, root.getIntAttribute ("faderLayer", 1))); // v0.35 旧設定は配信
+        for (int i = 0; i < 3; ++i) // レイヤー名(v0.58.1 旧設定は既定の耳/配/VC)
+        {
+            auto name = root.getStringAttribute ("layerName" + juce::String (i)).trim();
+            if (name.isEmpty()) name = defaultLayerName (i);
+            if (name.length() > 8) name = name.substring (0, 8);
+            faderLayerNames[(size_t) i] = name;
+        }
         // モニター/ドック配置(v0.52)。旧設定は基本設定・表示あり・上・右が既定
         monitorMode = juce::jlimit (0, 2, root.getIntAttribute ("monitorMode", 2));
         monitorVisible = root.getBoolAttribute ("monitorVisible", true);
@@ -10650,11 +10735,14 @@ private:
                   + "\" data-i=\"" + juce::String (b.index)
                   + "\" data-m=\"" + juce::String (b.momentary ? 1 : 0) + "\">"
                   + htmlEscape (b.name) + "</button>";
-        html += "</div></section><section id=\"tab-fader\" hidden>"
-            "<div class=\"layers\">" +
-            juce::String::fromUTF8 ("<button class=\"layer on\" data-layer=\"0\">耳</button>") +
-            juce::String::fromUTF8 ("<button class=\"layer\" data-layer=\"1\">配（配信）</button>") +
-            "<button class=\"layer\" data-layer=\"2\">VC</button></div>";
+        html += juce::String ("</div></section><section id=\"tab-fader\" hidden>"
+            "<div class=\"layers\">") +
+            "<button class=\"layer on\" data-layer=\"0\">"
+                + htmlEscape (faderLayerNames[0]) + "</button>" +
+            "<button class=\"layer\" data-layer=\"1\">"
+                + htmlEscape (faderLayerNames[1]) + "</button>" +
+            "<button class=\"layer\" data-layer=\"2\">"
+                + htmlEscape (faderLayerNames[2]) + "</button></div>";
         if (chans.empty())
             html += juce::String::fromUTF8 ("<p>チャンネルがありません。</p>");
         for (size_t i = 0; i < chans.size(); ++i)
@@ -12747,12 +12835,13 @@ private:
             for (int c = 0; c < channelCount(); ++c)
             {
                 auto& ch = channels[(size_t) c];
-                const juce::String summary = ch.fileInput.load()
+                const juce::String summary = "ch" + juce::String (c + 1) + ": "
+                    + (ch.fileInput.load()
                     ? juce::String::fromUTF8 ("プレイリスト再生")
                     : (ch.desiredName.isEmpty()
                            ? juce::String::fromUTF8 ("メインと同じ")
                            : ch.desiredName)
-                          + " / " + ch.inputBox.getText();
+                          + " / " + ch.inputBox.getText());
                 if (ch.deviceSummaryLabel.getText() != summary)
                 {
                     ch.deviceSummaryLabel.setText (summary,
@@ -12810,6 +12899,8 @@ private:
         if (device == nullptr)
         {
             infoLabel.setText (juce::String::fromUTF8 ("デバイス未選択"), juce::dontSendNotification);
+            menuLatencySummary = juce::String::fromUTF8 ("遅延 全体 --ms / ズレ --ms");
+            menuLatencySummaryColour = ui::muted;
             // メーターが点灯したまま凍らないよう落として再描画(v0.29.1)
             for (int c = 0; c < channelCount(); ++c)
             {
@@ -12865,22 +12956,35 @@ private:
                 // (推定値には含めない。含めると自動同期が発散する)。
                 totalMs[c] += channels[(size_t) c].syncAppliedMs.load();
             }
-            double worst = -1.0; // M中でないchだけで色を決める（全M中なら警告色にしない）
+            // メニューバー右端表示(v0.59 たみ指定): 全体遅延と
+            // ズレている分の遅延だけ。全体=最大、ズレ=最大-最小。
+            // M中でないchで計算し、全M中なら全chで計算する。
+            // 色は従来通り10ms超で黄色、20ms超で赤(全M中は警告色にしない)。
+            double worst = -1.0, best = 1e9;
             for (int c = 0; c < nCh; ++c)
                 if (! channels[(size_t) c].muted.load())
+                {
                     worst = juce::jmax (worst, totalMs[c]);
-            juce::String latText = (worst > 10.0 ? juce::String::fromUTF8 ("⚠ ") : juce::String())
-                                 + juce::String::fromUTF8 ("遅延合計");
-            for (int c = 0; c < nCh; ++c)
-                latText += " ch" + juce::String (c + 1) + " "
-                         + juce::String (totalMs[c], 1) + (nCh > 4 ? "" : "ms");
-            if (nCh > 4) latText += " ms"; // 8ch分が切れないよう短縮(v0.29.1)
-            latencyLabel.setFont (nCh > 4 ? ui::fontCaptionBold() : ui::fontSmallBold()); // v0.38
-            latencyLabel.setText (latText, juce::dontSendNotification);
-            latencyLabel.setColour (juce::Label::textColourId,
-                worst > 20.0 ? ui::red
-                             : worst > 10.0 ? ui::yellow
-                                            : ui::muted);
+                    best = juce::jmin (best, totalMs[c]);
+                }
+            const bool anyAudible = worst >= 0.0;
+            if (! anyAudible)
+                for (int c = 0; c < nCh; ++c)
+                {
+                    worst = juce::jmax (worst, totalMs[c]);
+                    best = juce::jmin (best, totalMs[c]);
+                }
+            const double spread = nCh > 1 ? juce::jmax (0.0, worst - best) : 0.0;
+            menuLatencySummary = (anyAudible && worst > 10.0
+                                      ? juce::String::fromUTF8 ("⚠ ") : juce::String())
+                               + juce::String::fromUTF8 ("遅延 全体 ")
+                               + juce::String (worst, 1)
+                               + juce::String::fromUTF8 ("ms / ズレ ")
+                               + juce::String (spread, 1) + "ms";
+            menuLatencySummaryColour = ! anyAudible ? ui::muted
+                                     : worst > 20.0 ? ui::red
+                                     : worst > 10.0 ? ui::yellow
+                                                    : ui::muted;
         }
         {
             juce::String fxText, totalText, inputText;
@@ -13165,7 +13269,10 @@ private:
     bool monitorBelowChannels = false;
     bool quickVisible = true;
     bool quickOnLeft = false;
-    bool deviceInfoVisible = true; // デバイス・遅延表記(v0.52 表示メニュー)
+    bool deviceInfoVisible = true; // メニューバー遅延表示(v0.59 表示メニュー)
+    juce::String menuLatencySummary {
+        juce::String::fromUTF8 ("遅延 全体 --ms / ズレ --ms") };
+    juce::Colour menuLatencySummaryColour { ui::muted };
     int uiTheme = 0; // 色テーマ(v0.57): 0=現状 1=黄緑 2=オレンジ 3=桜ピンク
     std::array<juce::TextButton, 3> monitorTabButtons {
         juce::TextButton { juce::String::fromUTF8 ("スペアナ") },
@@ -13184,11 +13291,12 @@ private:
     // それぞれ保存される(切替で前の値が並ぶ)。既定は従来通り配信。
     std::atomic<int> faderLayer { 1 };
     juce::Label faderLayerLabel;
-    std::array<IconButton, 3> faderLayerButtons {
-        IconButton { IconButton::Kind::ear },
-        IconButton { IconButton::Kind::stream },
-        IconButton { IconButton::Kind::vc } }; // 耳/配/VCアイコン(v0.58)
-    juce::Label faderLayerStatus;
+    // レイヤー名(v0.58.1 たみ指定): アイコン化せず文字表示にし、
+    // 名前は右クリックで自分で決められる(既定は耳/配/VC)。
+    std::array<juce::String, 3> faderLayerNames {
+        juce::String::fromUTF8 ("耳"), juce::String::fromUTF8 ("配"),
+        juce::String::fromUTF8 ("VC") };
+    std::array<LayerNameButton, 3> faderLayerButtons;
     juce::Rectangle<int> faderRailBounds; // v0.37 左レールの描画範囲
     juce::Label busGuideLabel; // v0.37 出力分けの仮想候補案内
     std::unique_ptr<juce::DocumentWindow> tutorialWindow;
@@ -13247,7 +13355,6 @@ private:
     std::atomic<bool> mixMonitor { false }; // OFF=耳はトークバックのみ(v0.31)
     std::unique_ptr<juce::DocumentWindow> mainSettingsWindow;
     juce::ToggleButton autoStartToggle { juce::String::fromUTF8 ("自動起動") };
-    juce::Label latencyLabel;
     juce::Label soloStatusLabel;
     juce::Label profileLabel;
     juce::ComboBox profileBox;
@@ -13491,25 +13598,57 @@ public:
     }
 
 private:
-    class MainWindow : public juce::DocumentWindow
+    class MainWindow : public juce::DocumentWindow,
+                       private juce::Timer
     {
     public:
         explicit MainWindow (juce::String name)
             : DocumentWindow (name, ui::bg, DocumentWindow::allButtons)
         {
             setUsingNativeTitleBar (true);
-            auto* comp = new MainComponent();
+            comp = new MainComponent();
             setContentOwned (comp, true);
             setMenuBar (comp->menuModel(), 36); // ウィンドウのメニューバー(v0.52)
+            // メニューバー右端の遅延表示(v0.59): 全体/ズレだけを
+            // メニューバーの上に重ねて出す。
+            menuLatencyLabel.setJustificationType (juce::Justification::centredRight);
+            menuLatencyLabel.setFont (ui::fontSmallBold());
+            // 右端の空き部分なので、ツールチップ用にマウスを受ける
+            menuLatencyLabel.setTooltip (juce::String::fromUTF8 (
+                "全体遅延（最大）とズレ（最大-最小）。詳細は設定「遅延」タブ"));
+            addAndMakeVisible (menuLatencyLabel);
             setResizable (true, false);
             setResizeLimits (1100, 680, 100000, 100000); // v0.35 // 部品が消えるほど縮めない(v0.30)
             centreWithSize (getWidth(), getHeight());
             setVisible (true);
+            startTimer (250);
+            timerCallback();
+        }
+        void resized() override
+        {
+            DocumentWindow::resized();
+            // ネイティブタイトルバー時はメニューバーが上端36px。
+            // メニュー項目(左側)と重ならない右端に置く。
+            menuLatencyLabel.setBounds (getWidth() - 336, 0, 320, 36);
+            menuLatencyLabel.toFront (false);
         }
         void closeButtonPressed() override
         {
             juce::JUCEApplication::getInstance()->systemRequestedQuit();
         }
+    private:
+        void timerCallback() override
+        {
+            if (comp == nullptr) return;
+            menuLatencyLabel.setVisible (comp->menuLatencyVisible());
+            if (menuLatencyLabel.getText() != comp->menuLatencyText())
+                menuLatencyLabel.setText (comp->menuLatencyText(),
+                                          juce::dontSendNotification);
+            menuLatencyLabel.setColour (juce::Label::textColourId,
+                                        comp->menuLatencyColour());
+        }
+        MainComponent* comp = nullptr; // 所有はDocumentWindow側
+        juce::Label menuLatencyLabel;
     };
 
     MixerLookAndFeel lookAndFeel; // mainWindowより先に宣言(後から破棄される順にする)
