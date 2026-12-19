@@ -1,28 +1,57 @@
 cmake_minimum_required(VERSION 3.22)
-project(ApoProbe VERSION 0.1.7 LANGUAGES CXX)
-
-if(NOT WIN32)
-  message(FATAL_ERROR "ApoProbe is Windows-only (APO / audiodg).")
-endif()
-
+project(LatencyProbe VERSION 0.60.1)
 set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-# Static CRT: the DLL is loaded by audiodg.exe (SYSTEM), so do not depend on
-# a separately installed VC++ redistributable being visible to that process.
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-
-add_library(ApoProbe SHARED Source/ApoProbe.cpp Source/ApoProbe.def)
-target_compile_definitions(ApoProbe PRIVATE NOMINMAX UNICODE _UNICODE)
-target_link_libraries(ApoProbe PRIVATE ole32 advapi32)
-
-add_executable(ApoProbeTool Source/ApoProbeTool.cpp)
-target_compile_definitions(ApoProbeTool PRIVATE NOMINMAX UNICODE _UNICODE)
-target_link_libraries(ApoProbeTool PRIVATE ole32 advapi32 uuid)
-
+include(FetchContent)
+FetchContent_Declare(JUCE
+  GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+  GIT_TAG 8.0.12)
+FetchContent_MakeAvailable(JUCE)
+# Rubber Band(v0.49): 速度/音程変換。GPLv2以降のためGPLv3として
+# 利用する(アプリ全体はAGPLv3公開方針)。FFTはKissFFT(BSD系)を
+# 使い、FFTW等のGPL系FFTには依存しない。CMakeListsを持たない
+# ためSOURCE_SUBDIRでadd_subdirectoryを避け、単一ファイル構成
+# (single/RubberBandSingle.cpp)+KissFFTを直接ビルドする。
+FetchContent_Declare(RubberBand
+  GIT_REPOSITORY https://github.com/breakfastquay/rubberband.git
+  GIT_TAG v4.0.0
+  SOURCE_SUBDIR do-not-add)
+FetchContent_MakeAvailable(RubberBand)
+juce_add_gui_app(LatencyProbe
+  PRODUCT_NAME "LatencyProbe"
+  COMPANY_NAME "tami"
+  ICON_BIG Assets/icon.png
+  ICON_SMALL Assets/icon.png)
+target_sources(LatencyProbe PRIVATE Source/Main.cpp
+  ${rubberband_SOURCE_DIR}/single/RubberBandSingle.cpp
+  ${rubberband_SOURCE_DIR}/src/ext/kissfft/kiss_fft.c
+  ${rubberband_SOURCE_DIR}/src/ext/kissfft/kiss_fftr.c)
+target_include_directories(LatencyProbe PRIVATE
+  ${rubberband_SOURCE_DIR}
+  ${rubberband_SOURCE_DIR}/src/ext/kissfft)
+target_compile_definitions(LatencyProbe PRIVATE
+  NOMINMAX=1 ALREADY_CONFIGURED=1 HAVE_KISSFFT=1 USE_BQRESAMPLER=1
+  NO_TIMING=1 NO_THREADING=1 NO_THREAD_CHECKS=1)
+juce_generate_juce_header(LatencyProbe)
+target_compile_definitions(LatencyProbe PRIVATE
+  JUCE_WEB_BROWSER=0
+  JUCE_USE_CURL=0
+  JUCE_PLUGINHOST_VST3=1
+  JUCE_USE_MP3AUDIOFORMAT=1 # 音声ファイル再生でMP3を読む(v0.39)
+  # ASIO有効化(v0.30): JUCE同梱ヘッダを使う。外部配布時はSteinbergとの
+  # ASIOライセンス契約が必要（未契約のまま配布しないこと）。
+  $<$<PLATFORM_ID:Windows>:JUCE_ASIO=1>
+  JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:LatencyProbe,JUCE_PRODUCT_NAME>"
+  JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:LatencyProbe,JUCE_VERSION>")
 if(MSVC)
-  # APO DLL must not embed a manifest (Microsoft APO guidance: an embedded
-  # manifest triggers APIs forbidden in the protected audiodg environment).
-  target_link_options(ApoProbe PRIVATE /MANIFEST:NO)
-  target_compile_options(ApoProbe PRIVATE /utf-8 /W4)
-  target_compile_options(ApoProbeTool PRIVATE /utf-8 /W4)
+  target_compile_options(LatencyProbe PRIVATE /utf-8)
 endif()
+if(WIN32)
+  # アプリ音声取り込み(プロセスループバック, v0.30)用
+  target_link_libraries(LatencyProbe PRIVATE mmdevapi ole32)
+endif()
+target_link_libraries(LatencyProbe PRIVATE
+  juce::juce_audio_utils
+  juce::juce_dsp
+  juce::juce_recommended_config_flags
+  juce::juce_recommended_lto_flags
+  juce::juce_recommended_warning_flags)
