@@ -20,7 +20,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.3";
+static constexpr const char* kAppVersion = "0.64.4";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -1730,6 +1730,9 @@ struct InputFeed : public juce::AudioIODeviceCallback
     // 溜まり目標(v0.31): 出力ブロック何個分を溜めるか。既定1.0(旧1.5)。
     // 小さいほど低遅延だが、入力が大きな塊で届くデバイスでは途切れやすい。
     std::atomic<float> targetFactor { 1.0f };
+    // Active channelsの並び(昇順)からL/Rへ引く位置(v0.64.4)。
+    // 例: In2/In1を選ぶとactive順はIn1,In2なのでL=1,R=0。
+    std::atomic<int> sourceMap[2] { 0, 1 };
 
     void audioDeviceAboutToStart (juce::AudioIODevice* device) override
     {
@@ -1757,7 +1760,8 @@ struct InputFeed : public juce::AudioIODeviceCallback
         {
             const float* src = nullptr;
             if (numInputChannels > 0)
-                src = inputChannelData[juce::jmin (ch, numInputChannels - 1)];
+                src = inputChannelData[juce::jlimit (0, numInputChannels - 1,
+                                                     sourceMap[ch].load())];
             auto* dst = ring.getWritePointer (ch);
             if (src == nullptr)
             {
@@ -1911,6 +1915,7 @@ struct OutputFeed : public juce::AudioIODeviceCallback
     std::atomic<int> writerBlock { 0 }; // 書き側(メイン)の塊サイズ(v0.34.1)
     std::atomic<bool> running { false };
     std::atomic<bool> flushPending { true };
+    std::atomic<int> destMap[2] { 0, 1 }; // Active順へのL/R配置(v0.64.4)
 
     void audioDeviceAboutToStart (juce::AudioIODevice* device) override
     {
@@ -2015,9 +2020,11 @@ struct OutputFeed : public juce::AudioIODeviceCallback
             int used = 0;
             for (int ch = 0; ch < 2; ++ch)
             {
-                float* outPtr = outputChannelData[juce::jmin (ch, numOutputChannels - 1)];
+                float* outPtr = outputChannelData[juce::jlimit (0, numOutputChannels - 1,
+                                                                destMap[ch].load())];
                 if (outPtr == nullptr) continue;
-                if (ch == 1 && numOutputChannels == 1)
+                if (ch == 1 && (numOutputChannels == 1
+                                || destMap[0].load() == destMap[1].load()))
                 {
                     // モノ出力: 左右を平均して足す(v0.34.1: 音声スレッドの
                     // スタックに32KBの配列を置かない)
@@ -4114,8 +4121,34 @@ public:
             label->setJustificationType (juce::Justification::centredLeft);
         }
         for (auto* box : { &initialInputTypeBox, &initialInputDeviceBox,
-                           &initialOutputTypeBox, &initialOutputDeviceBox })
+                           &initialOutputTypeBox, &initialOutputDeviceBox,
+                           &initialInputChannelLBox, &initialInputChannelRBox,
+                           &initialOutputChannelLBox, &initialOutputChannelRBox })
             box->setComponentID ("device");
+        // Active channels(v0.64.4): 下段selectorはメイン(出力側)機器の
+        // 入力欄まで出すため、入力/出力それぞれの機器で使うL/Rをここで選ぶ。
+        initialInputChannelLabel.setText (juce::String::fromUTF8 (
+            "入力Active channels"), juce::dontSendNotification);
+        initialOutputChannelLabel.setText (juce::String::fromUTF8 (
+            "出力Active channels"), juce::dontSendNotification);
+        for (auto* label : { &initialInputChannelLabel,
+                             &initialOutputChannelLabel })
+        {
+            label->setFont (ui::fontBodyBold());
+            label->setJustificationType (juce::Justification::centredLeft);
+        }
+        initialInputChannelLBox.setTooltip (juce::String::fromUTF8 (
+            "入力デバイスで使う左チャンネルです（ch1のIN1側）。"));
+        initialInputChannelRBox.setTooltip (juce::String::fromUTF8 (
+            "入力デバイスで使う右チャンネルです（ch1のIN2側）。"));
+        initialOutputChannelLBox.setTooltip (juce::String::fromUTF8 (
+            "出力デバイスで使う左チャンネルです。"));
+        initialOutputChannelRBox.setTooltip (juce::String::fromUTF8 (
+            "出力デバイスで使う右チャンネルです。"));
+        initialInputChannelLBox.onChange = [this] { onInitialActiveChannelChanged (true); };
+        initialInputChannelRBox.onChange = [this] { onInitialActiveChannelChanged (true); };
+        initialOutputChannelLBox.onChange = [this] { onInitialActiveChannelChanged (false); };
+        initialOutputChannelRBox.onChange = [this] { onInitialActiveChannelChanged (false); };
         initialInputTypeBox.setTooltip (juce::String::fromUTF8 (
             "入力側の種類です。ASIOとWindows Audioを別々に選べます。"));
         initialOutputTypeBox.setTooltip (juce::String::fromUTF8 (
@@ -4455,6 +4488,7 @@ public:
                     cc.desiredName = inputChoices[(size_t) (id - 2)].name;
                 }
                 applyInputSelection (c);
+                refreshMainPairRouting();
                 selectChannel (c);
             };
             addAndMakeVisible (ch.deviceBox);
@@ -5073,6 +5107,13 @@ public:
                        == choiceIdentity (choice)
                 && (externalDevices[(size_t) other] != nullptr
                     || appCaptures[(size_t) other].isRunning()))
+            {
+            if (c == 0 && choice.pid <= 0)
+            {   // ch1はActive channels指定で開き直すため、既定2chで開いた
+                // 共用先を閉じてから下で開く(他chは後で共用し直す)(v0.64.4)
+                closeExternalInput (other);
+                break;
+            }
             {   // 同じ別デバイスを選んだチャンネル同士は1つ開いて共用する
                 // （アプリ音声はPIDまで同じ時だけ。別PIDは別々に取り込む）
                 feedForChannel[c].store (other);
@@ -5080,6 +5121,7 @@ public:
                 inputStatus[c] = juce::String::fromUTF8 ("ch") + juce::String (other + 1)
                                + juce::String::fromUTF8 ("と共用: ") + choice.name;
                 return;
+            }
             }
         }
         if (choice.pid > 0) // アプリ音声(v0.30): プロセスループバックで取り込む
@@ -5131,7 +5173,26 @@ public:
                 if (b >= 128 && (best == 0 || b < best)) best = b;
             if (best > 0) buf = best;
         }
-        juce::BigInteger inChans; inChans.setRange (0, 2, true);
+        juce::BigInteger inChans;
+        if (c == 0)
+        {   // 入力側Active channels(v0.64.4): 選んだL/Rだけ開く
+            inChans.setBit (initialInputChannelL.load());
+            inChans.setBit (initialInputChannelR.load());
+            const int lo = juce::jmin (initialInputChannelL.load(),
+                                       initialInputChannelR.load());
+            feeds[(size_t) c].sourceMap[0].store (
+                initialInputChannelL.load() == lo ? 0
+                    : (initialInputChannelL.load() == initialInputChannelR.load() ? 0 : 1));
+            feeds[(size_t) c].sourceMap[1].store (
+                initialInputChannelR.load() == lo ? 0
+                    : (initialInputChannelL.load() == initialInputChannelR.load() ? 0 : 1));
+        }
+        else
+        {
+            inChans.setRange (0, 2, true);
+            feeds[(size_t) c].sourceMap[0].store (0);
+            feeds[(size_t) c].sourceMap[1].store (1);
+        }
         const juce::BigInteger outChans;
         const auto error = dev->open (inChans, outChans, sr, buf);
         if (error.isNotEmpty())
@@ -5139,6 +5200,28 @@ public:
             inputStatus[c] = juce::String::fromUTF8 ("開けませんでした: ") + choice.name
                            + " (" + error + ")";
             return;
+        }
+        {   // 選んだ番号が実在するか検証し、Active順の位置へ写す(v0.64.4監査)
+            const auto active = dev->getActiveInputChannels();
+            const int wantL = c == 0 ? initialInputChannelL.load() : 0;
+            const int wantR = c == 0 ? initialInputChannelR.load() : 1;
+            if (! active[wantL] || ! active[wantR])
+            {
+                dev->close();
+                inputStatus[c] = juce::String::fromUTF8 (
+                    "選んだ入力チャンネルがありません: ") + choice.name
+                    + " In" + juce::String (wantL + 1)
+                    + "/In" + juce::String (wantR + 1);
+                return;
+            }
+            auto rank = [&active] (int bit)
+            {
+                int r = 0;
+                for (int i = 0; i < bit; ++i) if (active[i]) ++r;
+                return r;
+            };
+            feeds[(size_t) c].sourceMap[0].store (rank (wantL));
+            feeds[(size_t) c].sourceMap[1].store (rank (wantR));
         }
         feeds[(size_t) c].targetFactor.store (feedTargetFactor.load());
         feeds[(size_t) c].flushPending.store (true);
@@ -5327,6 +5410,7 @@ public:
             if (other != b && outputBuses[(size_t) other].mode.load() == 2
                 && feedForBus[other].load() < 0)
                 applyOutputBus (other); // 共用先が閉じたら自分の分を開き直す
+        refreshMainPairRouting();
     }
 
     // ===== 最初の設定: 入力・出力別々ドロップダウン(v0.64.3) =====
@@ -5415,6 +5499,228 @@ public:
         }
         box.setSelectedId (selectedId, juce::dontSendNotification);
     }
+
+    // Active channels(v0.64.4): 入力/出力それぞれ使うL/Rペア。
+    static juce::BigInteger activePairMask (int l, int r)
+    {
+        juce::BigInteger mask;
+        mask.setBit (juce::jlimit (0, 63, l));
+        mask.setBit (juce::jlimit (0, 63, r));
+        return mask;
+    }
+    juce::StringArray initialChannelNames (bool inputSide)
+    {
+        juce::StringArray names;
+        if (inputSide)
+        {
+            const int feed = feedForChannel[0].load();
+            if (externalDevices[0] != nullptr)
+                names = externalDevices[0]->getInputChannelNames();
+            else if (feed >= 0 && feed < maxChannels
+                     && externalDevices[(size_t) feed] != nullptr)
+                names = externalDevices[(size_t) feed]->getInputChannelNames();
+            else if (auto* main = deviceManager.getCurrentAudioDevice();
+                     main != nullptr
+                     && (channels[0].desiredName.isEmpty()
+                         || (main->getTypeName() == channels[0].desiredType
+                             && main->getName() == channels[0].desiredName)))
+                names = main->getInputChannelNames();
+        }
+        else
+        {
+            const int feed = feedForBus[0].load();
+            if (outputBuses[0].mode.load() == 2
+                && outputBuses[0].device != nullptr)
+                names = outputBuses[0].device->getOutputChannelNames();
+            else if (outputBuses[0].mode.load() == 2
+                     && feed >= 0 && feed < 3
+                     && outputBuses[(size_t) feed].device != nullptr)
+                names = outputBuses[(size_t) feed].device->getOutputChannelNames();
+            else if (auto* main = deviceManager.getCurrentAudioDevice())
+                names = main->getOutputChannelNames();
+        }
+        const int selectedMax = inputSide
+            ? juce::jmax (initialInputChannelL.load(), initialInputChannelR.load())
+            : juce::jmax (initialOutputChannelL.load(), initialOutputChannelR.load());
+        // 実チャンネル名が取れたら実数で打ち切る(実在しない番号を選ばせない)。
+        // 未発見時だけ汎用8chを出す(v0.64.4監査)。
+        const int wanted = names.isEmpty() ? 8 : names.size();
+        juce::ignoreUnused (selectedMax);
+        while (names.size() < wanted)
+            names.add ((inputSide ? "In " : "Out ")
+                       + juce::String (names.size() + 1));
+        return names;
+    }
+    void refreshMainPairRouting()
+    {
+        auto* main = deviceManager.getCurrentAudioDevice();
+        mainInputUsesPair.store (main != nullptr
+            && (channels[0].desiredName.isEmpty()
+                || (main->getTypeName() == channels[0].desiredType
+                    && main->getName() == channels[0].desiredName)));
+        mainOutputUsesPair.store (outputBuses[0].mode.load() == 1
+                                  || outputBuses[0].onMain.load());
+    }
+    void fillInitialChannelBoxes()
+    {
+        auto fill = [] (juce::ComboBox& box, const juce::StringArray& names,
+                        bool inputSide, int selected)
+        {
+            box.clear (juce::dontSendNotification);
+            for (int i = 0; i < names.size(); ++i)
+                box.addItem ((inputSide ? "In" : "Out") + juce::String (i + 1)
+                                 + ": " + names[i], i + 1);
+            box.setSelectedId (juce::jlimit (1, names.size(), selected + 1),
+                               juce::dontSendNotification);
+        };
+        const auto inNames = initialChannelNames (true);
+        const auto outNames = initialChannelNames (false);
+        fill (initialInputChannelLBox, inNames, true, initialInputChannelL.load());
+        fill (initialInputChannelRBox, inNames, true, initialInputChannelR.load());
+        fill (initialOutputChannelLBox, outNames, false, initialOutputChannelL.load());
+        fill (initialOutputChannelRBox, outNames, false, initialOutputChannelR.load());
+    }
+    void onInitialActiveChannelChanged (bool inputSide)
+    {
+        if (refreshingInitialDeviceBoxes || applyingInitialDevices) return;
+        const int oldL = inputSide ? initialInputChannelL.load()
+                                   : initialOutputChannelL.load();
+        const int oldR = inputSide ? initialInputChannelR.load()
+                                   : initialOutputChannelR.load();
+        const int newL = juce::jmax (0, (inputSide ? initialInputChannelLBox
+                                                   : initialOutputChannelLBox)
+                                           .getSelectedId() - 1);
+        const int newR = juce::jmax (0, (inputSide ? initialInputChannelRBox
+                                                   : initialOutputChannelRBox)
+                                           .getSelectedId() - 1);
+        if (newL == oldL && newR == oldR) return;
+        if (inputSide)
+        { initialInputChannelL.store (newL); initialInputChannelR.store (newR); }
+        else
+        { initialOutputChannelL.store (newL); initialOutputChannelR.store (newR); }
+        juce::String error;
+        auto* mainDev = deviceManager.getCurrentAudioDevice();
+        const bool inputIsMain = mainDev != nullptr
+            && (channels[0].desiredName.isEmpty()
+                || (mainDev->getTypeName() == channels[0].desiredType
+                    && mainDev->getName() == channels[0].desiredName));
+        const bool outputIsMain = outputBuses[0].mode.load() == 1
+            || outputBuses[0].onMain.load();
+        if (inputSide && ! inputIsMain
+            && channels[0].desiredName.isNotEmpty()
+            && channels[0].desiredType != appAudioTypeName()
+            && channels[0].desiredType != fileAudioTypeName()
+            && (externalDevices[0] != nullptr || feedForChannel[0].load() >= 0))
+        {
+            closeExternalInput (0);
+            applyInputSelection (0);
+            if (feedForChannel[0].load() < 0)
+                error = inputStatus[0];
+        }
+        else if (! inputSide && outputBuses[0].mode.load() == 2
+                 && ! outputBuses[0].onMain.load()
+                 && (outputBuses[0].device != nullptr
+                     || feedForBus[0].load() >= 0))
+        {
+            applyOutputBus (0);
+            for (int b = 1; b < 3; ++b)
+                if (outputBuses[(size_t) b].mode.load() == 2
+                    && ! outputBuses[(size_t) b].onMain.load()
+                    && feedForBus[b].load() < 0)
+                    applyOutputBus (b); // 共用で閉じた側を開き直す
+            if (feedForBus[0].load() < 0 && ! outputBuses[0].onMain.load())
+                error = busStatusText[0];
+        }
+        else if (mainDev != nullptr
+                 && (inputSide ? inputIsMain : outputIsMain))
+        {
+            applyingInitialDevices = true;
+            const auto oldSetup = deviceManager.getAudioDeviceSetup();
+            auto setup = oldSetup;
+            if (inputSide)
+            {
+                setup.inputChannels = activePairMask (newL, newR);
+                setup.useDefaultInputChannels = false;
+            }
+            else
+            {
+                setup.outputChannels = activePairMask (newL, newR);
+                setup.useDefaultOutputChannels = false;
+            }
+            error = deviceManager.setAudioDeviceSetup (setup, true);
+            if (error.isEmpty())
+            {
+                auto* now = deviceManager.getCurrentAudioDevice();
+                const auto active = now == nullptr ? juce::BigInteger()
+                    : (inputSide ? now->getActiveInputChannels()
+                                 : now->getActiveOutputChannels());
+                if (now == nullptr || ! active[newL] || ! active[newR])
+                    error = juce::String::fromUTF8 (
+                        "選んだチャンネルがこのデバイスにありません");
+            }
+            if (error.isNotEmpty())
+                deviceManager.setAudioDeviceSetup (oldSetup, true); // 旧配線へ戻す
+            applyingInitialDevices = false;
+            if (error.isEmpty())
+            {
+                populateInputDevices (true);
+                populateOutputDevices();
+            }
+        }
+        // それ以外(耳未割当/アプリ・ファイル入力等)は意図だけ保持し、
+        // 次にその経路を開く時に適用する。
+        if (error.isNotEmpty())
+        {
+            if (inputSide)
+            { initialInputChannelL.store (oldL); initialInputChannelR.store (oldR); }
+            else
+            { initialOutputChannelL.store (oldL); initialOutputChannelR.store (oldR); }
+            initialDeviceStatusOverride = juce::String::fromUTF8 (
+                "⚠ Active channelsを変更できませんでした（元の選択に戻します）: ")
+                + error;
+            // 閉じた別入力/耳バスを元のペアで開き直す
+            if (inputSide && channels[0].desiredName.isNotEmpty())
+                applyInputSelection (0);
+            if (! inputSide && outputBuses[0].mode.load() == 2)
+            {
+                applyOutputBus (0);
+                for (int b = 1; b < 3; ++b)
+                    if (outputBuses[(size_t) b].mode.load() == 2
+                        && ! outputBuses[(size_t) b].onMain.load()
+                        && feedForBus[b].load() < 0)
+                        applyOutputBus (b);
+            }
+        }
+        else
+        {
+            initialDeviceStatusOverride =
+                juce::String::fromUTF8 (inputSide ? "入力" : "出力")
+                + juce::String::fromUTF8 ("Active channels: ")
+                + (inputSide ? "In" : "Out") + juce::String (newL + 1)
+                + " / " + (inputSide ? "In" : "Out") + juce::String (newR + 1)
+                + juce::String::fromUTF8 ("（L / R）");
+            if (preservedMainDeviceType.isNotEmpty()
+                && (inputSide ? inputIsMain : outputIsMain))
+            {
+                if (inputSide)
+                    preservedMainInputChannels = activePairMask (newL, newR);
+                else
+                    preservedMainOutputChannels = activePairMask (newL, newR);
+            }
+            // 共用相手への影響を隠さない(v0.64.4監査)
+            bool shared = false;
+            if (inputSide)
+                for (int c = 1; c < channelCount(); ++c)
+                    if (feedForChannel[c].load() == 0) shared = true;
+            else
+                for (int b = 1; b < 3; ++b)
+                    if (feedForBus[b].load() == 0) shared = true;
+            if (shared)
+                initialDeviceStatusOverride += juce::String::fromUTF8 (
+                    "。同じデバイスを共用中の他ch／バスも同じチャンネルになります");
+        }
+        populateInitialDeviceBoxes();
+    }
     void populateInitialDeviceBoxes (bool clearStatus = false)
     {
         if (clearStatus
@@ -5446,8 +5752,11 @@ public:
         fillTypes (initialOutputTypeBox, outType);
         fillInitialDeviceBox (true, inType, initialInputDesiredName());
         fillInitialDeviceBox (false, outType, initialOutputDesiredName());
+        refreshMainPairRouting();
+        fillInitialChannelBoxes(); // Active channels(v0.64.4)
         juce::String note = juce::String::fromUTF8 (
-            "入力と出力は別々に選べます（ASIO／Windows Audioも別々で可）。");
+            "入力と出力は別々に選べます（ASIO／Windows Audioも別々で可）。"
+            "Active channelsも入力側・出力側で別々に選べます。");
         if (channels[0].desiredType == appAudioTypeName()
             || channels[0].desiredType == fileAudioTypeName())
             note += juce::String::fromUTF8 (
@@ -5597,7 +5906,17 @@ public:
             const bool alreadyExact = oldType == inChoice.type
                 && oldSetup.inputDeviceName == inChoice.name
                 && oldSetup.outputDeviceName == outChoice.name
-                && deviceManager.getCurrentAudioDevice() != nullptr;
+                && oldSetup.inputChannels == activePairMask (
+                       initialInputChannelL.load(), initialInputChannelR.load())
+                && oldSetup.outputChannels == activePairMask (
+                       initialOutputChannelL.load(), initialOutputChannelR.load())
+                && ! oldSetup.useDefaultInputChannels
+                && ! oldSetup.useDefaultOutputChannels
+                && deviceManager.getCurrentAudioDevice() != nullptr
+                && deviceManager.getCurrentAudioDevice()
+                       ->getActiveInputChannels()[initialInputChannelL.load()]
+                && deviceManager.getCurrentAudioDevice()
+                       ->getActiveOutputChannels()[initialOutputChannelL.load()];
             if (! alreadyExact)
             {
                 if (oldType != inChoice.type)
@@ -5605,8 +5924,12 @@ public:
                 auto setup = deviceManager.getAudioDeviceSetup();
                 setup.inputDeviceName = inChoice.name;
                 setup.outputDeviceName = outChoice.name;
-                setup.useDefaultInputChannels = true;
-                setup.useDefaultOutputChannels = true;
+                setup.inputChannels = activePairMask (
+                    initialInputChannelL.load(), initialInputChannelR.load());
+                setup.outputChannels = activePairMask (
+                    initialOutputChannelL.load(), initialOutputChannelR.load());
+                setup.useDefaultInputChannels = false;
+                setup.useDefaultOutputChannels = false;
                 setup.sampleRate = oldSetup.sampleRate; // 48kHz等はできるだけ維持
                 setup.bufferSize = oldSetup.bufferSize;
                 error = deviceManager.setAudioDeviceSetup (setup, true);
@@ -5629,6 +5952,11 @@ public:
             const bool alreadyExact = oldType == mainChoice.type
                 && (preserveEarSeparate ? oldSetup.inputDeviceName == mainChoice.name
                                         : oldSetup.outputDeviceName == mainChoice.name)
+                && (preserveEarSeparate
+                        ? oldSetup.inputChannels == activePairMask (
+                              initialInputChannelL.load(), initialInputChannelR.load())
+                        : oldSetup.outputChannels == activePairMask (
+                              initialOutputChannelL.load(), initialOutputChannelR.load()))
                 && deviceManager.getCurrentAudioDevice() != nullptr;
             if (! alreadyExact)
             {
@@ -5651,11 +5979,31 @@ public:
                     setup.inputDeviceName = mainChoice.name; // ASIO等は入出力同名必須
                     setup.outputDeviceName = mainChoice.name;
                 }
-                setup.useDefaultInputChannels = true;
-                setup.useDefaultOutputChannels = true;
+                // 使う側だけActive channelsを開く(v0.64.4)。出力メイン時に
+                // 出力機器の入力欄へ引っ張られないよう、反対側は空にする。
+                if (preserveEarSeparate)
+                {
+                    setup.inputChannels = activePairMask (
+                        initialInputChannelL.load(), initialInputChannelR.load());
+                    setup.outputChannels.clear();
+                }
+                else
+                {
+                    setup.inputChannels.clear();
+                    setup.outputChannels = activePairMask (
+                        initialOutputChannelL.load(), initialOutputChannelR.load());
+                }
+                setup.useDefaultInputChannels = false;
+                setup.useDefaultOutputChannels = false;
                 setup.sampleRate = oldSetup.sampleRate;
                 setup.bufferSize = oldSetup.bufferSize;
                 error = deviceManager.setAudioDeviceSetup (setup, true);
+                if (error.isNotEmpty())
+                {   // 片側だけ開けないドライバ向け: 反対側は既定で開き直す
+                    if (preserveEarSeparate) setup.useDefaultOutputChannels = true;
+                    else setup.useDefaultInputChannels = true;
+                    error = deviceManager.setAudioDeviceSetup (setup, true);
+                }
             }
             if (error.isEmpty())
             {
@@ -5682,12 +6030,14 @@ public:
             if (now == nullptr)
                 error = juce::String::fromUTF8 ("メイン デバイスが開いていません");
             else if (! preserveEarUnassigned && ! preserveEarSeparate
-                     && now->getActiveOutputChannels().countNumberOfSetBits() == 0)
-                error = juce::String::fromUTF8 ("出力チャンネルがありません: ") + outChoice.name;
+                     && (! now->getActiveOutputChannels()[initialOutputChannelL.load()]
+                         || ! now->getActiveOutputChannels()[initialOutputChannelR.load()]))
+                error = juce::String::fromUTF8 ("選んだ出力チャンネルがありません: ") + outChoice.name;
             else if ((sameDevice || sameTypeSeparate || preserveEarSeparate)
                      && ! preserveInputSpecial
-                     && now->getActiveInputChannels().countNumberOfSetBits() == 0)
-                error = juce::String::fromUTF8 ("入力チャンネルがありません: ") + inChoice.name;
+                     && (! now->getActiveInputChannels()[initialInputChannelL.load()]
+                         || ! now->getActiveInputChannels()[initialInputChannelR.load()]))
+                error = juce::String::fromUTF8 ("選んだ入力チャンネルがありません: ") + inChoice.name;
             if (error.isNotEmpty())
             {
                 // 意図を成功扱いにしない。ch1/耳バスの書き換えも戻す。
@@ -5828,7 +6178,13 @@ public:
             if (ob.mode.load() == 2 && ob.device != nullptr
                 && ob.desiredType == bus.desiredType
                 && ob.desiredName == bus.desiredName)
-            {   // 同じ別デバイスは1つ開いて共用（ミックスが合算される）
+            {
+                if (b == 0)
+                {   // 耳は出力Active channels指定で開き直す(v0.64.4)
+                    closeOutputBus (other);
+                    break;
+                }
+                // 同じ別デバイスは1つ開いて共用（ミックスが合算される）
                 feedForBus[b].store (other);
                 setStatus (juce::String::fromUTF8 ("他バスと共用: ") + bus.desiredName);
                 return;
@@ -5865,7 +6221,26 @@ public:
                 if (bs >= 128 && (best == 0 || bs < best)) best = bs;
             if (best > 0) buf = best;
         }
-        juce::BigInteger outChans; outChans.setRange (0, 2, true);
+        juce::BigInteger outChans;
+        if (b == 0)
+        {
+            outChans = activePairMask (initialOutputChannelL.load(),
+                                       initialOutputChannelR.load());
+            const int lo = juce::jmin (initialOutputChannelL.load(),
+                                       initialOutputChannelR.load());
+            bus.feed.destMap[0].store (
+                initialOutputChannelL.load() == lo ? 0
+                    : (initialOutputChannelL.load() == initialOutputChannelR.load() ? 0 : 1));
+            bus.feed.destMap[1].store (
+                initialOutputChannelR.load() == lo ? 0
+                    : (initialOutputChannelL.load() == initialOutputChannelR.load() ? 0 : 1));
+        }
+        else
+        {
+            outChans.setRange (0, 2, true);
+            bus.feed.destMap[0].store (0);
+            bus.feed.destMap[1].store (1);
+        }
         const juce::BigInteger inChans;
         const auto error = dev->open (inChans, outChans, sr, buf);
         if (error.isNotEmpty())
@@ -5873,6 +6248,29 @@ public:
             setStatus (juce::String::fromUTF8 ("⚠ 開けませんでした: ") + bus.desiredName
                        + " (" + error + juce::String::fromUTF8 (")（このバスは無音）"));
             return;
+        }
+        {
+            const auto active = dev->getActiveOutputChannels();
+            const int wantL = b == 0 ? initialOutputChannelL.load() : 0;
+            const int wantR = b == 0 ? initialOutputChannelR.load() : 1;
+            if (! active[wantL] || ! active[wantR])
+            {
+                dev->close();
+                setStatus (juce::String::fromUTF8 (
+                    "⚠ 選んだ出力チャンネルがありません: ") + bus.desiredName
+                    + " Out" + juce::String (wantL + 1)
+                    + "/Out" + juce::String (wantR + 1)
+                    + juce::String::fromUTF8 ("（このバスは無音）"));
+                return;
+            }
+            auto rank = [&active] (int bit)
+            {
+                int r = 0;
+                for (int i = 0; i < bit; ++i) if (active[i]) ++r;
+                return r;
+            };
+            bus.feed.destMap[0].store (rank (wantL));
+            bus.feed.destMap[1].store (rank (wantR));
         }
         bus.feed.flushPending.store (true);
         dev->start (&bus.feed);
@@ -6308,7 +6706,8 @@ public:
                     "TVVSM（Tami Voice VST Stream Mixer）\n同じ処理済みの声を、ゲームにも配信にも届けるミキサーです。\n\n"
                     "1) デバイスを選ぶ\n"
                     "「設定」→「設定（デバイス・遅延・出力分け）」→「デバイス」タブ。\n"
-                    "一番上の「入力・出力を別々に選ぶ」で、入力デバイスと出力デバイスを"
+                    "一番上の「入力・出力を別々に選ぶ」で、入力デバイスと出力デバイス、"
+                    "使うActive channels（L/R）をそれぞれ"
                     "別々のドロップダウンで選べます（種類もASIO／Windows Audioを別々に可）。\n"
                     "最速はASIO同一デバイス（推奨ボタンあり）。ASIOでなくてもWindows Audioで使えます。\n\n"
                     "2) 声を聞く\n"
@@ -6867,6 +7266,14 @@ public:
                             owner.initialInputDeviceBox.setBounds (r.reduced (0, 4));
                         }
                         {
+                            auto r = area.removeFromTop (44);
+                            owner.initialInputChannelLabel.setBounds (r.removeFromLeft (190));
+                            owner.initialInputChannelLBox.setBounds (
+                                r.removeFromLeft (260).reduced (0, 4));
+                            r.removeFromLeft (10);
+                            owner.initialInputChannelRBox.setBounds (r.reduced (0, 4));
+                        }
+                        {
                             auto r = area.removeFromTop (48);
                             owner.initialOutputLabel.setBounds (r.removeFromLeft (190));
                             owner.initialOutputTypeBox.setBounds (
@@ -6874,8 +7281,16 @@ public:
                             r.removeFromLeft (10);
                             owner.initialOutputDeviceBox.setBounds (r.reduced (0, 4));
                         }
+                        {
+                            auto r = area.removeFromTop (44);
+                            owner.initialOutputChannelLabel.setBounds (r.removeFromLeft (190));
+                            owner.initialOutputChannelLBox.setBounds (
+                                r.removeFromLeft (260).reduced (0, 4));
+                            r.removeFromLeft (10);
+                            owner.initialOutputChannelRBox.setBounds (r.reduced (0, 4));
+                        }
                         owner.initialDeviceStatusLabel.setBounds (area.removeFromTop (56));
-                        owner.selector.setBounds (area.removeFromTop (418));
+                        owner.selector.setBounds (area.removeFromTop (330));
                         owner.bufferAdviceLabel.setBounds (area.removeFromTop (56));
                         auto r = area.removeFromTop (52);
                         owner.minBufferButton.setBounds (r.removeFromLeft (240).reduced (0, 4));
@@ -6971,9 +7386,15 @@ public:
                 devicePage->addAndMakeVisible (owner.initialInputLabel);
                 devicePage->addAndMakeVisible (owner.initialInputTypeBox);
                 devicePage->addAndMakeVisible (owner.initialInputDeviceBox);
+                devicePage->addAndMakeVisible (owner.initialInputChannelLabel);
+                devicePage->addAndMakeVisible (owner.initialInputChannelLBox);
+                devicePage->addAndMakeVisible (owner.initialInputChannelRBox);
                 devicePage->addAndMakeVisible (owner.initialOutputLabel);
                 devicePage->addAndMakeVisible (owner.initialOutputTypeBox);
                 devicePage->addAndMakeVisible (owner.initialOutputDeviceBox);
+                devicePage->addAndMakeVisible (owner.initialOutputChannelLabel);
+                devicePage->addAndMakeVisible (owner.initialOutputChannelLBox);
+                devicePage->addAndMakeVisible (owner.initialOutputChannelRBox);
                 devicePage->addAndMakeVisible (owner.initialDeviceStatusLabel);
                 devicePage->addAndMakeVisible (owner.selector);
                 devicePage->addAndMakeVisible (owner.bufferAdviceLabel);
@@ -7050,7 +7471,7 @@ public:
                 addAndMakeVisible (tabs);
                 setWantsKeyboardFocus (true); // 設定窓でもホットキー(v0.36.1)
                 addKeyListener (&owner);
-                setSize (880, 960); // v0.35 タブ化、v0.62 APO導入欄、v0.63 OBS欄の分だけ縦を伸ばした
+                setSize (880, 990); // v0.35 タブ化、v0.62 APO導入欄、v0.63 OBS欄の分だけ縦を伸ばした
             }
             void resized() override { tabs.setBounds (getLocalBounds()); }
         };
@@ -7062,7 +7483,7 @@ public:
             {
                 setUsingNativeTitleBar (true);
                 setContentOwned (new Content (o), true);
-                setResizeLimits (760, 860, 10000, 10000);
+                setResizeLimits (760, 900, 10000, 10000);
                 centreWithSize (getWidth(), getHeight());
                 setVisible (true);
             }
@@ -7179,6 +7600,14 @@ public:
             if (channels[(size_t) c].desiredName == chosen
                 && channels[(size_t) c].desiredType.containsIgnoreCase ("ASIO"))
                 closeExternalInput (c);
+        bool closedBus[3] = {};
+        for (int b = 0; b < 3; ++b)
+            if (outputBuses[(size_t) b].device != nullptr
+                && outputBuses[(size_t) b].desiredName == chosen
+                && outputBuses[(size_t) b].desiredType.containsIgnoreCase ("ASIO"))
+            { closeOutputBus (b); closedBus[b] = true; }
+        const auto oldType = deviceManager.getCurrentAudioDeviceType();
+        const auto oldSetup = deviceManager.getAudioDeviceSetup();
         applyingAsioFast = true; // 切替途中の再列挙で別入力を開き直さない
         deviceManager.setCurrentAudioDeviceType (asioType->getTypeName(), true);
         auto setup = deviceManager.getAudioDeviceSetup();
@@ -7189,21 +7618,48 @@ public:
                                  : (outNames.isEmpty() ? chosen : outNames[0]);
         setup.sampleRate = wantSR;
         if (wantBuf > 0) setup.bufferSize = wantBuf;
-        setup.useDefaultInputChannels = true;
-        setup.useDefaultOutputChannels = true;
-        const auto error = deviceManager.setAudioDeviceSetup (setup, true);
-        applyingAsioFast = false;
+        setup.inputChannels = activePairMask (initialInputChannelL.load(),
+                                              initialInputChannelR.load());
+        if (outputBuses[0].mode.load() == 2)
+        {   // 耳別割当時は出力pairをメイン側へ書かない(v0.64.4監査)
+            setup.useDefaultOutputChannels = true;
+        }
+        else
+        {
+            setup.outputChannels = activePairMask (initialOutputChannelL.load(),
+                                                   initialOutputChannelR.load());
+            setup.useDefaultOutputChannels = false;
+        }
+        setup.useDefaultInputChannels = false;
+        auto error = deviceManager.setAudioDeviceSetup (setup, true);
         auto* now = deviceManager.getCurrentAudioDevice();
+        if (error.isEmpty() && now != nullptr
+            && (! now->getActiveInputChannels()[initialInputChannelL.load()]
+                || ! now->getActiveInputChannels()[initialInputChannelR.load()]
+                || (outputBuses[0].mode.load() != 2
+                    && (! now->getActiveOutputChannels()[initialOutputChannelL.load()]
+                        || ! now->getActiveOutputChannels()[initialOutputChannelR.load()]))))
+            error = juce::String::fromUTF8 ("選んだActive channelsがこの機器にありません");
         if (error.isNotEmpty() || now == nullptr
             || ! now->getTypeName().containsIgnoreCase ("ASIO"))
         {
+            // 旧メインへ戻す(v0.64.4監査)
+            if (oldType.isNotEmpty()
+                && deviceManager.getCurrentAudioDeviceType() != oldType)
+                deviceManager.setCurrentAudioDeviceType (oldType, true);
+            if (oldSetup.inputDeviceName.isNotEmpty()
+                || oldSetup.outputDeviceName.isNotEmpty())
+                deviceManager.setAudioDeviceSetup (oldSetup, true);
+            applyingAsioFast = false;
             soloStatusLabel.setText (juce::String::fromUTF8 ("⚠ ASIO切替に失敗: ")
                 + (error.isNotEmpty() ? error
                                       : juce::String::fromUTF8 ("デバイスを開けませんでした")),
                 juce::dontSendNotification);
             populateInputDevices (true); // 閉じた別入力を開き直す
+            applyAllOutputBuses();
             return;
         }
+        applyingAsioFast = false;
         preservedMainDeviceType.clear();
         preservedMainInputName.clear();
         preservedMainOutputName.clear();
@@ -7216,6 +7672,7 @@ public:
             juce::dontSendNotification);
         // 同一デバイスになったchはメイン入力へ寄せ、溜まりを無くす
         populateInputDevices (true);
+        applyAllOutputBuses(); // stale onMain/共用取り残しを再評価
         populateInitialDeviceBoxes();
     }
 
@@ -8437,13 +8894,29 @@ public:
             for (auto& buf : *bufs)
                 if (buf.getNumSamples() < num)
                     buf.setSize (2, num, false, false, true);
-        // 入力を退避（出力バッファと重なっているため先にコピーする）
-        for (int ch = 0; ch < 2; ++ch)
+        // 入力を退避。buffer並びはActive昇順なので、選んだ番号のrankで引く。
         {
-            if (activeIn[ch] && ch < buffer.getNumChannels())
-                inBuf.copyFrom (ch, 0, buffer, ch, bufferToFill.startSample, num);
-            else
-                inBuf.clear (ch, 0, num);
+            auto rankOf = [] (const juce::BigInteger& active, int bit)
+            {
+                int r = 0;
+                for (int i = 0; i < bit; ++i) if (active[i]) ++r;
+                return r;
+            };
+            const bool usePair = mainInputUsesPair.load()
+                && activeIn[initialInputChannelL.load()]
+                && activeIn[initialInputChannelR.load()];
+            const int srcL = usePair ? rankOf (activeIn, initialInputChannelL.load()) : 0;
+            const int srcR = usePair ? rankOf (activeIn, initialInputChannelR.load()) : 1;
+            const int activeInCount = activeIn.countNumberOfSetBits();
+            const int srcs[2] = { srcL, srcR };
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                if (srcs[ch] < activeInCount && srcs[ch] < buffer.getNumChannels())
+                    inBuf.copyFrom (ch, 0, buffer, srcs[ch],
+                                    bufferToFill.startSample, num);
+                else
+                    inBuf.clear (ch, 0, num);
+            }
         }
         mixBuf.clear (0, 0, num);
         mixBuf.clear (1, 0, num);
@@ -8920,13 +9393,39 @@ public:
                 outputBuses[(size_t) f].feed.push (sum, num, currentSampleRate);
             }
         }
-        for (int out = 0; out < buffer.getNumChannels(); ++out)
         {
-            if (out < 2 && activeOut[out])
+            auto rankOf = [] (const juce::BigInteger& active, int bit)
             {
-                buffer.copyFrom (out, bufferToFill.startSample, mixBuf, out, 0, num);
-                // 2チャンネル合算の爆音防止。硬い頭打ちはバチバチするので
-                // 0.95を超えた分だけ滑らかに圧縮する(上限は±1未満)
+                int r = 0;
+                for (int i = 0; i < bit; ++i) if (active[i]) ++r;
+                return r;
+            };
+            const bool usePair = mainOutputUsesPair.load()
+                && activeOut[initialOutputChannelL.load()]
+                && activeOut[initialOutputChannelR.load()];
+            const int dstL = usePair ? rankOf (activeOut, initialOutputChannelL.load()) : 0;
+            const int dstR = usePair ? rankOf (activeOut, initialOutputChannelR.load()) : 1;
+            for (int out = 0; out < buffer.getNumChannels(); ++out)
+                buffer.clear (out, bufferToFill.startSample, num);
+            const int dsts[2] = { dstL, dstR };
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                const int out = dsts[ch];
+                if (out >= buffer.getNumChannels()
+                    || out >= activeOut.countNumberOfSetBits())
+                    continue;
+                if (ch == 1 && dstR == dstL)
+                {
+                    auto* d0 = buffer.getWritePointer (out, bufferToFill.startSample);
+                    const auto* r0 = mixBuf.getReadPointer (1);
+                    for (int i = 0; i < num; ++i)
+                        d0[i] = (d0[i] + r0[i]) * 0.5f;
+                }
+                else
+                    buffer.copyFrom (out, bufferToFill.startSample, mixBuf, ch, 0, num);
+            }
+            for (int out = 0; out < buffer.getNumChannels(); ++out)
+            {
                 auto* d = buffer.getWritePointer (out, bufferToFill.startSample);
                 for (int i = 0; i < num; ++i)
                 {
@@ -8935,8 +9434,6 @@ public:
                         d[i] = std::copysign (0.95f + 0.05f * std::tanh ((ax - 0.95f) / 0.05f), x);
                 }
             }
-            else
-                buffer.clear (out, bufferToFill.startSample, num);
         }
     }
 
@@ -9956,6 +10453,10 @@ private:
         root->setAttribute ("directHotkey", directHotkey);
         root->setAttribute ("globalHotkeys", globalHotkeys); // v0.37 既定OFF
         root->setAttribute ("feedTargetFactor", (double) feedTargetFactor.load());
+        root->setAttribute ("initialInputChannelL", initialInputChannelL.load());
+        root->setAttribute ("initialInputChannelR", initialInputChannelR.load());
+        root->setAttribute ("initialOutputChannelL", initialOutputChannelL.load());
+        root->setAttribute ("initialOutputChannelR", initialOutputChannelR.load());
         root->setAttribute ("syncMode", syncMode.load()); // 音声同期(v0.32)
         root->setAttribute ("syncMaster", syncMaster.load());
         root->setAttribute ("numChannels", channelCount()); // v0.29 可変チャンネル
@@ -10012,6 +10513,16 @@ private:
                                      ? preservedMainSampleRate : setup.sampleRate);
         mainDev->setAttribute ("bufferSize", usePreservedMain
                                      ? preservedMainBufferSize : setup.bufferSize);
+        mainDev->setAttribute ("inputChannels",
+            (usePreservedMain ? preservedMainInputChannels
+                              : setup.inputChannels).toString (2));
+        mainDev->setAttribute ("outputChannels",
+            (usePreservedMain ? preservedMainOutputChannels
+                              : setup.outputChannels).toString (2));
+        mainDev->setAttribute ("useDefaultInputChannels", usePreservedMain
+            ? preservedMainUseDefaultInput : setup.useDefaultInputChannels);
+        mainDev->setAttribute ("useDefaultOutputChannels", usePreservedMain
+            ? preservedMainUseDefaultOutput : setup.useDefaultOutputChannels);
         for (int c = 0; c < channelCount(); ++c)
         {
             auto& ch = channels[(size_t) c];
@@ -10362,6 +10873,14 @@ private:
                 (float) duck->getDoubleAttribute ("thresholdDb", -36.0)));
             duckThresholdSlider.setValue (duckThresholdDb.load(), juce::dontSendNotification);
         }
+        initialInputChannelL.store (juce::jlimit (0, 63,
+            root.getIntAttribute ("initialInputChannelL", 0)));
+        initialInputChannelR.store (juce::jlimit (0, 63,
+            root.getIntAttribute ("initialInputChannelR", 1)));
+        initialOutputChannelL.store (juce::jlimit (0, 63,
+            root.getIntAttribute ("initialOutputChannelL", 0)));
+        initialOutputChannelR.store (juce::jlimit (0, 63,
+            root.getIntAttribute ("initialOutputChannelR", 1)));
         // メインデバイスを先に戻す（各chの「メインと同じ」判定を正しくするため）
         if (auto* mainDev = root.getChildByName ("mainDevice"))
         {
@@ -10375,6 +10894,32 @@ private:
             setup.outputDeviceName = outName;
             const double sr = mainDev->getDoubleAttribute ("sampleRate", 0.0);
             const int buf = mainDev->getIntAttribute ("bufferSize", 0);
+            if (mainDev->hasAttribute ("inputChannels"))
+            {
+                setup.inputChannels.parseString (
+                    mainDev->getStringAttribute ("inputChannels"), 2);
+                setup.useDefaultInputChannels = false;
+            }
+            if (mainDev->hasAttribute ("outputChannels"))
+            {
+                setup.outputChannels.parseString (
+                    mainDev->getStringAttribute ("outputChannels"), 2);
+                setup.useDefaultOutputChannels = false;
+            }
+            if (! mainDev->hasAttribute ("inputChannels")
+                && ! mainDev->hasAttribute ("outputChannels"))
+            {   // 旧プロファイル: pairから組み直す(v0.64.4監査)
+                setup.inputChannels = activePairMask (
+                    initialInputChannelL.load(), initialInputChannelR.load());
+                setup.outputChannels = activePairMask (
+                    initialOutputChannelL.load(), initialOutputChannelR.load());
+                setup.useDefaultInputChannels = false;
+                setup.useDefaultOutputChannels = false;
+            }
+            setup.useDefaultInputChannels = mainDev->getBoolAttribute (
+                "useDefaultInputChannels", setup.useDefaultInputChannels);
+            setup.useDefaultOutputChannels = mainDev->getBoolAttribute (
+                "useDefaultOutputChannels", setup.useDefaultOutputChannels);
             if (sr > 0.0) setup.sampleRate = sr;
             if (buf > 0)  setup.bufferSize = buf;
             const auto restoreError = deviceManager.setAudioDeviceSetup (setup, true);
@@ -10386,6 +10931,10 @@ private:
                 preservedMainOutputName = outName;
                 preservedMainSampleRate = sr;
                 preservedMainBufferSize = buf;
+                preservedMainInputChannels = setup.inputChannels;
+                preservedMainOutputChannels = setup.outputChannels;
+                preservedMainUseDefaultInput = setup.useDefaultInputChannels;
+                preservedMainUseDefaultOutput = setup.useDefaultOutputChannels;
             }
             else
             {
@@ -16226,11 +16775,19 @@ private:
     double currentSampleRate = 0.0;
     int currentBlockSize = 0;
 
-    juce::AudioDeviceSelectorComponent selector { deviceManager, 0, 2, 0, 2, false, false, false, false };
+    // Active channelsは上段で入出力別々に選ぶため、下段は詳細設定のみ(v0.64.4)
+    juce::AudioDeviceSelectorComponent selector { deviceManager, 0, 0, 0, 0, false, false, false, false };
     // 最初の設定(v0.64.3): 入力/出力別々ドロップダウン
     juce::Label initialDeviceTitleLabel, initialInputLabel, initialOutputLabel;
     juce::ComboBox initialInputTypeBox, initialInputDeviceBox;
     juce::ComboBox initialOutputTypeBox, initialOutputDeviceBox;
+    juce::Label initialInputChannelLabel, initialOutputChannelLabel;
+    juce::ComboBox initialInputChannelLBox, initialInputChannelRBox;
+    juce::ComboBox initialOutputChannelLBox, initialOutputChannelRBox;
+    std::atomic<int> initialInputChannelL { 0 }, initialInputChannelR { 1 };
+    std::atomic<int> initialOutputChannelL { 0 }, initialOutputChannelR { 1 };
+    // メイン音声スレッド用(UIで判定してatomicへ写す。文字列競合回避)
+    std::atomic<bool> mainInputUsesPair { true }, mainOutputUsesPair { true };
     juce::Label initialDeviceStatusLabel;
     std::vector<InputChoice> initialInputChoices, initialOutputChoices;
     juce::String pendingInitialInputType, pendingInitialInputName;
@@ -16238,6 +16795,8 @@ private:
     juce::String initialDeviceStatusOverride;
     juce::String preservedMainDeviceType, preservedMainInputName, preservedMainOutputName;
     double preservedMainSampleRate = 0.0;
+    juce::BigInteger preservedMainInputChannels, preservedMainOutputChannels;
+    bool preservedMainUseDefaultInput = true, preservedMainUseDefaultOutput = true;
     int preservedMainBufferSize = 0;
     bool refreshingInitialDeviceBoxes = false;
     bool applyingInitialDevices = false;
