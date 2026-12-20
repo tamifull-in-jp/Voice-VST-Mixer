@@ -20,7 +20,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.1";
+static constexpr const char* kAppVersion = "0.64.2";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -716,6 +716,18 @@ public:
                       musicPlus, ear, stream, vc };
     explicit IconButton (Kind k) : kind (k) { setComponentID ("icon"); }
     void setKind (Kind k) { if (kind != k) { kind = k; repaint(); } }
+    // 右クリックではボタンを押したことにしない(v0.64.2監査)。
+    // ストリップ右クリックメニューと、削除等のボタン動作を競合させない。
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu()) { swallowRightUp = true; return; }
+        juce::TextButton::mouseDown (e);
+    }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (swallowRightUp) { swallowRightUp = false; return; }
+        juce::TextButton::mouseUp (e);
+    }
     void paintButton (juce::Graphics& g, bool highlighted, bool down) override
     {
         auto& lf = getLookAndFeel();
@@ -1159,6 +1171,26 @@ public:
     }
 private:
     Kind kind;
+    bool swallowRightUp = false;
+};
+
+// FX+等の文字ボタン用。右クリックでは押したことにしない(v0.64.2監査)。
+class StripTextButton : public juce::TextButton
+{
+public:
+    explicit StripTextButton (const juce::String& text) : juce::TextButton (text) {}
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu()) { swallowRightUp = true; return; }
+        juce::TextButton::mouseDown (e);
+    }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (swallowRightUp) { swallowRightUp = false; return; }
+        juce::TextButton::mouseUp (e);
+    }
+private:
+    bool swallowRightUp = false;
 };
 
 // フェーダーレイヤーボタン(v0.60.1 たみ指定): アイコン+名前の二段
@@ -1244,6 +1276,15 @@ struct PluginSlot
         }
     }
     std::atomic<bool> momentary { false }; // true=アンラッチ(押している間だけ有効) false=ラッチ
+    // EQプリセット(v0.64.2): ゲーム別などにEQ設定(params[0..32])を
+    // 名前付きで複数持ち、EQ窓/クイックボタンで切り替える。UIスレッド
+    // だけが触る(音声側はparamsのatomicだけを読む)。
+    struct EqPreset { juce::String name; std::array<float, 33> values {}; };
+    std::vector<EqPreset> eqPresets; // kind==eqの時だけ使う(最大32件)
+    int eqPresetIndex = -1; // 適用中プリセット。-1=手動調整/未選択
+    // 開いているEQ窓への同期通知(v0.64.2監査)。クイック/ホットキー/
+    // スマホで切り替えた時、EQ窓の古い表示で上書き・削除させない。
+    std::function<void()> eqEditorSync;
     // 標準FXパラメータ (kindごとに意味が変わる)
     std::array<std::atomic<float>, 40> params {};
     float env = 0.0f;
@@ -1642,7 +1683,15 @@ namespace qr
     }
 }
 
-struct QuickButtonDef { juce::String name; std::vector<int> targetIds; juce::uint32 colourArgb = 0; bool empty = false; juce::String hotkey; }; // empty=PADの空きマス（位置を保つための穴） hotkey=キー割り当て(v0.36, KeyPressの文字列表現)
+struct QuickButtonDef
+{
+    juce::String name; std::vector<int> targetIds; juce::uint32 colourArgb = 0;
+    bool empty = false; juce::String hotkey;
+    // EQプリセット切替ボタン(v0.64.2): eqPresetSlotId>0なら押下で
+    // そのEQへeqPresetNameのプリセットを適用する(ON/OFF切替ではない)。
+    // プリセットは名前で引くので、削除されれば「対象なし」になる。
+    int eqPresetSlotId = 0; juce::String eqPresetName;
+}; // empty=PADの空きマス（位置を保つための穴） hotkey=キー割り当て(v0.36, KeyPressの文字列表現)
 // クイックボタンのプリセット色（編集窓の選択肢。先頭は初期色に戻す）
 struct QuickColourPreset { const char* name; juce::uint32 argb; };
 static const QuickColourPreset quickColourPresets[] = {
@@ -3378,9 +3427,14 @@ struct ChannelStrip
     std::atomic<bool> direct { false };
     IconButton muteButton { IconButton::Kind::mute }; // スピーカー+斜線(v0.57.1)
     IconButton soloButton { IconButton::Kind::solo }; // スペアナ棒グラフ(v0.57.2)
-    juce::TextButton fxButton { "FX+" };
+    StripTextButton fxButton { "FX+" };
     IconButton removeButton { IconButton::Kind::close }; // チャンネル削除
     juce::Rectangle<int> bounds, meterBounds;
+    // ストリップ表示(v0.64.2 たみ指定): 0=通常 1=最小化 2=非表示。
+    // 設定したら触らないchを畳んで表をスッキリさせるための表示だけの
+    // 状態で、音・FX・送り量には一切触らない。右クリック/表示メニューで
+    // 切り替え、設定・プロファイルに保存する。
+    int stripDisplay = 0;
     std::atomic<float> meterPeak { 0.0f };   // フェーダー後(デバイス音量連動 v0.31)
     std::atomic<float> detectPeak { 0.0f };  // FX後・フェーダー前(ダッキング検出用)
     std::atomic<int> inputSource { 0 }; // 0=IN1 1=IN2 2=両方ミックス 3=ステレオ
@@ -4437,6 +4491,9 @@ public:
             // (v0.60 たみ指定: 誤操作で急に大音量になるのを防ぐ)。
             // 設定窓側や速度・音程等の他スライダーは従来通り。
             ch.streamSlider.setDoubleClickReturnValue (false, 1.0);
+            // 右クリックはストリップメニュー(最小化/非表示)専用(v0.64.2)。
+            // JUCE標準のスライダーメニューと二重に出さない。
+            ch.streamSlider.setPopupMenuEnabled (false);
             ch.streamLabel.setFont (ui::fontSmallBold());
             ch.streamLabel.setJustificationType (juce::Justification::centred);
             // トークバック初期OFF。耳への返しはこれだけが担当する(v0.31)。
@@ -5608,6 +5665,42 @@ public:
                 menu.addSubMenu (juce::String::fromUTF8 ("色テーマ"), themeMenu);
             }
             menu.addSeparator();
+            {   // チャンネル表示(v0.64.2): 非表示にしたchはここから戻す
+                juce::PopupMenu stripMenu;
+                for (int c = 0; c < channelCount(); ++c)
+                {
+                    auto& ch = channels[(size_t) c];
+                    juce::PopupMenu chMenu;
+                    chMenu.addItem (100 + c * 3 + 0,
+                                    juce::String::fromUTF8 ("通常表示"),
+                                    true, ch.stripDisplay == 0);
+                    chMenu.addItem (100 + c * 3 + 1,
+                                    juce::String::fromUTF8 ("最小化（細くする）"),
+                                    true, ch.stripDisplay == 1);
+                    chMenu.addItem (100 + c * 3 + 2,
+                                    juce::String::fromUTF8 ("非表示"),
+                                    true, ch.stripDisplay == 2);
+                    const auto label = "ch" + juce::String (c + 1) + " "
+                        + (ch.nameEditor.getText().isNotEmpty()
+                               ? ch.nameEditor.getText()
+                               : juce::String::fromUTF8 ("（名前なし）"))
+                        + (ch.stripDisplay == 1
+                               ? juce::String::fromUTF8 ("［最小化中］")
+                               : ch.stripDisplay == 2
+                               ? juce::String::fromUTF8 ("［非表示中］")
+                               : juce::String())
+                        + (ch.solo.load() ? juce::String::fromUTF8 ("［SOLO中］")
+                                          : juce::String())
+                        + (ch.muted.load() ? juce::String::fromUTF8 ("［M中］")
+                                           : juce::String());
+                    stripMenu.addSubMenu (label, chMenu);
+                }
+                stripMenu.addSeparator();
+                stripMenu.addItem (200,
+                    juce::String::fromUTF8 ("すべて通常表示に戻す"));
+                menu.addSubMenu (juce::String::fromUTF8 ("チャンネル表示（右クリックでも可）"),
+                                 stripMenu);
+            }
             menu.addItem (2, verticalLayout ? juce::String::fromUTF8 ("横表示にする")
                                             : juce::String::fromUTF8 ("縦表示にする"));
             menu.addItem (3, juce::String::fromUTF8 ("PAD窓を開く"));
@@ -5661,6 +5754,25 @@ public:
         else if (id == 30) { quickOnLeft = false; quickVisible = true; resized(); repaint(); }
         else if (id >= 31 && id < 31 + ui::themeCount) // 色テーマ(v0.57)
         { setUiTheme (id - 31); saveAutosaveNow(); }
+        else if (id >= 100 && id < 100 + maxChannels * 3) // チャンネル表示(v0.64.2)
+            setStripDisplay ((id - 100) / 3, (id - 100) % 3);
+        else if (id == 200) // すべて通常表示に戻す(v0.64.2)
+        {
+            bool changed = false;
+            for (int c = 0; c < channelCount(); ++c)
+                if (channels[(size_t) c].stripDisplay != 0)
+                { channels[(size_t) c].stripDisplay = 0; changed = true; }
+            if (changed)
+            {
+                refreshChannelVisibility(); resized();
+                stripsContent.repaint(); repaint();
+                soloStatusLabel.setColour (juce::Label::textColourId, ui::muted);
+                soloStatusLabel.setText (
+                    juce::String::fromUTF8 ("すべてのチャンネルを通常表示に戻しました"),
+                    juce::dontSendNotification);
+                saveAutosaveNow();
+            }
+        }
     }
 
     // ===== 初回チュートリアル(v0.34) =====
@@ -5700,6 +5812,7 @@ public:
                     "3) FXを追加する\n"
                     "「FX+」から標準FXや自分のVST3を追加。\n"
                     "まず「標準: ゲイン」で練習がおすすめ。\n"
+                    "標準EQはゲーム別プリセットを保存して切り替えられます（EQ窓下部）。\n"
                     "「声用テンプレート」で一式まとめても入れられます。\n\n"
                     "4) クイックボタン／PAD\n"
                     "FXを表のボタンやPADに出してON/OFF。\n"
@@ -5711,6 +5824,8 @@ public:
                     "6) 音声ファイル再生\n"
                     "設定でaudio typeを「音声ファイル」にすると曲を流せます。\n"
                     "曲の追加はPC側、再生操作はスマホPADからも可。\n\n"
+                    "触らないチャンネルはストリップを右クリックで最小化/非表示にできます\n"
+                    "（音はそのまま。戻すのは右クリックかメニュー「表示」→「チャンネル表示」）。\n\n"
                     "困ったら: バチバチ音はバッファを1段大きく。\n"
                     "遅延が赤い時は設定の遅延内訳に対処が出ます。"),
                     false);
@@ -6685,18 +6800,96 @@ public:
         for (int c = 0; c < maxChannels; ++c)
         {
             auto& ch = channels[(size_t) c];
-            const bool vis = c < n;
+            const bool vis = c < n && ch.stripDisplay != 2; // 非表示(v0.64.2)
+            const bool normal = vis && ch.stripDisplay == 0;
+            // 最小化中は名前(縦表示のみ欄、横表示はpaintの縦書き)と
+            // ミュートだけ残す。フェーダー等は誤操作防止も兼ねて隠す。
+            ch.nameEditor.setVisible (normal || (vis && verticalLayout));
+            ch.muteButton.setVisible (vis);
             for (auto* comp : std::initializer_list<juce::Component*> {
-                    &ch.nameEditor, &ch.deviceSummaryLabel, &ch.streamSlider,
-                    &ch.muteButton, &ch.soloButton, &ch.fxButton, &ch.gearButton,
+                    &ch.deviceSummaryLabel, &ch.streamSlider,
+                    &ch.soloButton, &ch.fxButton, &ch.gearButton,
                     &ch.directButton })
-                comp->setVisible (vis);
-            ch.streamLabel.setVisible (vis); // 横表示でも「デバイス音量」を出す(v0.30.2)
-            ch.removeButton.setVisible (vis && n > 1); // 最後の1chは消せない
-            if (! vis) ch.bounds = {};
+                comp->setVisible (normal);
+            ch.streamLabel.setVisible (normal); // 横表示でも「デバイス音量」を出す(v0.30.2)
+            ch.removeButton.setVisible (normal && n > 1); // 最後の1chは消せない
+            if (! vis) { ch.bounds = {}; ch.meterBounds = {}; }
         }
         addChannelButton.setVisible (n < maxChannels);
         refreshFaderLayer(); // v0.35 追加/削除後も表フェーダーを保存値へ
+    }
+
+    // ストリップ表示の切替(v0.64.2): 0=通常 1=最小化 2=非表示。
+    // 音には触らない。非表示にした対象chは、見えているchへ対象を移す
+    // (FX一覧・スペアナが無言で見えないchを指し続けないため)。
+    // 全部非表示の時は対象はそのまま(表示メニューから戻せる)。
+    // 見えているchがあるのに、対象(fxChannel)が非表示chを指したままに
+    // しない(v0.64.2監査)。全部非表示の時だけ対象はそのまま残す。
+    void ensureFxChannelVisible()
+    {
+        if (fxChannel < 0 || fxChannel >= channelCount()
+            || channels[(size_t) fxChannel].stripDisplay != 2)
+            return;
+        for (int i = 0; i < channelCount(); ++i)
+            if (channels[(size_t) i].stripDisplay != 2)
+            { selectChannel (i); return; }
+    }
+    void setStripDisplay (int c, int state)
+    {
+        if (c < 0 || c >= channelCount()) return;
+        state = juce::jlimit (0, 2, state);
+        auto& ch = channels[(size_t) c];
+        if (ch.stripDisplay == state) return;
+        ch.stripDisplay = state;
+        refreshChannelVisibility();
+        ensureFxChannelVisible(); // 非表示化・1つ戻す、どちらでも寄せる
+        resized();
+        stripsContent.repaint();
+        repaint();
+        const auto name = ch.nameEditor.getText().isNotEmpty()
+                              ? ch.nameEditor.getText()
+                              : "ch" + juce::String (c + 1);
+        soloStatusLabel.setColour (juce::Label::textColourId, ui::muted);
+        soloStatusLabel.setText (
+            name + (state == 1
+                ? juce::String::fromUTF8 ("を最小化しました（音はそのまま。右クリックで戻せます）")
+                : state == 2
+                ? juce::String::fromUTF8 ("を非表示にしました（音はそのまま。メニュー「表示」→「チャンネル表示」から戻せます）")
+                : juce::String::fromUTF8 ("を通常表示に戻しました")),
+            juce::dontSendNotification);
+        saveAutosaveNow(); // 表示状態も設定として残す
+    }
+
+    // ストリップ右クリック(v0.64.2 たみ指定): 最小化/非表示/通常へ。
+    void showStripContextMenu (int c, juce::Point<int> screenPos)
+    {
+        if (c < 0 || c >= channelCount()) return;
+        selectChannel (c);
+        auto& ch = channels[(size_t) c];
+        juce::PopupMenu menu;
+        menu.addSectionHeader (
+            (ch.nameEditor.getText().isNotEmpty() ? ch.nameEditor.getText()
+                                                  : "ch" + juce::String (c + 1))
+            + juce::String::fromUTF8 ("（音はそのまま）"));
+        menu.addItem (1, juce::String::fromUTF8 ("通常表示"),
+                      true, ch.stripDisplay == 0);
+        menu.addItem (2, juce::String::fromUTF8 ("最小化（細くする）"),
+                      true, ch.stripDisplay == 1);
+        menu.addItem (3, juce::String::fromUTF8 ("非表示にする"),
+                      true, ch.stripDisplay == 2);
+        menu.addSeparator();
+        menu.addItem (4, juce::String::fromUTF8 ("設定を開く（入力・耳/送り・同期）"));
+        menu.addItem (5, juce::String::fromUTF8 ("FX+を開く"));
+        menu.showMenuAsync (juce::PopupMenu::Options()
+                                .withTargetScreenArea ({ screenPos.x, screenPos.y, 1, 1 }),
+                            [this, c] (int result)
+                            {
+                                if (c < 0 || c >= channelCount()) return;
+                                if (result >= 1 && result <= 3)
+                                    setStripDisplay (c, result - 1);
+                                else if (result == 4) openChannelSettings (c);
+                                else if (result == 5) openFxWindow (c);
+                            });
     }
 
     // ストリップを初期状態へ戻す（追加時・削除で空いた末尾用）
@@ -6707,6 +6900,7 @@ public:
             const juce::ScopedLock lock (chainLock);
             ch.chain.clear();
         }
+        ch.stripDisplay = 0; // 追加・空き末尾は通常表示から(v0.64.2)
         ch.nameEditor.setText ("ch" + juce::String (c + 1), false);
         ch.desiredType.clear();
         ch.desiredName.clear();
@@ -6858,6 +7052,7 @@ public:
         {
             auto& dst = channels[(size_t) i];
             auto& src = channels[(size_t) i + 1];
+            dst.stripDisplay = src.stripDisplay; // 表示状態も内容と一緒に移す(v0.64.2)
             dst.nameEditor.setText (src.nameEditor.getText(), false);
             dst.desiredType = src.desiredType;
             dst.desiredName = src.desiredName;
@@ -6917,6 +7112,7 @@ public:
             if (c < sp) --sp;
             spectrumChannel.store (juce::jlimit (0, n - 2, sp));
         }
+        ensureFxChannelVisible(); // 詰めた先が非表示chなら対象を寄せる(v0.64.2)
         rebuildDuckBoxes();
         rebuildSyncBoxes();
         refreshChannelVisibility();
@@ -8435,11 +8631,20 @@ public:
             r.removeFromTop (gapH); // 隙間を確保するだけ(何も描かない)
         }
         const int stripW = 192;  // 縦ストリップ幅(v0.59.1 さらに細く。旧216)
+        const int stripMinW = 64; // 最小化ストリップ幅(v0.64.2 名前縦書き+メーター+M)
         const int stripH = 140;  // 縦表示のストリップ高さ(下限)
+        const int stripMinH = 56; // 最小化ストリップ高さ・縦表示(v0.64.2)
+        auto stripWidthFor = [this, stripW, stripMinW] (int c)
+        {
+            const int d = channels[(size_t) c].stripDisplay;
+            return d == 2 ? 0 : d == 1 ? stripMinW : stripW;
+        };
+        int totalStripW = 0;
+        for (int c = 0; c < nCh; ++c) totalStripW += stripWidthFor (c);
         const int quickReserve = quickVisible ? (verticalLayout ? 240 : 220) : 0; // v0.54
         const int stripsW = verticalLayout
             ? juce::jmin (680, juce::jmax (420, topArea.getWidth() - quickReserve))
-            : juce::jmin (topArea.getWidth() - quickReserve, nCh * stripW + plusSize + 8);
+            : juce::jmin (topArea.getWidth() - quickReserve, totalStripW + plusSize + 8);
         juce::Rectangle<int> stripsArea;
         if (quickVisible && quickOnLeft) // ドック移動(v0.52)
         {
@@ -8468,11 +8673,20 @@ public:
         // 中身の大きさ: 入り切らない分はスクロールバーで送る。
         // バーの厚み分だけ中身を引いて、反対方向のバーが出ないようにする。
         int contentW, contentH;
+        // 縦表示の通常ストリップ高さ(v0.64.2 最小化/非表示分を除いて配分)
+        int normalCount = 0, minimisedCount = 0;
+        for (int c = 0; c < nCh; ++c)
+        {
+            if (channels[(size_t) c].stripDisplay == 0) ++normalCount;
+            else if (channels[(size_t) c].stripDisplay == 1) ++minimisedCount;
+        }
+        const int cellH = normalCount > 0
+            ? juce::jmax (stripH, (stripsArea.getHeight() - plusSize
+                                   - minimisedCount * stripMinH) / normalCount)
+            : stripH;
         if (verticalLayout)
         {
-            const int cellH = juce::jmax (stripH,
-                (stripsArea.getHeight() - plusSize) / juce::jmax (1, nCh));
-            contentH = nCh * cellH + plusSize;
+            contentH = normalCount * cellH + minimisedCount * stripMinH + plusSize;
             contentW = stripsArea.getWidth()
                        - (contentH > stripsArea.getHeight() ? 14 : 0);
             stripsViewport.setBounds (stripsArea);
@@ -8486,7 +8700,7 @@ public:
         }
         else
         {
-            contentW = nCh * stripW + plusSize;
+            contentW = totalStripW + plusSize;
             contentH = stripsArea.getHeight()
                        - (contentW > stripsArea.getWidth() ? 14 : 0);
             stripsViewport.setBounds (stripsArea);
@@ -8500,6 +8714,7 @@ public:
             }
         }
         auto stripsContentArea = juce::Rectangle<int> (0, 0, contentW, contentH);
+        int stripCursor = 0; // 最小化/非表示で幅・高さが変わるため累積で置く(v0.64.2)
         for (int c = 0; c < maxChannels; ++c)
         {
             auto& ch = channels[(size_t) c];
@@ -8515,23 +8730,52 @@ public:
                     &ch.streamLabel })
                 if (comp->getParentComponent() == this)
                     comp->setBounds ({});
-            if (c >= nCh) { ch.bounds = {}; ch.meterBounds = {}; continue; }
+            if (c >= nCh || ch.stripDisplay == 2)
+            { ch.bounds = {}; ch.meterBounds = {}; continue; }
             juce::Rectangle<int> strip;
             if (verticalLayout)
             {
-                const int cellH = (contentH - plusSize) / juce::jmax (1, nCh);
-                strip = juce::Rectangle<int> (0, c * cellH, contentW,
-                                              c == nCh - 1
-                                                  ? contentH - plusSize - c * cellH
-                                                  : cellH).reduced (4);
+                const int h = ch.stripDisplay == 1 ? stripMinH : cellH;
+                strip = juce::Rectangle<int> (0, stripCursor, contentW, h)
+                            .reduced (4);
+                stripCursor += h;
             }
             else
-                strip = juce::Rectangle<int> (c * stripW, 0, stripW,
-                                              contentH).reduced (4);
+            {
+                const int w = stripWidthFor (c);
+                strip = juce::Rectangle<int> (stripCursor, 0, w, contentH)
+                            .reduced (4);
+                stripCursor += w;
+            }
             juce::ignoreUnused (stripsContentArea);
             ch.bounds = strip;
             auto inner = strip.reduced (verticalLayout && strip.getHeight() < 100 ? 4 : 8);
-            if (! verticalLayout)
+            if (ch.stripDisplay == 1)
+            {
+                // 最小化(v0.64.2): 名前+メーター+Mだけ。フェーダー等は隠す
+                // (refreshChannelVisibility側)ので配置もしない。
+                if (! verticalLayout)
+                {
+                    // 下にM、右に細いメーター、左は名前の縦書き(paint側)
+                    ch.muteButton.setBounds (
+                        inner.removeFromBottom (42).withSizeKeepingCentre (40, 40));
+                    ch.meterBounds = juce::Rectangle<int> (
+                        inner.getRight() - 16, inner.getY() + 4,
+                        14, juce::jmax (1, inner.getHeight() - 8));
+                }
+                else
+                {
+                    // 1行: 名前 / メーター / M
+                    ch.muteButton.setBounds (
+                        inner.removeFromRight (48).reduced (2));
+                    ch.nameEditor.setBounds (
+                        inner.removeFromLeft (juce::jmin (240, inner.getWidth() / 2)));
+                    inner.removeFromLeft (8);
+                    ch.meterBounds = inner.reduced (0, 6)
+                                         .withTrimmedBottom (12); // 目盛り分
+                }
+            }
+            else if (! verticalLayout)
             {
                 // 横表示: 名前上 / 縦フェーダー+縦メーター並列 / ボタン右列
                 // 2段組み等で高さが足りない時は上部3行も縮める(v0.36.1。
@@ -8734,6 +8978,33 @@ public:
                 g.drawRoundedRectangle (card.reduced (1.5f), ui::cardRadius, 2.6f);
             }
             drawObsMeter (g, ch);
+            if (ch.stripDisplay == 1 && ! verticalLayout)
+            {
+                // 最小化の名前は縦書き(v0.64.2)。Mボタン(下)と
+                // メーター(右)を避けた左列に、下から上へ読める向きで。
+                const auto nameArea = juce::Rectangle<float> (
+                    card.getX() + 2.0f, card.getY() + 8.0f,
+                    24.0f, juce::jmax (1.0f, card.getHeight() - 58.0f));
+                g.saveState();
+                g.addTransform (juce::AffineTransform::rotation (
+                    -juce::MathConstants<float>::halfPi,
+                    nameArea.getCentreX(), nameArea.getCentreY()));
+                g.setColour (dimmed ? ui::muted : ui::text);
+                g.setFont (ui::fontSmallBold());
+                g.drawFittedText (
+                    ch.nameEditor.getText().isNotEmpty()
+                        ? ch.nameEditor.getText()
+                        : "ch" + juce::String (c + 1),
+                    juce::Rectangle<int> (
+                        (int) (nameArea.getCentreX() - nameArea.getHeight() * 0.5f),
+                        (int) (nameArea.getCentreY() - 12.0f),
+                        (int) nameArea.getHeight(), 24),
+                    juce::Justification::centred, 1, 0.7f);
+                g.restoreState();
+                continue; // dB表示は細幅では出さない
+            }
+            if (ch.stripDisplay == 1)
+                continue; // 縦表示の最小化行もdB表示は出さない
             // フェーダー値dB表示（OBS式に右上/メーター上）
             const float layerVal = layerGain (ch, faderLayer.load()); // v0.35
             const float faderDb = juce::Decibels::gainToDecibels (layerVal, -60.0f);
@@ -8947,7 +9218,16 @@ public:
                                                           e.getPosition());
             for (int c = 0; c < channelCount(); ++c)
                 if (channels[(size_t) c].bounds.contains (pos))
-                { selectChannel (c); break; }
+                {
+                    // 右クリックで最小化/非表示メニュー(v0.64.2)。
+                    // 名前欄だけは文字編集メニューを残す。
+                    if (e.mods.isPopupMenu()
+                        && e.eventComponent != &channels[(size_t) c].nameEditor)
+                        showStripContextMenu (c, e.getScreenPosition());
+                    else
+                        selectChannel (c);
+                    break;
+                }
         }
         if (e.eventComponent == this && mainQuickBounds.contains (e.getPosition()))
         {
@@ -9200,6 +9480,7 @@ private:
             cel->setAttribute ("talkbackTap", ch.talkbackTap.load()); // v0.32
             cel->setAttribute ("vcGain", (double) ch.vcGain.load()); // v0.34
             cel->setAttribute ("direct", ch.direct.load());
+            cel->setAttribute ("stripDisplay", ch.stripDisplay); // v0.64.2 最小化/非表示
             cel->setAttribute ("syncBaseMs", std::round ((double) ch.syncBaseMs.load() * 2.0) / 2.0); // 0.5ms丸め（自動中の保存頻発防止）
             cel->setAttribute ("syncTrimMs", (double) ch.syncTrimMs.load());
             for (auto& slot : ch.chain)
@@ -9237,6 +9518,19 @@ private:
                     for (auto& prm : slot->params)
                         vals.add (juce::String (prm.load(), 6));
                     fel->setAttribute ("params", vals.joinIntoString (","));
+                    if (slot->kind == SlotKind::eq) // EQプリセット(v0.64.2)
+                    {
+                        fel->setAttribute ("eqPresetIndex", slot->eqPresetIndex);
+                        for (auto& preset : slot->eqPresets)
+                        {
+                            auto* pel = fel->createNewChildElement ("eqPreset");
+                            pel->setAttribute ("name", preset.name);
+                            juce::StringArray pvals;
+                            for (float v : preset.values)
+                                pvals.add (juce::String (v, 6));
+                            pel->setAttribute ("params", pvals.joinIntoString (","));
+                        }
+                    }
                 }
             }
         }
@@ -9288,6 +9582,22 @@ private:
                         }
             }
             qel->setAttribute ("targets", refs.joinIntoString (","));
+            if (def.eqPresetSlotId > 0) // EQプリセット切替ボタン(v0.64.2)
+            {
+                qel->setAttribute ("eqPresetName", def.eqPresetName);
+                for (int c = 0; c < channelCount(); ++c)
+                    for (int i = 0; i < (int) channels[(size_t) c].chain.size(); ++i)
+                        if (channels[(size_t) c].chain[(size_t) i]->id == def.eqPresetSlotId)
+                        {
+                            int pos = i;
+                            if (! forProfile)
+                                for (auto& kept : preservedFailedFx)
+                                    if (kept.channel == c && kept.position <= pos)
+                                        ++pos;
+                            qel->setAttribute ("eqPresetRef",
+                                               juce::String (c) + ":" + juce::String (pos));
+                        }
+            }
         }
         return root;
     }
@@ -9561,6 +9871,9 @@ private:
                        juce::jlimit (0.0, 1.5, cel->getDoubleAttribute ("vcGain", 1.0)));
             ch.direct.store (cel->getBoolAttribute ("direct", false));
             ch.directButton.setToggleState (ch.direct.load(), juce::dontSendNotification);
+            // 最小化/非表示(v0.64.2)。旧設定は通常表示。音には触らない。
+            ch.stripDisplay = juce::jlimit (0, 2,
+                cel->getIntAttribute ("stripDisplay", 0));
             ch.lastVcL.store (0.0f); ch.lastVcR.store (0.0f);
             ch.lastStreamL.store (0.0f); ch.lastStreamR.store (0.0f);
             ch.syncBaseMs.store (juce::jlimit (0.0f, 200.0f,
@@ -9612,6 +9925,53 @@ private:
                 }
                 slot->id = nextSlotId++;
                 loadedIdByPos[c].push_back (slot->id);
+                if (slot->kind == SlotKind::eq) // EQプリセット復元(v0.64.2)
+                {
+                    std::vector<int> keptOrigIndex; // 捨てた分だけ適用中indexを寄せる
+                    int origIndex = -1;
+                    for (auto* pel : fel->getChildIterator())
+                    {
+                        if (! pel->hasTagName ("eqPreset")) continue;
+                        ++origIndex;
+                        if ((int) slot->eqPresets.size() >= 32) break;
+                        auto pname = pel->getStringAttribute ("name").trim();
+                        if (pname.isEmpty()) continue;
+                        if (pname.length() > 32) pname = pname.substring (0, 32);
+                        bool dup = false;
+                        for (auto& existing : slot->eqPresets)
+                            if (existing.name == pname) dup = true;
+                        if (dup) continue;
+                        juce::StringArray pvals;
+                        pvals.addTokens (pel->getStringAttribute ("params"), ",", "");
+                        PluginSlot::EqPreset preset;
+                        preset.name = pname;
+                        // 欠けた値は今のEQ値で補い、範囲外/非有限は丸める
+                        for (int i = 0; i < 33; ++i)
+                        {
+                            double v = i < pvals.size()
+                                           ? pvals[i].getDoubleValue()
+                                           : (double) slot->params[(size_t) i].load();
+                            if (! std::isfinite (v))
+                                v = (double) slot->params[(size_t) i].load();
+                            if (i < 30)
+                                v = (i % 3 == 0) ? juce::jlimit (20.0, 20000.0, v)
+                                  : (i % 3 == 1) ? juce::jlimit (-15.0, 15.0, v)
+                                                 : juce::jlimit (0.3, 10.0, v);
+                            else if (i < 32)
+                                v = v < 0.5 ? 0.0 : 1.0;
+                            else
+                                v = juce::jlimit (0.0, 2.0, std::round (v));
+                            preset.values[(size_t) i] = (float) v;
+                        }
+                        slot->eqPresets.push_back (std::move (preset));
+                        keptOrigIndex.push_back (origIndex);
+                    }
+                    const int pidx = fel->getIntAttribute ("eqPresetIndex", -1);
+                    slot->eqPresetIndex = -1;
+                    for (int i = 0; i < (int) keptOrigIndex.size(); ++i)
+                        if (keptOrigIndex[(size_t) i] == pidx)
+                            slot->eqPresetIndex = i;
+                }
                 slot->momentary.store (fel->getBoolAttribute ("momentary", false));
                 if (slot->kind == SlotKind::beep || slot->momentary.load())
                 {   // BEEPとモーメンタリFXは保存値によらず必ずバイパス開始
@@ -9650,6 +10010,30 @@ private:
                                                          : -(1 + c * 1000 + pos));
                 }
             }
+            {   // EQプリセット切替ボタン(v0.64.2): 位置参照→実IDへ
+                const auto eqRef = qel->getStringAttribute ("eqPresetRef");
+                auto eqName = qel->getStringAttribute ("eqPresetName").trim();
+                if (eqName.length() > 32) eqName = eqName.substring (0, 32);
+                if (eqRef.isNotEmpty() && eqName.isNotEmpty())
+                {
+                    const int c = eqRef.upToFirstOccurrenceOf (":", false, false).getIntValue();
+                    const int pos = eqRef.fromFirstOccurrenceOf (":", false, false).getIntValue();
+                    if (c >= 0 && c < channelCount() && pos >= 0
+                        && pos < (int) loadedIdByPos[c].size()
+                        && loadedIdByPos[c][(size_t) pos] >= 0)
+                    {
+                        // EQ以外のスロットを指す参照は受け入れない(v0.64.2監査)
+                        const int realId = loadedIdByPos[c][(size_t) pos];
+                        for (auto& ch2 : channels)
+                            for (auto& sl : ch2.chain)
+                                if (sl->id == realId && sl->kind == SlotKind::eq)
+                                {
+                                    def.eqPresetSlotId = realId;
+                                    def.eqPresetName = eqName;
+                                }
+                    }
+                }
+            }
             quickButtons.push_back (std::move (def));
         }
         // 要素が無いchは前設定を持ち越さず初期状態へ(v0.29.1)
@@ -9665,6 +10049,21 @@ private:
         {
             closeExternalInput (c);
             resetChannelDefaults (c);
+        }
+        // 復元で対象chが非表示なら、見えているchへ対象を寄せる(v0.64.2)。
+        // 全部非表示なら対象はそのまま(表示メニューから戻せる)。
+        if (fxChannel >= 0 && fxChannel < channelCount()
+            && channels[(size_t) fxChannel].stripDisplay == 2)
+            for (int i = 0; i < channelCount(); ++i)
+                if (channels[(size_t) i].stripDisplay != 2)
+                { fxChannel = i; spectrumChannel.store (i); break; }
+        {   // スペアナ対象だけ非表示chに残る組み合わせも寄せる(v0.64.2監査)
+            const int sp = spectrumChannel.load();
+            if (sp >= 0 && sp < channelCount()
+                && channels[(size_t) sp].stripDisplay == 2
+                && fxChannel >= 0 && fxChannel < channelCount()
+                && channels[(size_t) fxChannel].stripDisplay != 2)
+                spectrumChannel.store (fxChannel);
         }
         rebuildDuckBoxes();
         refreshChannelVisibility();
@@ -10331,6 +10730,13 @@ private:
         int total = 0, onCount = 0;
         quickCounts (def, total, onCount);
         if (total == 0) return;
+        if (def.eqPresetSlotId > 0) // EQプリセット切替(v0.64.2)
+        {
+            if (auto* slot = slotById (def.eqPresetSlotId))
+                applyEqPresetByName (*slot, def.eqPresetName);
+            refreshQuick();
+            return;
+        }
         if (quickIsMomentary (def))
         {
             setQuickTargets (def, true, true);
@@ -13009,6 +13415,60 @@ private:
         return fxChain()[(size_t) row].get();
     }
 
+    // EQプリセット適用(v0.64.2): params[0..32]を一括で差し替える。
+    // 係数は音声側がブロックごとに作り直すので次ブロックから効く。
+    // 適用したらEQ自体もONにする(切替えたのに無効、を防ぐ)。
+    bool applyEqPreset (PluginSlot& slot, int index)
+    {
+        if (slot.kind != SlotKind::eq || index < 0
+            || index >= (int) slot.eqPresets.size())
+            return false;
+        for (int i = 0; i < 33; ++i)
+            slot.params[(size_t) i].store (slot.eqPresets[(size_t) index].values[(size_t) i]);
+        slot.eqPresetIndex = index;
+        slot.setBypassed (false);
+        chainList.repaint();
+        if (slot.eqEditorSync) slot.eqEditorSync(); // 開いているEQ窓を追随
+        return true;
+    }
+    bool applyEqPresetByName (PluginSlot& slot, const juce::String& name)
+    {
+        for (int i = 0; i < (int) slot.eqPresets.size(); ++i)
+            if (slot.eqPresets[(size_t) i].name == name)
+                return applyEqPreset (slot, i);
+        return false;
+    }
+    // EQ窓「表へ」: プリセット切替クイックボタンを作る(v0.64.2)。
+    // 同じEQ+同じプリセットのボタンが既にあれば重複させない。
+    void addEqPresetQuickButton (PluginSlot& slot, const juce::String& presetName)
+    {
+        bool exists = false;
+        for (auto& preset : slot.eqPresets)
+            if (preset.name == presetName) exists = true;
+        if (! exists) return;
+        for (auto& def : quickButtons)
+            if (! def.empty && def.eqPresetSlotId == slot.id
+                && def.eqPresetName == presetName)
+            {
+                soloStatusLabel.setText (juce::String::fromUTF8 ("EQプリセット「")
+                                             + presetName
+                                             + juce::String::fromUTF8 ("」のボタンは既に表にあります"),
+                                         juce::dontSendNotification);
+                return;
+            }
+        QuickButtonDef def;
+        def.name = presetName;
+        def.targetIds = { slot.id };
+        def.eqPresetSlotId = slot.id;
+        def.eqPresetName = presetName;
+        quickButtons.push_back (std::move (def));
+        soloStatusLabel.setText (juce::String::fromUTF8 ("EQプリセット「") + presetName
+                                     + juce::String::fromUTF8 ("」を表へ出しました（押すと切替。右クリックで編集・削除・ホットキー）"),
+                                 juce::dontSendNotification);
+        refreshQuick();
+        saveAutosaveNow();
+    }
+
     void openEditor()
     {
         auto* slot = selectedSlot();
@@ -13023,13 +13483,31 @@ private:
         {
             struct EqContent : public juce::Component
             {
+                MainComponent& owner;
                 PluginSlot& slot;
                 int selected = 4;
                 juce::Slider freqSlider, gainSlider, qSlider;
                 juce::Label freqLabel, gainLabel, qLabel, bandLabel;
                 juce::ComboBox lcMode, hcMode, slopeBox;
-                explicit EqContent (PluginSlot& sl) : slot (sl)
+                // EQプリセット(v0.64.2): ゲーム別に保存して切り替える
+                juce::Label presetLabel, presetStatusLabel;
+                juce::ComboBox presetBox;
+                juce::TextEditor presetNameEditor;
+                juce::TextButton presetSaveButton { juce::String::fromUTF8 ("保存") };
+                juce::TextButton presetDeleteButton { juce::String::fromUTF8 ("削除") };
+                juce::TextButton presetQuickButton { juce::String::fromUTF8 ("表へ（切替ボタン）") };
+                juce::TextButton presetApplyButton { juce::String::fromUTF8 ("適用") };
+                std::shared_ptr<bool> aliveFlag = std::make_shared<bool> (true);
+                EqContent (MainComponent& o, PluginSlot& sl) : owner (o), slot (sl)
                 {
+                    // 外部(クイック等)で切り替わったら表示を合わせる。
+                    // 窓が作り直されても古い窓を触らないよう生存フラグで守る。
+                    std::weak_ptr<bool> weakAlive = aliveFlag;
+                    slot.eqEditorSync = [this, weakAlive]
+                    {
+                        if (auto alive = weakAlive.lock(); alive != nullptr && *alive)
+                            syncFromExternal();
+                    };
                     auto setup = [this] (juce::Slider& sld, juce::Label& lb, const char* name,
                                          double lo, double hi, const char* suffix)
                     {
@@ -13058,18 +13536,213 @@ private:
                     lcMode.setSelectedId (slot.params[30].load() < 0.5f ? 1 : 2, juce::dontSendNotification);
                     hcMode.setSelectedId (slot.params[31].load() < 0.5f ? 1 : 2, juce::dontSendNotification);
                     slopeBox.setSelectedId ((int) slot.params[32].load() + 1, juce::dontSendNotification);
-                    lcMode.onChange = [this] { slot.params[30].store ((float) (lcMode.getSelectedId() - 1)); repaint(); };
-                    hcMode.onChange = [this] { slot.params[31].store ((float) (hcMode.getSelectedId() - 1)); repaint(); };
-                    slopeBox.onChange = [this] { slot.params[32].store ((float) (slopeBox.getSelectedId() - 1)); repaint(); };
+                    lcMode.onChange = [this] { slot.params[30].store ((float) (lcMode.getSelectedId() - 1)); markManual(); repaint(); };
+                    hcMode.onChange = [this] { slot.params[31].store ((float) (hcMode.getSelectedId() - 1)); markManual(); repaint(); };
+                    slopeBox.onChange = [this] { slot.params[32].store ((float) (slopeBox.getSelectedId() - 1)); markManual(); repaint(); };
                     addAndMakeVisible (lcMode); addAndMakeVisible (hcMode); addAndMakeVisible (slopeBox);
+                    // プリセット行(v0.64.2): 選ぶと即切替、名前を付けて保存、
+                    // 「表へ」でクイックボタン(押すと切替)を作る。
+                    presetLabel.setText (juce::String::fromUTF8 ("プリセット（ゲーム別）"),
+                                         juce::dontSendNotification);
+                    addAndMakeVisible (presetLabel);
+                    presetBox.setTextWhenNothingSelected (
+                        juce::String::fromUTF8 ("（未選択・手動調整中）"));
+                    presetBox.onChange = [this]
+                    {
+                        const int idx = presetBox.getSelectedId() - 1;
+                        if (idx >= 0 && owner.applyEqPreset (slot, idx))
+                        {
+                            presetNameEditor.setText (slot.eqPresets[(size_t) idx].name, false);
+                            presetStatusLabel.setText (juce::String::fromUTF8 ("「")
+                                                           + slot.eqPresets[(size_t) idx].name
+                                                           + juce::String::fromUTF8 ("」に切り替えました"),
+                                                       juce::dontSendNotification);
+                            syncAllFromSlot();
+                            owner.refreshQuick(); // 切替ボタンの点灯を追随
+                            owner.saveAutosaveNow();
+                        }
+                    };
+                    addAndMakeVisible (presetBox);
+                    styleSingleLineEditor (presetNameEditor, ui::fontBody());
+                    presetNameEditor.setTextToShowWhenEmpty (
+                        juce::String::fromUTF8 ("名前（例: ゲーム名）"), ui::muted);
+                    addAndMakeVisible (presetNameEditor);
+                    presetSaveButton.setTooltip (juce::String::fromUTF8 (
+                        "今のEQ設定をこの名前で保存します（同じ名前は上書き）"));
+                    presetSaveButton.onClick = [this] { savePreset(); };
+                    addAndMakeVisible (presetSaveButton);
+                    presetDeleteButton.setTooltip (juce::String::fromUTF8 (
+                        "選んでいるプリセットを削除します"));
+                    presetDeleteButton.onClick = [this] { deletePreset(); };
+                    addAndMakeVisible (presetDeleteButton);
+                    presetQuickButton.setTooltip (juce::String::fromUTF8 (
+                        "このプリセットへ切り替えるクイックボタンを表へ出します"
+                        "（PAD・スマホ・ホットキーでも切替できます）"));
+                    presetQuickButton.onClick = [this]
+                    {
+                        const int idx = presetBox.getSelectedId() - 1;
+                        if (idx < 0 || idx >= (int) slot.eqPresets.size())
+                        {
+                            presetStatusLabel.setText (
+                                juce::String::fromUTF8 ("先にプリセットを選ぶか保存してください"),
+                                juce::dontSendNotification);
+                            return;
+                        }
+                        owner.addEqPresetQuickButton (slot, slot.eqPresets[(size_t) idx].name);
+                        presetStatusLabel.setText (juce::String::fromUTF8 ("「")
+                                                       + slot.eqPresets[(size_t) idx].name
+                                                       + juce::String::fromUTF8 ("」の切替ボタンを表へ出しました"),
+                                                   juce::dontSendNotification);
+                    };
+                    addAndMakeVisible (presetQuickButton);
+                    presetApplyButton.setTooltip (juce::String::fromUTF8 (
+                        "選んでいるプリセットを適用します"
+                        "（EQがOFF中でもONにして適用）"));
+                    presetApplyButton.onClick = [this]
+                    {
+                        const int idx = presetBox.getSelectedId() - 1;
+                        if (idx < 0 || ! owner.applyEqPreset (slot, idx))
+                        {
+                            presetStatusLabel.setText (
+                                juce::String::fromUTF8 ("先にプリセットを選んでください"),
+                                juce::dontSendNotification);
+                            return;
+                        }
+                        owner.refreshQuick();
+                        owner.saveAutosaveNow();
+                    };
+                    addAndMakeVisible (presetApplyButton);
+                    presetStatusLabel.setFont (ui::fontSmall());
+                    addAndMakeVisible (presetStatusLabel);
+                    refreshPresetBox();
+                    if (slot.eqPresetIndex >= 0
+                        && slot.eqPresetIndex < (int) slot.eqPresets.size())
+                        presetNameEditor.setText (
+                            slot.eqPresets[(size_t) slot.eqPresetIndex].name, false);
                     syncSliders();
-                    setSize (720, 460);
+                    setSize (720, 560);
                 }
                 float getParam (int off) const { return slot.params[(size_t) selected * 3 + off].load(); }
                 void setParam (int off, float v)
                 {
                     slot.params[(size_t) selected * 3 + off].store (v);
+                    markManual();
                     repaint();
+                }
+                // 手で触ったら「プリセット適用中」ではなくなる(v0.64.2)。
+                // 選択を外すので、同じプリセットを選び直せば元に戻せる。
+                void markManual()
+                {
+                    if (slot.eqPresetIndex >= 0)
+                    {
+                        slot.eqPresetIndex = -1;
+                        presetBox.setSelectedId (0, juce::dontSendNotification);
+                        owner.refreshQuick();
+                    }
+                }
+                ~EqContent() override { *aliveFlag = false; }
+                void syncFromExternal() // クイック/ホットキー/スマホ切替の追随
+                {
+                    refreshPresetBox();
+                    if (slot.eqPresetIndex >= 0
+                        && slot.eqPresetIndex < (int) slot.eqPresets.size())
+                    {
+                        presetNameEditor.setText (
+                            slot.eqPresets[(size_t) slot.eqPresetIndex].name, false);
+                        presetStatusLabel.setText (juce::String::fromUTF8 ("「")
+                                                       + slot.eqPresets[(size_t) slot.eqPresetIndex].name
+                                                       + juce::String::fromUTF8 ("」に切り替えました"),
+                                                   juce::dontSendNotification);
+                    }
+                    syncAllFromSlot();
+                }
+                void refreshPresetBox()
+                {
+                    presetBox.clear (juce::dontSendNotification);
+                    for (int i = 0; i < (int) slot.eqPresets.size(); ++i)
+                        presetBox.addItem (slot.eqPresets[(size_t) i].name, i + 1);
+                    presetBox.setSelectedId (slot.eqPresetIndex + 1,
+                                             juce::dontSendNotification);
+                }
+                void syncAllFromSlot() // プリセット適用後に全表示を合わせる
+                {
+                    lcMode.setSelectedId (slot.params[30].load() < 0.5f ? 1 : 2,
+                                          juce::dontSendNotification);
+                    hcMode.setSelectedId (slot.params[31].load() < 0.5f ? 1 : 2,
+                                          juce::dontSendNotification);
+                    slopeBox.setSelectedId ((int) slot.params[32].load() + 1,
+                                            juce::dontSendNotification);
+                    syncSliders();
+                    repaint();
+                }
+                void savePreset()
+                {
+                    auto name = presetNameEditor.getText().trim();
+                    if (name.isEmpty() && presetBox.getSelectedId() > 0
+                        && presetBox.getSelectedId() <= (int) slot.eqPresets.size())
+                        name = slot.eqPresets[(size_t) (presetBox.getSelectedId() - 1)].name;
+                    if (name.isEmpty())
+                    {
+                        presetStatusLabel.setText (
+                            juce::String::fromUTF8 ("名前を入れてください（例: ゲーム名）"),
+                            juce::dontSendNotification);
+                        return;
+                    }
+                    if (name.length() > 32) name = name.substring (0, 32);
+                    int idx = -1;
+                    for (int i = 0; i < (int) slot.eqPresets.size(); ++i)
+                        if (slot.eqPresets[(size_t) i].name == name) idx = i;
+                    if (idx < 0 && (int) slot.eqPresets.size() >= 32)
+                    {
+                        presetStatusLabel.setText (
+                            juce::String::fromUTF8 ("プリセットは32件までです（不要なものを削除してください）"),
+                            juce::dontSendNotification);
+                        return;
+                    }
+                    PluginSlot::EqPreset preset;
+                    preset.name = name;
+                    for (int i = 0; i < 33; ++i)
+                        preset.values[(size_t) i] = slot.params[(size_t) i].load();
+                    if (idx >= 0) slot.eqPresets[(size_t) idx] = preset; // 同名は上書き
+                    else { slot.eqPresets.push_back (preset); idx = (int) slot.eqPresets.size() - 1; }
+                    slot.eqPresetIndex = idx;
+                    presetNameEditor.setText (name, false);
+                    refreshPresetBox();
+                    presetStatusLabel.setText (juce::String::fromUTF8 ("「") + name
+                                                   + juce::String::fromUTF8 (slot.bypassed.load()
+                                                       ? "」を保存しました（EQはOFF中。「適用」でONにして使えます）"
+                                                       : "」を保存しました"),
+                                               juce::dontSendNotification);
+                    owner.refreshQuick();
+                    owner.saveAutosaveNow();
+                }
+                void deletePreset()
+                {
+                    int idx = presetBox.getSelectedId() - 1;
+                    if (idx < 0) // 手動調整中は名前欄の名前で引く
+                    {
+                        auto name = presetNameEditor.getText().trim();
+                        if (name.length() > 32) name = name.substring (0, 32);
+                        for (int i = 0; i < (int) slot.eqPresets.size(); ++i)
+                            if (slot.eqPresets[(size_t) i].name == name) idx = i;
+                    }
+                    if (idx < 0 || idx >= (int) slot.eqPresets.size())
+                    {
+                        presetStatusLabel.setText (
+                            juce::String::fromUTF8 ("削除するプリセットを選んでください"),
+                            juce::dontSendNotification);
+                        return;
+                    }
+                    const auto name = slot.eqPresets[(size_t) idx].name;
+                    slot.eqPresets.erase (slot.eqPresets.begin() + idx);
+                    if (slot.eqPresetIndex == idx) slot.eqPresetIndex = -1;
+                    else if (slot.eqPresetIndex > idx) --slot.eqPresetIndex;
+                    refreshPresetBox();
+                    presetStatusLabel.setText (juce::String::fromUTF8 ("「") + name
+                                                   + juce::String::fromUTF8 ("」を削除しました（音はそのまま）"),
+                                               juce::dontSendNotification);
+                    owner.refreshQuick(); // 切替ボタンは「対象なし」表示になる
+                    owner.saveAutosaveNow();
                 }
                 void syncSliders()
                 {
@@ -13082,7 +13755,7 @@ private:
                                        juce::dontSendNotification);
                 }
                 juce::Rectangle<float> plot() const
-                { return getLocalBounds().toFloat().reduced (12).withTrimmedBottom (150).withTrimmedLeft (36); }
+                { return getLocalBounds().toFloat().reduced (12).withTrimmedBottom (250).withTrimmedLeft (36); }
                 float xForFreq (double f) const
                 { auto pl = plot(); return pl.getX() + (float) (std::log10 (f / 20.0) / 3.0) * pl.getWidth(); }
                 double freqForX (float x) const
@@ -13183,6 +13856,7 @@ private:
                     if (! cut)
                         slot.params[(size_t) selected * 3 + 1].store (
                             (float) juce::jlimit (-15.0, 15.0, dbForY (e.position.y)));
+                    markManual();
                     syncSliders(); repaint();
                 }
                 void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w) override
@@ -13198,6 +13872,7 @@ private:
                     {
                         selected = b;
                         slot.params[(size_t) b * 3 + 1].store (0.0f);
+                        markManual();
                         syncSliders(); repaint();
                     }
                 }
@@ -13216,21 +13891,32 @@ private:
                     lcMode.setBounds (r.removeFromLeft (210));
                     hcMode.setBounds (r.removeFromLeft (210));
                     slopeBox.setBounds (r.removeFromLeft (130));
+                    // プリセット行(v0.64.2)
+                    auto pr = area.removeFromTop (34);
+                    presetLabel.setBounds (pr.removeFromLeft (170));
+                    presetBox.setBounds (pr.removeFromLeft (220));
+                    presetApplyButton.setBounds (pr.removeFromLeft (80));
+                    presetQuickButton.setBounds (pr.removeFromLeft (170));
+                    auto pr2 = area.removeFromTop (34);
+                    presetNameEditor.setBounds (pr2.removeFromLeft (240));
+                    presetSaveButton.setBounds (pr2.removeFromLeft (90));
+                    presetDeleteButton.setBounds (pr2.removeFromLeft (90));
+                    presetStatusLabel.setBounds (pr2);
                 }
             };
             struct EqWin : public juce::DocumentWindow
             {
-                explicit EqWin (PluginSlot& sl)
+                EqWin (MainComponent& o, PluginSlot& sl)
                     : DocumentWindow (sl.displayName() + " v" + juce::JUCEApplication::getInstance()->getApplicationVersion(), ui::bg, DocumentWindow::closeButton)
                 {
                     setUsingNativeTitleBar (true);
-                    setContentOwned (new EqContent (sl), true);
+                    setContentOwned (new EqContent (o, sl), true);
                     centreWithSize (getWidth(), getHeight());
                     setVisible (true);
                 }
                 void closeButtonPressed() override { setVisible (false); }
             };
-            slot->builtinEditor = std::make_unique<EqWin> (*slot);
+            slot->builtinEditor = std::make_unique<EqWin> (*this, *slot);
             return;
         }
         struct Content : public juce::Component
@@ -13623,12 +14309,26 @@ private:
     void quickCounts (const QuickButtonDef& def, int& total, int& onCount)
     {
         total = 0; onCount = 0;
+        if (def.eqPresetSlotId > 0) // EQプリセット切替ボタン(v0.64.2)
+        {
+            if (auto* slot = slotById (def.eqPresetSlotId);
+                slot != nullptr && slot->kind == SlotKind::eq)
+                for (int i = 0; i < (int) slot->eqPresets.size(); ++i)
+                    if (slot->eqPresets[(size_t) i].name == def.eqPresetName)
+                    {
+                        total = 1;
+                        onCount = (slot->eqPresetIndex == i
+                                   && ! slot->bypassed.load()) ? 1 : 0;
+                    }
+            return;
+        }
         for (int id : def.targetIds)
             if (auto* slot = slotById (id))
             { ++total; if (! slot->bypassed.load()) ++onCount; }
     }
     bool quickIsMomentary (const QuickButtonDef& def)
     {
+        if (def.eqPresetSlotId > 0) return false; // 切替はラッチ扱い(v0.64.2)
         for (int id : def.targetIds)
             if (auto* slot = slotById (id); slot != nullptr && slot->momentary.load())
                 return true;
@@ -13636,6 +14336,7 @@ private:
     }
     void setQuickTargets (const QuickButtonDef& def, bool on, bool momentaryOnly = false)
     {
+        if (def.eqPresetSlotId > 0) return; // 切替ボタンはON/OFF対象ではない(v0.64.2)
         for (int id : def.targetIds)
             if (auto* slot = slotById (id))
                 if (! momentaryOnly || slot->momentary.load())
@@ -13796,6 +14497,8 @@ private:
             g.drawText (def.name, r.withTrimmedBottom (18), juce::Justification::centred);
             juce::String sub;
             if (total == 0) sub = juce::String::fromUTF8 ("対象なし（右クリックで編集）");
+            else if (def.eqPresetSlotId > 0)
+                sub = juce::String::fromUTF8 (isOn ? "EQプリセット（適用中）" : "EQプリセット切替");
             else if (quickIsMomentary (def)) sub = juce::String::fromUTF8 ("押している間だけON");
             else if (total > 1) sub = juce::String::fromUTF8 ("グループ ×") + juce::String (total)
                                     + (onCount > 0 && onCount < total
@@ -13826,6 +14529,13 @@ private:
         int total = 0, onCount = 0;
         quickCounts (def, total, onCount);
         if (total == 0) return;
+        if (def.eqPresetSlotId > 0) // EQプリセット切替(v0.64.2)
+        {
+            if (auto* slot = slotById (def.eqPresetSlotId))
+                applyEqPresetByName (*slot, def.eqPresetName);
+            refreshQuick();
+            return;
+        }
         if (quickIsMomentary (def))
         {   // アンラッチ対象だけ押している間ON。通常FXは元の状態のまま
             setQuickTargets (def, true, true);
@@ -13921,6 +14631,7 @@ private:
         int existing = -1;
         for (int i = 0; i < (int) quickButtons.size(); ++i)
             if (! quickButtons[(size_t) i].empty
+                && quickButtons[(size_t) i].eqPresetSlotId == 0
                 && quickButtons[(size_t) i].targetIds.size() == 1
                 && quickButtons[(size_t) i].targetIds[0] == slotId)
                 existing = i;
@@ -13957,7 +14668,8 @@ private:
             {
                 bool already = false;
                 for (auto& d : quickButtons)
-                    if (! d.empty && d.targetIds.size() == 1 && d.targetIds[0] == slot->id)
+                    if (! d.empty && d.eqPresetSlotId == 0
+                        && d.targetIds.size() == 1 && d.targetIds[0] == slot->id)
                         already = true;
                 sub.addItem (slot->id, slot->displayName()
                              + (already ? juce::String::fromUTF8 ("（ボタン済み→ここへ移動）")
@@ -14026,7 +14738,9 @@ private:
                     colourBox.setSelectedId (selectedId, juce::dontSendNotification);
                 }
                 addAndMakeVisible (colourBox);
-                hintLabel.setText (juce::String::fromUTF8 ("対象FX（複数選ぶとグループON/OFF）"),
+                hintLabel.setText (owner.quickButtons[(size_t) index].eqPresetSlotId > 0
+                                       ? juce::String::fromUTF8 ("EQプリセット切替ボタンです（対象のEQを外すと通常のON/OFFに戻ります）")
+                                       : juce::String::fromUTF8 ("対象FX（複数選ぶとグループON/OFF）"),
                                    juce::dontSendNotification);
                 addAndMakeVisible (hintLabel);
                 for (int c = 0; c < owner.channelCount(); ++c)
@@ -14053,7 +14767,8 @@ private:
                     // 保持中VSTへの仮IDは編集で落とさない(v0.29.1)
                     for (int id : owner.quickButtons[(size_t) index].targetIds)
                         if (id < 0) chosen.push_back (id);
-                    if (chosen.empty())
+                    if (chosen.empty()
+                        && owner.quickButtons[(size_t) index].eqPresetSlotId == 0)
                     {
                         hintLabel.setText (juce::String::fromUTF8 ("対象を1つ以上選んでください"),
                                            juce::dontSendNotification);
@@ -14062,6 +14777,17 @@ private:
                     const auto name = nameEditor.getText().trim();
                     if (name.isNotEmpty()) owner.quickButtons[(size_t) index].name = name;
                     owner.quickButtons[(size_t) index].targetIds = chosen;
+                    // EQプリセット切替は対象EQが残っている時だけ維持(v0.64.2)。
+                    // EQ自体が消えている場合も通常ボタンへ戻せるようにする。
+                    if (owner.quickButtons[(size_t) index].eqPresetSlotId > 0
+                        && (owner.slotById (owner.quickButtons[(size_t) index].eqPresetSlotId) == nullptr
+                            || std::find (chosen.begin(), chosen.end(),
+                                          owner.quickButtons[(size_t) index].eqPresetSlotId)
+                                   == chosen.end()))
+                    {
+                        owner.quickButtons[(size_t) index].eqPresetSlotId = 0;
+                        owner.quickButtons[(size_t) index].eqPresetName.clear();
+                    }
                     {
                         const int cid = juce::jlimit (1, (int) (sizeof (quickColourPresets)
                                                                  / sizeof (quickColourPresets[0])),
