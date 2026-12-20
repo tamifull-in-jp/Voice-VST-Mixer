@@ -20,7 +20,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.62.2";
+static constexpr const char* kAppVersion = "0.63.0";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -2009,7 +2009,7 @@ private:
     float fade = 0.0f;
 };
 
-// ===== VCバス→APO送信(v0.61、平滑化はv0.61.2) =====
+// ===== バス→共有メモリ送信(v0.61 VC→APO、v0.63 配信→OBS) =====
 // VCバスのミックスを共有メモリ Global\LatencyProbeApoProbeSharedV1
 // へ書き、実マイクに挟んだAPO(ApoProbe v0.2.0、LFX)がDiscord/
 // ゲームVC側のマイク音声を差し替える。仮想ケーブルなしで
@@ -2047,8 +2047,19 @@ private:
  #include <sddl.h> // ConvertStringSecurityDescriptorToSecurityDescriptorW
 #endif
 
-struct ApoVcSender
+// 送信先ごとの設定。VC→APOはGlobalマッピング(APOがaudiodg内で
+// 作る)、配信→OBSはLocalマッピング(ミキサーが作りOBSが開く)。
+struct SharedBusSender
 {
+    struct Config
+    {
+        uint32_t magic;
+        const wchar_t* mappingName;
+        const wchar_t* mutexName;
+        bool wideDacl; // APO(audiodg共有)はtrue、OBS(同一ユーザー)はfalse
+    };
+    const Config config;
+
     enum Status : int
     {
         statusOff = 0,          // OFF
@@ -2060,7 +2071,7 @@ struct ApoVcSender
         statusUnsupported = 6   // Windows以外
     };
 
-    ApoVcSender()
+    explicit SharedBusSender (Config cfg) : config (cfg)
     {
        #if JUCE_WINDOWS
         try { worker = std::thread ([this] { workerLoop(); }); }
@@ -2069,14 +2080,14 @@ struct ApoVcSender
         status.store (statusUnsupported);
        #endif
     }
-    ~ApoVcSender()
+    ~SharedBusSender()
     {
         quit.store (true);
         desired.store (false);
         if (worker.joinable()) worker.join();
     }
-    ApoVcSender (const ApoVcSender&) = delete;
-    ApoVcSender& operator= (const ApoVcSender&) = delete;
+    SharedBusSender (const SharedBusSender&) = delete;
+    SharedBusSender& operator= (const SharedBusSender&) = delete;
 
     void setDesired (bool on)
     {
@@ -2110,7 +2121,7 @@ struct ApoVcSender
     // v0.61.2: 共有メモリへは直接書かない。48kHzへ変換して内部
     // SPSCリングへ入れるだけ(RT規律: 確保・ロック・I/Oなし)。
     // 共有メモリへの小刻みペーシング書き込みはワーカーが行う。
-    void pushVcBus (const juce::AudioBuffer<float>& vc, int num,
+    void pushBus (const juce::AudioBuffer<float>& vc, int num,
                     double sampleRate, float gain)
     {
        #if JUCE_WINDOWS
@@ -2139,7 +2150,6 @@ struct ApoVcSender
     }
 
 private:
-    static constexpr uint32_t kMagic = 0x4C504153u; // 'LPAS'
     static constexpr uint32_t kVersion = 1;
     static constexpr uint32_t kRate = 48000;
     static constexpr uint32_t kChannels = 2;
@@ -2335,15 +2345,15 @@ private:
         lastGain = gain;
     }
 
-    static bool sharedReady (const SharedMemory* shared)
+    bool sharedReady (const SharedMemory* shared) const
     {
         return shared != nullptr
-            && shared->magic.load (std::memory_order_acquire) == kMagic
+            && shared->magic.load (std::memory_order_acquire) == config.magic
             && shared->version == kVersion
             && shared->sampleRate == kRate
             && shared->channels == kChannels;
     }
-    static bool senderAlive (const SharedMemory* shared, uint64_t now)
+    bool senderAlive (const SharedMemory* shared, uint64_t now) const
     {
         if (! sharedReady (shared)) return false;
         if (shared->enabled.load (std::memory_order_acquire) != 1)
@@ -2699,7 +2709,7 @@ private:
                 SetLastError (ERROR_SUCCESS);
                 mutexHandle = CreateMutexW (
                     nullptr, FALSE,
-                    L"Local\\LatencyProbeApoProbeSenderV1");
+                    config.mutexName);
                 if (mutexHandle == nullptr)
                 {
                     status.store (statusError);
@@ -2717,10 +2727,15 @@ private:
             }
             if (shared == nullptr)
             {
-                // APO側(audiodg)が作るのが通常。こちらで作れた場合だけ
-                // 初期化し、既存マッピングは決して初期化し直さない。
+                // APO側(audiodg)が作るのが通常(Global)。OBS向け(Local)は
+                // こちらで作る。こちらで作れた場合だけ初期化し、
+                // 既存マッピングは決して初期化し直さない。
+                // APO向けはaudiodg(Local Service)と共有するため広いDACL。
+                // OBS向けは同一ユーザー前提なので既定DACLのまま
+                // (別ユーザーへの書き込み権限を渡さない)。
                 PSECURITY_DESCRIPTOR descriptor = nullptr;
-                if (! ConvertStringSecurityDescriptorToSecurityDescriptorW (
+                if (config.wideDacl
+                    && ! ConvertStringSecurityDescriptorToSecurityDescriptorW (
                         L"D:(A;;GA;;;AU)(A;;GA;;;LS)(A;;GA;;;SY)",
                         SDDL_REVISION_1, &descriptor, nullptr))
                 {
@@ -2736,12 +2751,12 @@ private:
                 mapHandle = CreateFileMappingW (
                     INVALID_HANDLE_VALUE, &attrs, PAGE_READWRITE, 0,
                     (DWORD) sizeof (SharedMemory),
-                    L"Global\\LatencyProbeApoProbeSharedV1");
+                    config.mappingName);
                 const DWORD err = GetLastError();
-                LocalFree (descriptor);
+                if (descriptor != nullptr) LocalFree (descriptor);
                 if (mapHandle == nullptr)
                 {
-                    // Global作成権限が無い通常ケース。Discord等の
+                    // Global作成権限が無い通常ケース(APO向け)。Discord等の
                     // マイク使用が始まってAPOが作るまで待つ。
                     status.store (statusWaiting);
                     Sleep (500);
@@ -2768,13 +2783,13 @@ private:
                     shared->enabled.store (0, std::memory_order_relaxed);
                     shared->senderPid.store (0, std::memory_order_relaxed);
                     std::memset (shared->ring, 0, sizeof (shared->ring));
-                    shared->magic.store (kMagic, std::memory_order_release);
+                    shared->magic.store (config.magic, std::memory_order_release);
                 }
             }
             if (! sharedReady (shared))
             {
                 const bool wrongFormat =
-                    shared->magic.load (std::memory_order_acquire) == kMagic;
+                    shared->magic.load (std::memory_order_acquire) == config.magic;
                 status.store (wrongFormat ? statusError : statusWaiting);
                 if (wrongFormat)
                 {
@@ -2834,6 +2849,9 @@ private:
 // APO自動導入(v0.62): 設定「出力分け」タブの導入/元に戻す。
 // windows.hは上のVCバス→APO送信節で取り込み済み。
 #include "ApoInstaller.h"
+// OBS直結(v0.63): 共有メモリ契約とプラグイン導入。
+#include "Obs/ObsShared.h"
+#include "ObsInstaller.h"
 
 // ===== アプリ音声取り込み(v0.30) =====
 // Windowsのプロセスループバック(Win10 2004以降)で、ソフト単位
@@ -3950,6 +3968,46 @@ public:
         apoInstallNoteLabel.setColour (juce::Label::textColourId, ui::yellow);
         apoInstallNoteLabel.setJustificationType (juce::Justification::centredLeft);
         refreshApoInstallUi();
+        // 配信バス→OBS直結(v0.63): 既定OFF。設定「出力分け」タブに置く。
+        obsStreamToggle.setToggleState (false, juce::dontSendNotification);
+        obsStreamToggle.setTooltip (juce::String::fromUTF8 (
+            "配信バスの音を、OBSのソース「LatencyProbe 配信バス」へ直接送ります"
+            "（仮想ケーブル不要。プラグインはこのタブ下部の「OBSプラグインを導入」で入れられます）。"
+            "ONの間、OBSには配信バスの音が届きます（配信送りが0のチャンネルは無音になります）。"
+            "配信バスをデバイスにも割り当てていると両方へ送られます。"
+            "起動・プロファイル切替ではOFFに戻ります（毎回手動でONしてください）。"
+            "平滑化のためOBS側へ約15〜60msの追加遅延が入ります（ASIOブロックが大きいほど増えます）。"
+            "ミキサーを止めるとOBS側は無音に戻ります。"));
+        obsStreamToggle.onClick = [this]
+        { obsStreamSender.setDesired (obsStreamToggle.getToggleState()); };
+        obsStatusLabel.setFont (ui::fontSmall());
+        obsStatusLabel.setJustificationType (juce::Justification::centredLeft);
+        obsStatusLabel.setText (juce::String::fromUTF8 ("OBS送信: OFF"),
+                                juce::dontSendNotification);
+        obsInstallTitleLabel.setText (
+            juce::String::fromUTF8 ("OBSプラグイン導入（配信バスの受け口）"),
+            juce::dontSendNotification);
+        obsInstallTitleLabel.setFont (ui::fontHeading());
+        obsInstallStatusLabel.setFont (ui::fontSmall());
+        obsInstallStatusLabel.setJustificationType (juce::Justification::topLeft);
+        obsInstallButton.setTooltip (juce::String::fromUTF8 (
+            "OBSのユーザープラグインフォルダへプラグインを入れます（管理者確認なし）。"
+            "導入後はOBSを再起動し、ソース追加から「LatencyProbe 配信バス」を選んでください。"));
+        obsInstallButton.onClick = [this] { doObsInstall(); };
+        obsRemoveButton.setTooltip (juce::String::fromUTF8 (
+            "OBSプラグインを取り外します。OBS起動中は閉じてから押してください。"));
+        obsRemoveButton.onClick = [this] { doObsRemove(); };
+        obsInstallRefreshButton.setTooltip (juce::String::fromUTF8 (
+            "OBSプラグインの導入状態を取り直します。"));
+        obsInstallRefreshButton.onClick = [this] { refreshObsInstallUi(); };
+        obsInstallNoteLabel.setText (
+            juce::String::fromUTF8 (
+                "導入／取り外しの後は、OBSを再起動してください（反映に必要です）。"),
+            juce::dontSendNotification);
+        obsInstallNoteLabel.setFont (ui::fontSmallBold());
+        obsInstallNoteLabel.setColour (juce::Label::textColourId, ui::yellow);
+        obsInstallNoteLabel.setJustificationType (juce::Justification::centredLeft);
+        refreshObsInstallUi();
         // 初回チュートリアル(v0.34): 上部からいつでも再表示できる
         tutorialButton.setTooltip (juce::String::fromUTF8 ("使い方"));
         tutorialButton.onClick = [this] { openTutorial(); };
@@ -5847,6 +5905,62 @@ public:
     // ===== APO自動導入(v0.62) =====
     // 状態表示とボタンの有効/無効を導入記録に合わせる。導入/復元は
     // 管理者確認と待ちがあるため別スレッドで実行し、結果だけ戻す。
+    // OBSプラグイン導入(v0.63): 管理者確認なしで即実行し、結果を
+    // 状態表示へ出す。反映はOBS再起動後。
+    void refreshObsInstallUi()
+    {
+        const auto st = obsInstall::queryState();
+        juce::String status;
+        juce::Colour colour = ui::text;
+        if (! st.supported)
+            status = juce::String::fromUTF8 ("状態: OBSプラグイン導入はWindowsでのみ使えます。");
+        else if (st.installed && st.updateAvailable)
+        {
+            status = juce::String::fromUTF8 (
+                "状態: 導入済み（新しい版があります）。「OBSプラグインを導入」で更新できます。\n")
+                + juce::String::fromUTF8 (st.path.c_str());
+            colour = ui::yellow;
+        }
+        else if (st.installed)
+        {
+            status = juce::String::fromUTF8 (
+                "状態: 導入済み。OBSでソース追加から「LatencyProbe 配信バス」を選んでください。\n")
+                + juce::String::fromUTF8 (st.path.c_str());
+            colour = ui::green;
+        }
+        else
+            status = juce::String::fromUTF8 (
+                "状態: 未導入。「OBSプラグインを導入」を押してください（管理者確認なし）。\n")
+                + juce::String::fromUTF8 (st.path.c_str());
+        obsInstallStatusLabel.setText (status, juce::dontSendNotification);
+        obsInstallStatusLabel.setColour (juce::Label::textColourId, colour);
+        obsInstallButton.setEnabled (st.supported);
+        obsRemoveButton.setEnabled (st.supported && st.installed);
+        obsInstallRefreshButton.setEnabled (true);
+    }
+    void doObsInstall()
+    {
+        const auto result = obsInstall::install();
+        refreshObsInstallUi();
+        obsInstallStatusLabel.setText (
+            juce::String::fromUTF8 (result.message.c_str()),
+            juce::dontSendNotification);
+        obsInstallStatusLabel.setColour (
+            juce::Label::textColourId,
+            result.ok ? ui::green : ui::yellow);
+    }
+    void doObsRemove()
+    {
+        const auto result = obsInstall::remove();
+        refreshObsInstallUi();
+        obsInstallStatusLabel.setText (
+            juce::String::fromUTF8 (result.message.c_str()),
+            juce::dontSendNotification);
+        obsInstallStatusLabel.setColour (
+            juce::Label::textColourId,
+            result.ok ? ui::green : ui::yellow);
+    }
+
     void refreshApoInstallUi()
     {
         if (apoInstallBusy) return;
@@ -6075,6 +6189,7 @@ public:
     {
         populateOutputDevices(); // 後から接続した出力デバイスも一覧に出す(v0.34)
         refreshApoInstallUi();   // APO導入状態を取り直す(v0.62)
+        refreshObsInstallUi();   // OBS導入状態も取り直す(v0.63)
         if (mainSettingsWindow != nullptr)
         {
             mainSettingsWindow->setVisible (true);
@@ -6118,7 +6233,7 @@ public:
                     {
                         if (busTitlePtr != nullptr)
                             busTitlePtr->setBounds (area.removeFromTop (40));
-                        owner.busGuideLabel.setBounds (area.removeFromTop (96)); // v0.37
+                        owner.busGuideLabel.setBounds (area.removeFromTop (80)); // v0.37
                         area.removeFromTop (8);
                         for (auto& bus : owner.outputBuses)
                         {
@@ -6126,9 +6241,14 @@ public:
                             bus.label.setBounds (r.removeFromLeft (220));
                             bus.gainSlider.setBounds (r.removeFromRight (210));
                             bus.box.setBounds (r.reduced (0, 4));
-                            bus.statusLabel.setBounds (area.removeFromTop (34)
+                            bus.statusLabel.setBounds (area.removeFromTop (30)
                                                            .withTrimmedLeft (220));
                             area.removeFromTop (10);
+                        }
+                        {   // 配信バス→OBS直結(v0.63)
+                            auto r = area.removeFromTop (44);
+                            owner.obsStreamToggle.setBounds (r.removeFromLeft (360));
+                            owner.obsStatusLabel.setBounds (r);
                         }
                         {   // VCバス→APO送信(v0.61)
                             auto r = area.removeFromTop (44);
@@ -6138,12 +6258,12 @@ public:
                         {   // APO自動導入(v0.62)
                             area.removeFromTop (14);
                             owner.apoInstallTitleLabel.setBounds (
-                                area.removeFromTop (36));
+                                area.removeFromTop (32));
                             auto r = area.removeFromTop (48);
                             owner.apoMicLabel.setBounds (r.removeFromLeft (150));
                             owner.apoMicBox.setBounds (r.reduced (0, 4));
                             owner.apoInstallStatusLabel.setBounds (
-                                area.removeFromTop (56));
+                                area.removeFromTop (48));
                             auto br = area.removeFromTop (52);
                             owner.apoInstallButton.setBounds (
                                 br.removeFromLeft (200).reduced (0, 4));
@@ -6155,6 +6275,24 @@ public:
                                 br.removeFromLeft (200).reduced (0, 4));
                             owner.apoInstallNoteLabel.setBounds (
                                 area.removeFromTop (40));
+                        }
+                        {   // OBSプラグイン自動導入(v0.63)
+                            area.removeFromTop (14);
+                            owner.obsInstallTitleLabel.setBounds (
+                                area.removeFromTop (32));
+                            owner.obsInstallStatusLabel.setBounds (
+                                area.removeFromTop (40));
+                            auto br = area.removeFromTop (52);
+                            owner.obsInstallButton.setBounds (
+                                br.removeFromLeft (260).reduced (0, 4));
+                            br.removeFromLeft (12);
+                            owner.obsRemoveButton.setBounds (
+                                br.removeFromLeft (200).reduced (0, 4));
+                            br.removeFromLeft (12);
+                            owner.obsInstallRefreshButton.setBounds (
+                                br.removeFromLeft (200).reduced (0, 4));
+                            owner.obsInstallNoteLabel.setBounds (
+                                area.removeFromTop (32));
                         }
                     }
                     else if (notePtr != nullptr)
@@ -6188,6 +6326,8 @@ public:
                     busPage->addAndMakeVisible (bus.gainSlider);
                     busPage->addAndMakeVisible (bus.statusLabel);
                 }
+                busPage->addAndMakeVisible (owner.obsStreamToggle); // v0.63
+                busPage->addAndMakeVisible (owner.obsStatusLabel);
                 busPage->addAndMakeVisible (owner.apoVcToggle); // v0.61
                 busPage->addAndMakeVisible (owner.apoStatusLabel);
                 busPage->addAndMakeVisible (owner.apoInstallTitleLabel); // v0.62
@@ -6198,6 +6338,12 @@ public:
                 busPage->addAndMakeVisible (owner.apoUninstallButton);
                 busPage->addAndMakeVisible (owner.apoInstallRefreshButton);
                 busPage->addAndMakeVisible (owner.apoInstallNoteLabel);
+                busPage->addAndMakeVisible (owner.obsInstallTitleLabel); // v0.63
+                busPage->addAndMakeVisible (owner.obsInstallStatusLabel);
+                busPage->addAndMakeVisible (owner.obsInstallButton);
+                busPage->addAndMakeVisible (owner.obsRemoveButton);
+                busPage->addAndMakeVisible (owner.obsInstallRefreshButton);
+                busPage->addAndMakeVisible (owner.obsInstallNoteLabel);
                 note.setMultiLine (true);
                 note.setReadOnly (true);
                 note.setScrollbarsShown (true);
@@ -6212,13 +6358,14 @@ public:
                     "・「推奨: ASIO最速」ボタンで一括切替できる\n"
                     "・バッファは小さいほど速い。バチバチしたら1段大きく\n\n"
                     "【出力分け（耳／配信／VC）】\n"
-                    "・配信バス=仮想ケーブル→OBSのマイク\n"
+                    "・配信バス=「配信バスをOBSへ送る」ON＋OBSソース「LatencyProbe 配信バス」（仮想ケーブル不要。プラグインは出力分けタブ下部で導入）\n"
+                    "・または仮想ケーブル→OBSのマイク\n"
                     "・VCバス=別の仮想ケーブル→Discordのマイク\n"
                     "・または出力分けタブ下部の「VCバスをAPOへ送る」で実マイク経由（仮想ケーブル不要。APOは同タブの「APOを導入」で入れる）\n"
                     "・仮想デバイスは一覧先頭に★で出る\n"
                     "・見つからなければ仮想ケーブルの導入が必要（同梱なし）\n\n"
                     "【注意】\n"
-                    "・未割当のバスは無音（APO送信ONのVCバスだけは未割当でも届く）\n"
+                    "・未割当のバスは無音（APO送信ONのVCバスとOBS送信ONの配信バスは未割当でも届く）\n"
                     "・APO送信中は相手にVCバスの音が届く（VC送り0は無音）。入力が同じマイクの共有モード取得だとループするのでASIO等で。ハウリングしたらすぐOFF\n"
                     "・別デバイス送りは少し遅延が増える（耳はメインが最速）\n"
                     "・同じデバイスを複数バスで選ぶと合算される\n"
@@ -6233,7 +6380,7 @@ public:
                 addAndMakeVisible (tabs);
                 setWantsKeyboardFocus (true); // 設定窓でもホットキー(v0.36.1)
                 addKeyListener (&owner);
-                setSize (880, 860); // v0.35 タブ化、v0.62 APO導入欄の分だけ縦を伸ばした
+                setSize (880, 960); // v0.35 タブ化、v0.62 APO導入欄、v0.63 OBS欄の分だけ縦を伸ばした
             }
             void resized() override { tabs.setBounds (getLocalBounds()); }
         };
@@ -6777,6 +6924,7 @@ public:
             buf->setSize (2, juce::jmax (1, samplesPerBlock), false, false, true); // fileBufも事前確保(v0.39.1)
         monitorSpecBuf.setSize (1, juce::jmax (1, samplesPerBlock), false, false, true);
         apoVcSender.prepare (samplesPerBlock, sampleRate); // v0.61 事前確保
+        obsStreamSender.prepare (samplesPerBlock, sampleRate); // v0.63
         for (auto& buf : feedSumBufs)
             buf.setSize (2, juce::jmax (1, samplesPerBlock), false, false, true);
         for (auto& buf : chanBufs)
@@ -7943,8 +8091,14 @@ public:
         // 読込中は送らない: heartbeatが切れて実マイクに戻る方が、
         // 無音を送り続けるより安全(監査指摘)。
         if (! loadMuteGate.load())
-            apoVcSender.pushVcBus (vcBuf, num, currentSampleRate,
-                                   outputBuses[2].gain.load());
+        {
+            apoVcSender.pushBus (vcBuf, num, currentSampleRate,
+                                 outputBuses[2].gain.load());
+            // 配信バス→OBS直結(v0.63): APO送信と同じ作法。バス音量
+            // 適用前のstreamBufを渡し、送信側で配信バス音量を掛ける。
+            obsStreamSender.pushBus (streamBuf, num, currentSampleRate,
+                                     outputBuses[1].gain.load());
+        }
         // 出力分け(v0.34): 各バスを割当先へ送る。メインと同じバスは
         // メイン出力へ合算、別デバイスはリングバッファ経由、未割当は捨てる。
         // バスマスター量はブロック内ランプ、合算の爆音防止にソフトクリップ。
@@ -8941,6 +9095,7 @@ private:
         root->setAttribute ("mixMonitor", mixMonitor.load()); // 耳への出し方(v0.31)
         root->setAttribute ("directAutoUnity", directAutoUnity.load()); // DIRECT押下時の耳音量(v0.60)
         root->setAttribute ("apoVcSend", false); // VCバス→APO送信(v0.61): 安全のため保存復元しない(起動/切替でOFF)
+        root->setAttribute ("obsStreamSend", false); // 配信バス→OBS直結(v0.63)も同様
         root->setAttribute ("faderLayer", faderLayer.load()); // v0.35 耳/配/VC
         for (int i = 0; i < 3; ++i) // レイヤー名(v0.58.1 自分で決められる)
             root->setAttribute ("layerName" + juce::String (i),
@@ -9187,6 +9342,9 @@ private:
         // 使う時は設定「出力分け」で毎回手動ONする。
         apoVcToggle.setToggleState (false, juce::dontSendNotification);
         apoVcSender.setDesired (false);
+        // 配信バス→OBS直結(v0.63)も同様に必ずOFFから始める。
+        obsStreamToggle.setToggleState (false, juce::dontSendNotification);
+        obsStreamSender.setDesired (false);
         faderLayer.store (juce::jlimit (0, 2, root.getIntAttribute ("faderLayer", 1))); // v0.35 旧設定は配信
         for (int i = 0; i < 3; ++i) // レイヤー名(v0.58.1 旧設定は既定の耳/配/VC)
         {
@@ -14161,6 +14319,20 @@ private:
             if (apoStatusLabel.getText() != apoText)
                 apoStatusLabel.setText (apoText, juce::dontSendNotification);
         }
+        {   // 配信バス→OBS直結の状態表示(v0.63)
+            const char* obsTexts[] = {
+                "OBS送信: OFF",
+                "OBS送信: 準備中",
+                "OBS送信: 送信中（OBS側ソースのメーターで受信確認）",
+                "OBS送信: 音声待ち（止まるとOBSは無音）",
+                "OBS送信: 別送信側が送信中のため待機",
+                "OBS送信: エラー（状態を確認してください）",
+                "OBS送信: Windows以外では使えません" };
+            const int obsSt = juce::jlimit (0, 6, obsStreamSender.getStatus());
+            const auto obsText = juce::String::fromUTF8 (obsTexts[obsSt]);
+            if (obsStatusLabel.getText() != obsText)
+                obsStatusLabel.setText (obsText, juce::dontSendNotification);
+        }
         servicePlayerKeys(); // スペース/矢印(v0.41)
         // マウスを離したのにmouseUpが届かなかった場合(Alt+Tab等)の
         // アンラッチ残り防止(v0.38.1)。PAD窓経由の押下も拾う。
@@ -14772,7 +14944,25 @@ private:
     juce::ToggleButton apoVcToggle {
         juce::String::fromUTF8 ("VCバスをAPOへ送る（Discord／ゲームVC）") };
     juce::Label apoStatusLabel;
-    ApoVcSender apoVcSender;
+    SharedBusSender apoVcSender { SharedBusSender::Config {
+        0x4C504153u, // 'LPAS' (ApoShared.hと同一)
+        L"Global\\LatencyProbeApoProbeSharedV1",
+        L"Local\\LatencyProbeApoProbeSenderV1", true } };
+    // 配信バス→OBS直結(v0.63): 既定OFF、設定「出力分け」タブ
+    juce::ToggleButton obsStreamToggle {
+        juce::String::fromUTF8 ("配信バスをOBSへ送る") };
+    juce::Label obsStatusLabel;
+    SharedBusSender obsStreamSender { SharedBusSender::Config {
+        obsShared::kMagic, obsShared::kMappingName, obsShared::kMutexName,
+        false } };
+    juce::Label obsInstallTitleLabel;
+    juce::Label obsInstallStatusLabel, obsInstallNoteLabel;
+    juce::TextButton obsInstallButton {
+        juce::String::fromUTF8 ("OBSプラグインを導入") };
+    juce::TextButton obsRemoveButton {
+        juce::String::fromUTF8 ("取り外す") };
+    juce::TextButton obsInstallRefreshButton {
+        juce::String::fromUTF8 ("状態を再確認") };
     // APO自動導入(v0.62): 設定「出力分け」タブ下部
     juce::Label apoInstallTitleLabel, apoMicLabel;
     juce::Label apoInstallStatusLabel, apoInstallNoteLabel;

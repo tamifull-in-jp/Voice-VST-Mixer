@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LatencyProbe VERSION 0.62.2)
+project(LatencyProbe VERSION 0.63.0)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -94,12 +94,61 @@ if(WIN32)
   # 毎回クリーンビルドなので問題にならない)。
   # code_page指定は、ビルドパスに日本語が含まれてもrc.exeが
   # UTF-8として読めるようにするため(ローカルビルド対策)。
+  # OBS直結プラグイン(v0.63): 公式ヘッダ(obs-studio 30.2.3)を
+  # FetchContentで取得し、Source/Obs/ObsPlugin.cppをDLLビルドして
+  # APO DLLと同じくexeへRCDATA(102)埋め込みする。導入時は
+  # ObsInstaller.hが %APPDATA%\obs-studio\plugins へ展開する
+  # (管理者権限不要)。リンク先obs.dllのインポートライブラリは
+  # 配布物に無いため、使う2関数(obs_register_sourceマクロの実体obs_register_source_s含む)の.defからlib.exeで生成する。
+  FetchContent_Declare(ObsStudio
+    GIT_REPOSITORY https://github.com/obsproject/obs-studio.git
+    GIT_TAG 30.2.3
+    GIT_SHALLOW TRUE
+    SOURCE_SUBDIR do-not-add)
+  FetchContent_MakeAvailable(ObsStudio)
+  add_library(LatencyProbeObs SHARED Source/Obs/ObsPlugin.cpp)
+  set(OBS_DLL_DIR "${CMAKE_CURRENT_BINARY_DIR}/ObsDllBin")
+  set_target_properties(LatencyProbeObs PROPERTIES
+    OUTPUT_NAME latencyprobe-obs
+    PREFIX ""
+    RUNTIME_OUTPUT_DIRECTORY "${OBS_DLL_DIR}"
+    ARCHIVE_OUTPUT_DIRECTORY "${OBS_DLL_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY "${OBS_DLL_DIR}"
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  foreach(_obs_config IN LISTS CMAKE_CONFIGURATION_TYPES)
+    string(TOUPPER "${_obs_config}" _obs_config_upper)
+    set_target_properties(LatencyProbeObs PROPERTIES
+      "RUNTIME_OUTPUT_DIRECTORY_${_obs_config_upper}" "${OBS_DLL_DIR}"
+      "ARCHIVE_OUTPUT_DIRECTORY_${_obs_config_upper}" "${OBS_DLL_DIR}"
+      "LIBRARY_OUTPUT_DIRECTORY_${_obs_config_upper}" "${OBS_DLL_DIR}")
+  endforeach()
+  target_include_directories(LatencyProbeObs PRIVATE
+    "${obsstudio_SOURCE_DIR}/libobs")
+  target_compile_definitions(LatencyProbeObs PRIVATE NOMINMAX UNICODE _UNICODE)
+  if(MSVC)
+    target_compile_options(LatencyProbeObs PRIVATE /utf-8)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/obs_import.def"
+      "LIBRARY obs\nEXPORTS\n    obs_register_source_s\n    obs_source_output_audio\n")
+    add_custom_command(
+      OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/obs_import.lib"
+      COMMAND "${CMAKE_AR}" /nologo
+        "/def:${CMAKE_CURRENT_BINARY_DIR}/obs_import.def"
+        "/out:${CMAKE_CURRENT_BINARY_DIR}/obs_import.lib"
+        /machine:x64
+      DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/obs_import.def"
+      COMMENT "Generating obs.dll import library")
+    add_custom_target(ObsImportLib
+      DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/obs_import.lib")
+    add_dependencies(LatencyProbeObs ObsImportLib)
+    target_link_libraries(LatencyProbeObs PRIVATE
+      "${CMAKE_CURRENT_BINARY_DIR}/obs_import.lib")
+  endif()
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc"
-    "#pragma code_page(65001)\n101 RCDATA \"${APO_DLL_DIR}/ApoProbe.dll\"\n")
+    "#pragma code_page(65001)\n101 RCDATA \"${APO_DLL_DIR}/ApoProbe.dll\"\n102 RCDATA \"${OBS_DLL_DIR}/latencyprobe-obs.dll\"\n")
   set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc"
-    PROPERTIES OBJECT_DEPENDS "${APO_DLL_DIR}/ApoProbe.dll")
+    PROPERTIES OBJECT_DEPENDS "${APO_DLL_DIR}/ApoProbe.dll;${OBS_DLL_DIR}/latencyprobe-obs.dll")
   target_sources(LatencyProbe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc")
-  add_dependencies(LatencyProbe ApoProbeDll)
+  add_dependencies(LatencyProbe ApoProbeDll LatencyProbeObs)
 endif()
 target_link_libraries(LatencyProbe PRIVATE
   juce::juce_audio_utils
