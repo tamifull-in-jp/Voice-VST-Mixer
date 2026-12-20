@@ -20,7 +20,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.2";
+static constexpr const char* kAppVersion = "0.64.3";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -4096,6 +4096,41 @@ public:
             busGuideLabel.setJustificationType (juce::Justification::topLeft);
             busGuideLabel.setColour (juce::Label::textColourId, ui::accent);
         }
+        // 最初の設定(v0.64.3 たみ指定): 入力と出力を別々のドロップダウンで
+        // 選べるようにする。種類(ASIO/Windows Audio等)も入力側・出力側で
+        // 別々に選べる。実際の配線はapplyInitialDevicePair()が、同一機器/
+        // 同種で分離可能な場合はメイン入出力へ、ASIO同士の別機器や種類が
+        // 違う場合は出力側をメインにして入力側を別デバイス入力(ch1)へ寄せる。
+        initialDeviceTitleLabel.setText (juce::String::fromUTF8 (
+            "入力・出力を別々に選ぶ（最初の設定）"), juce::dontSendNotification);
+        initialDeviceTitleLabel.setFont (ui::fontHeading());
+        initialInputLabel.setText (juce::String::fromUTF8 ("入力（声マイク ch1）"),
+                                   juce::dontSendNotification);
+        initialOutputLabel.setText (juce::String::fromUTF8 ("出力（耳へ聞く音）"),
+                                    juce::dontSendNotification);
+        for (auto* label : { &initialInputLabel, &initialOutputLabel })
+        {
+            label->setFont (ui::fontBodyBold());
+            label->setJustificationType (juce::Justification::centredLeft);
+        }
+        for (auto* box : { &initialInputTypeBox, &initialInputDeviceBox,
+                           &initialOutputTypeBox, &initialOutputDeviceBox })
+            box->setComponentID ("device");
+        initialInputTypeBox.setTooltip (juce::String::fromUTF8 (
+            "入力側の種類です。ASIOとWindows Audioを別々に選べます。"));
+        initialOutputTypeBox.setTooltip (juce::String::fromUTF8 (
+            "出力側の種類です。ASIOとWindows Audioを別々に選べます。"));
+        initialInputDeviceBox.setTooltip (juce::String::fromUTF8 (
+            "声マイク(ch1)へ入れる入力デバイスです。選ぶとすぐ切り替わります。"));
+        initialOutputDeviceBox.setTooltip (juce::String::fromUTF8 (
+            "耳へ聞く音を出す出力デバイスです。選ぶとすぐ切り替わります。"));
+        initialInputTypeBox.onChange = [this] { onInitialDeviceTypeChanged (true); };
+        initialOutputTypeBox.onChange = [this] { onInitialDeviceTypeChanged (false); };
+        initialInputDeviceBox.onChange = [this] { onInitialDeviceChanged (true); };
+        initialOutputDeviceBox.onChange = [this] { onInitialDeviceChanged (false); };
+        initialDeviceStatusLabel.setFont (ui::fontSmall());
+        initialDeviceStatusLabel.setJustificationType (juce::Justification::topLeft);
+        initialDeviceStatusLabel.setColour (juce::Label::textColourId, ui::accent);
         asioFastButton.onClick = [this] { applyAsioFastest(); };
         feedTargetLabel.setText (juce::String::fromUTF8 ("別デバイス溜まり"),
                                  juce::dontSendNotification);
@@ -4424,7 +4459,8 @@ public:
             };
             addAndMakeVisible (ch.deviceBox);
             ch.deviceRefreshButton.setTooltip (juce::String::fromUTF8 ("デバイス一覧を更新"));
-            ch.deviceRefreshButton.onClick = [this] { populateInputDevices (true); };
+            ch.deviceRefreshButton.onClick = [this]
+            { populateInputDevices (true); populateInitialDeviceBoxes(); };
             addAndMakeVisible (ch.deviceRefreshButton);
             ch.gearButton.setComponentID ("stripIcon");
             ch.gearButton.setTooltip (juce::String::fromUTF8 ("設定（入力・耳/送り・同期）"));
@@ -5119,8 +5155,11 @@ public:
         // ・別入力がメインと重なったらメイン入力へ寄る（populateの同一判定）
         // ・未発見だった選んだデバイスが現れたら自動で開く
         // 復元中はapplyStateXml側で列挙・適用するのでここでは触らない。
-        if (loadingState || populatingDevices || applyingAsioFast) return;
-        if (deviceManager.getCurrentAudioDevice() == nullptr) return;
+        if (loadingState || populatingDevices || applyingAsioFast
+            || applyingInitialDevices) return;
+        if (deviceManager.getCurrentAudioDevice() == nullptr)
+        { populateInitialDeviceBoxes(); return; }
+        // preservedMain*は非同期通知で消さない。明示的なデバイス適用で消す。
         populatingDevices = true;
         populateInputDevices (true);
         populatingDevices = false;
@@ -5143,6 +5182,7 @@ public:
                     && ! outputBuses[(size_t) b].onMain.load()
                     && feedForBus[b].load() < 0)
                     applyOutputBus (b);
+        populateInitialDeviceBoxes(); // メイン変更へ追随(v0.64.3)
     }
 
 
@@ -5287,6 +5327,473 @@ public:
             if (other != b && outputBuses[(size_t) other].mode.load() == 2
                 && feedForBus[other].load() < 0)
                 applyOutputBus (other); // 共用先が閉じたら自分の分を開き直す
+    }
+
+    // ===== 最初の設定: 入力・出力別々ドロップダウン(v0.64.3) =====
+    // 入力側は声マイクch1、出力側は耳へ聞く音。種類も別々に選べる。
+    // ASIOは1つのメイン入出力で別ドライバを同時に開けないため、別機器/
+    // 別種類の組み合わせでは出力側をメインにし、入力側は既存の別デバイス
+    // 入力経路(ch1)で受ける。Windows Audio等の分離可能な同種ではメインの
+    // 入力名/出力名を別々に設定するので、余分な溜まりは入らない。
+    juce::String initialInputDesiredType() const
+    {
+        if (pendingInitialInputType.isNotEmpty()) return pendingInitialInputType;
+        const auto& ch = channels[0];
+        if (ch.desiredName.isNotEmpty()
+            && ch.desiredType != appAudioTypeName()
+            && ch.desiredType != fileAudioTypeName())
+            return ch.desiredType;
+        if (pendingInitialInputType.isNotEmpty()) return pendingInitialInputType;
+        return deviceManager.getCurrentAudioDeviceType();
+    }
+    juce::String initialInputDesiredName() const
+    {
+        if (pendingInitialInputType.isNotEmpty()) return pendingInitialInputName;
+        const auto& ch = channels[0];
+        if (ch.desiredName.isNotEmpty()
+            && ch.desiredType != appAudioTypeName()
+            && ch.desiredType != fileAudioTypeName())
+            return ch.desiredName;
+        const auto setup = deviceManager.getAudioDeviceSetup();
+        if (setup.inputDeviceName.isNotEmpty()) return setup.inputDeviceName;
+        if (auto* main = deviceManager.getCurrentAudioDevice()) return main->getName();
+        return pendingInitialInputName;
+    }
+    juce::String initialOutputDesiredType() const
+    {
+        if (pendingInitialOutputType.isNotEmpty()) return pendingInitialOutputType;
+        const auto& bus = outputBuses[0];
+        if (bus.mode.load() == 2 && bus.desiredName.isNotEmpty())
+            return bus.desiredType;
+        if (pendingInitialOutputType.isNotEmpty()) return pendingInitialOutputType;
+        return deviceManager.getCurrentAudioDeviceType();
+    }
+    juce::String initialOutputDesiredName() const
+    {
+        if (pendingInitialOutputType.isNotEmpty()) return pendingInitialOutputName;
+        const auto& bus = outputBuses[0];
+        if (bus.mode.load() == 2 && bus.desiredName.isNotEmpty())
+            return bus.desiredName;
+        const auto setup = deviceManager.getAudioDeviceSetup();
+        if (setup.outputDeviceName.isNotEmpty()) return setup.outputDeviceName;
+        if (auto* main = deviceManager.getCurrentAudioDevice()) return main->getName();
+        return pendingInitialOutputName;
+    }
+    void fillInitialDeviceBox (bool inputSide, const juce::String& typeName,
+                               const juce::String& selectedName)
+    {
+        auto& box = inputSide ? initialInputDeviceBox : initialOutputDeviceBox;
+        auto& choices = inputSide ? initialInputChoices : initialOutputChoices;
+        choices.clear();
+        box.clear (juce::dontSendNotification);
+        const bool pendingTypeOnly = inputSide
+            ? (pendingInitialInputType.isNotEmpty() && pendingInitialInputName.isEmpty())
+            : (pendingInitialOutputType.isNotEmpty() && pendingInitialOutputName.isEmpty());
+        box.addItem (pendingTypeOnly
+                         ? juce::String::fromUTF8 ("デバイスを選んでください")
+                         : juce::String::fromUTF8 (inputSide ? "メインと同じ入力"
+                                                             : "メインと同じ出力"), 1);
+        int selectedId = 1;
+        for (auto* type : deviceManager.getAvailableDeviceTypes())
+        {
+            if (type->getTypeName() != typeName) continue;
+            for (auto& name : type->getDeviceNames (inputSide))
+            {
+                choices.push_back ({ typeName, name, {}, 0 });
+                box.addItem (name, (int) choices.size() + 1);
+                if (name == selectedName)
+                    selectedId = (int) choices.size() + 1;
+            }
+        }
+        if (selectedName.isNotEmpty() && selectedId == 1)
+        {
+            // 未発見でも意図を消さず表示する。選ぶまでは今の配線を変えない。
+            choices.push_back ({ typeName, selectedName, {}, 0 });
+            box.addItem (selectedName + juce::String::fromUTF8 ("（未発見）"),
+                         (int) choices.size() + 1);
+            selectedId = (int) choices.size() + 1;
+        }
+        box.setSelectedId (selectedId, juce::dontSendNotification);
+    }
+    void populateInitialDeviceBoxes (bool clearStatus = false)
+    {
+        if (clearStatus
+            && ! initialDeviceStatusOverride.startsWith (juce::String::fromUTF8 ("⚠")))
+            initialDeviceStatusOverride.clear();
+        if (refreshingInitialDeviceBoxes) return;
+        refreshingInitialDeviceBoxes = true;
+        juce::StringArray typeNames;
+        for (auto* type : deviceManager.getAvailableDeviceTypes())
+        {
+            type->scanForDevices();
+            typeNames.add (type->getTypeName());
+        }
+        auto fillTypes = [&typeNames] (juce::ComboBox& box, juce::String desired)
+        {
+            auto shown = typeNames;
+            if (desired.isNotEmpty() && ! shown.contains (desired))
+                shown.add (desired);
+            box.clear (juce::dontSendNotification);
+            for (int i = 0; i < shown.size(); ++i)
+                box.addItem (shown[i], i + 1);
+            const int idx = shown.indexOf (desired);
+            if (idx >= 0) box.setSelectedId (idx + 1, juce::dontSendNotification);
+            else if (! shown.isEmpty()) box.setSelectedId (1, juce::dontSendNotification);
+        };
+        const auto inType = initialInputDesiredType();
+        const auto outType = initialOutputDesiredType();
+        fillTypes (initialInputTypeBox, inType);
+        fillTypes (initialOutputTypeBox, outType);
+        fillInitialDeviceBox (true, inType, initialInputDesiredName());
+        fillInitialDeviceBox (false, outType, initialOutputDesiredName());
+        juce::String note = juce::String::fromUTF8 (
+            "入力と出力は別々に選べます（ASIO／Windows Audioも別々で可）。");
+        if (channels[0].desiredType == appAudioTypeName()
+            || channels[0].desiredType == fileAudioTypeName())
+            note += juce::String::fromUTF8 (
+                " 現在ch1はアプリ音声/音声ファイル入力です。ここで選ぶと置き換わります。");
+        if (outputBuses[0].mode.load() == 0)
+            note += juce::String::fromUTF8 (
+                " 現在耳バスは未割当です。出力デバイスを選ぶと耳へ出ます。");
+        initialDeviceStatusLabel.setText (
+            initialDeviceStatusOverride.isNotEmpty() ? initialDeviceStatusOverride : note,
+            juce::dontSendNotification);
+        refreshingInitialDeviceBoxes = false;
+    }
+    void onInitialDeviceTypeChanged (bool inputSide)
+    {
+        if (refreshingInitialDeviceBoxes || applyingInitialDevices) return;
+        const auto typeName =
+            (inputSide ? initialInputTypeBox : initialOutputTypeBox).getText();
+        if (inputSide)
+        { pendingInitialInputType = typeName; pendingInitialInputName.clear(); }
+        else
+        { pendingInitialOutputType = typeName; pendingInitialOutputName.clear(); }
+        initialDeviceStatusOverride = juce::String::fromUTF8 (
+            "種類を変えました。デバイスを選ぶと切り替わります（選ぶまでは今のまま）。");
+        populateInitialDeviceBoxes();
+    }
+    void onInitialDeviceChanged (bool inputSide)
+    {
+        if (refreshingInitialDeviceBoxes || applyingInitialDevices) return;
+        const auto& box = inputSide ? initialInputDeviceBox : initialOutputDeviceBox;
+        const auto& choices = inputSide ? initialInputChoices : initialOutputChoices;
+        const int idx = box.getSelectedId() - 2;
+        InputChoice chosen;
+        if (idx < 0 || idx >= (int) choices.size())
+        {
+            const bool pendingTypeOnly = inputSide
+                ? (pendingInitialInputType.isNotEmpty() && pendingInitialInputName.isEmpty())
+                : (pendingInitialOutputType.isNotEmpty() && pendingInitialOutputName.isEmpty());
+            if (pendingTypeOnly)
+            {
+                if (inputSide)
+                { pendingInitialInputType.clear(); pendingInitialInputName.clear(); }
+                else
+                { pendingInitialOutputType.clear(); pendingInitialOutputName.clear(); }
+                initialDeviceStatusOverride.clear();
+                populateInitialDeviceBoxes();
+                return;
+            }
+            // 「メインと同じ入力/出力」を明示選択として適用する
+            const auto setup = deviceManager.getAudioDeviceSetup();
+            chosen = { deviceManager.getCurrentAudioDeviceType(),
+                       inputSide ? setup.inputDeviceName : setup.outputDeviceName, {}, 0 };
+            if (chosen.name.isEmpty())
+                if (auto* main = deviceManager.getCurrentAudioDevice())
+                    chosen.name = main->getName();
+            if (chosen.name.isEmpty()) { populateInitialDeviceBoxes(); return; }
+        }
+        else
+            chosen = choices[(size_t) idx];
+        bool listed = false;
+        for (auto* type : deviceManager.getAvailableDeviceTypes())
+            if (type->getTypeName() == chosen.type)
+            {
+                type->scanForDevices();
+                listed = type->getDeviceNames (inputSide).contains (chosen.name);
+            }
+        if (! listed)
+        {
+            initialDeviceStatusOverride = juce::String::fromUTF8 (
+                "⚠ 選んだデバイスが見つかりません: ") + chosen.name
+                + juce::String::fromUTF8 ("（今の配線は変えていません。接続してから選び直してください）");
+            populateInitialDeviceBoxes();
+            return;
+        }
+        InputChoice inChoice { initialInputDesiredType(), initialInputDesiredName(), {}, 0 };
+        InputChoice outChoice { initialOutputDesiredType(), initialOutputDesiredName(), {}, 0 };
+        if (inputSide) inChoice = chosen; else outChoice = chosen;
+        if (inChoice.name.isEmpty() || outChoice.name.isEmpty())
+        {
+            // メイン未選択の初回など。選んだ側を保持し、もう片方を待つ。
+            if (inputSide)
+            { pendingInitialInputType = chosen.type; pendingInitialInputName = chosen.name; }
+            else
+            { pendingInitialOutputType = chosen.type; pendingInitialOutputName = chosen.name; }
+            initialDeviceStatusOverride = juce::String::fromUTF8 ("もう片方（")
+                + juce::String::fromUTF8 (inputSide ? "出力" : "入力")
+                + juce::String::fromUTF8 ("デバイス）も選んでください。選んだ側は保持しています。");
+            populateInitialDeviceBoxes();
+            return;
+        }
+        const bool preserveInputSpecial = ! inputSide
+            && pendingInitialInputName.isEmpty()
+            && (channels[0].desiredType == appAudioTypeName()
+                || channels[0].desiredType == fileAudioTypeName());
+        const bool preserveEarUnassigned = inputSide
+            && pendingInitialOutputName.isEmpty()
+            && outputBuses[0].mode.load() == 0;
+        const bool preserveEarSeparate = inputSide
+            && outputBuses[0].mode.load() == 2;
+        applyInitialDevicePair (inChoice, outChoice, preserveInputSpecial,
+                                preserveEarUnassigned, preserveEarSeparate);
+    }
+    void applyInitialDevicePair (const InputChoice& inChoice,
+                                 const InputChoice& outChoice,
+                                 bool preserveInputSpecial,
+                                 bool preserveEarUnassigned,
+                                 bool preserveEarSeparate)
+    {
+        const auto savedInputType = channels[0].desiredType;
+        const auto savedInputName = channels[0].desiredName;
+        const int savedEarMode = outputBuses[0].mode.load();
+        const auto savedEarType = outputBuses[0].desiredType;
+        const auto savedEarName = outputBuses[0].desiredName;
+        bool closedBus[3] = {};
+        applyingInitialDevices = true;
+        const auto oldType = deviceManager.getCurrentAudioDeviceType();
+        const auto oldSetup = deviceManager.getAudioDeviceSetup();
+        juce::AudioIODeviceType* inTypeObj = nullptr;
+        juce::AudioIODeviceType* outTypeObj = nullptr;
+        for (auto* type : deviceManager.getAvailableDeviceTypes())
+        {
+            if (type->getTypeName() == inChoice.type) inTypeObj = type;
+            if (type->getTypeName() == outChoice.type) outTypeObj = type;
+        }
+        const bool sameDevice = inChoice.type == outChoice.type
+                             && inChoice.name == outChoice.name;
+        const bool sameTypeSeparate = inChoice.type == outChoice.type
+            && inTypeObj != nullptr && inTypeObj->hasSeparateInputsAndOutputs();
+        // メインへ移す機器を別デバイス入力/出力バスが掴んでいるとASIO等で
+        // 二重オープン失敗になるため、先に閉じる(成功後に全て開き直す)。
+        for (int c = 0; c < maxChannels; ++c)
+            if (externalDevices[(size_t) c] != nullptr
+                && ((channels[(size_t) c].desiredType == inChoice.type
+                     && channels[(size_t) c].desiredName == inChoice.name)
+                    || (channels[(size_t) c].desiredType == outChoice.type
+                        && channels[(size_t) c].desiredName == outChoice.name)))
+                closeExternalInput (c);
+        for (int b = 0; b < 3; ++b)
+            if (outputBuses[(size_t) b].device != nullptr
+                && ((outputBuses[(size_t) b].desiredType == inChoice.type
+                     && outputBuses[(size_t) b].desiredName == inChoice.name)
+                    || (outputBuses[(size_t) b].desiredType == outChoice.type
+                        && outputBuses[(size_t) b].desiredName == outChoice.name)))
+            { closeOutputBus (b); closedBus[b] = true; }
+        juce::String error;
+        if (sameDevice || sameTypeSeparate)
+        {
+            const bool alreadyExact = oldType == inChoice.type
+                && oldSetup.inputDeviceName == inChoice.name
+                && oldSetup.outputDeviceName == outChoice.name
+                && deviceManager.getCurrentAudioDevice() != nullptr;
+            if (! alreadyExact)
+            {
+                if (oldType != inChoice.type)
+                    deviceManager.setCurrentAudioDeviceType (inChoice.type, true);
+                auto setup = deviceManager.getAudioDeviceSetup();
+                setup.inputDeviceName = inChoice.name;
+                setup.outputDeviceName = outChoice.name;
+                setup.useDefaultInputChannels = true;
+                setup.useDefaultOutputChannels = true;
+                setup.sampleRate = oldSetup.sampleRate; // 48kHz等はできるだけ維持
+                setup.bufferSize = oldSetup.bufferSize;
+                error = deviceManager.setAudioDeviceSetup (setup, true);
+            }
+            if (error.isEmpty())
+            {
+                channels[0].desiredType = inChoice.type;
+                channels[0].desiredName.clear(); // メイン入力を使う
+                outputBuses[0].mode.store (1);    // 耳=メイン出力
+                outputBuses[0].desiredType.clear();
+                outputBuses[0].desiredName.clear();
+            }
+        }
+        else
+        {
+            // 別機器/別種類: 通常は出力側をメインにし入力はch1別デバイス。
+            // 耳バス別割当を保持する時だけ入力側をメインにし、耳は別割当のまま。
+            const auto& mainChoice = preserveEarSeparate ? inChoice : outChoice;
+            auto* mainTypeObj = preserveEarSeparate ? inTypeObj : outTypeObj;
+            const bool alreadyExact = oldType == mainChoice.type
+                && (preserveEarSeparate ? oldSetup.inputDeviceName == mainChoice.name
+                                        : oldSetup.outputDeviceName == mainChoice.name)
+                && deviceManager.getCurrentAudioDevice() != nullptr;
+            if (! alreadyExact)
+            {
+                if (oldType != mainChoice.type)
+                    deviceManager.setCurrentAudioDeviceType (mainChoice.type, true);
+                auto setup = deviceManager.getAudioDeviceSetup();
+                if (mainTypeObj != nullptr && mainTypeObj->hasSeparateInputsAndOutputs())
+                {
+                    setup.inputDeviceName = juce::String();
+                    setup.outputDeviceName = juce::String();
+                    for (auto& name : mainTypeObj->getDeviceNames (true))
+                        if (name == mainChoice.name) setup.inputDeviceName = name;
+                    for (auto& name : mainTypeObj->getDeviceNames (false))
+                        if (name == mainChoice.name) setup.outputDeviceName = name;
+                    if (preserveEarSeparate) setup.inputDeviceName = mainChoice.name;
+                    else setup.outputDeviceName = mainChoice.name;
+                }
+                else
+                {
+                    setup.inputDeviceName = mainChoice.name; // ASIO等は入出力同名必須
+                    setup.outputDeviceName = mainChoice.name;
+                }
+                setup.useDefaultInputChannels = true;
+                setup.useDefaultOutputChannels = true;
+                setup.sampleRate = oldSetup.sampleRate;
+                setup.bufferSize = oldSetup.bufferSize;
+                error = deviceManager.setAudioDeviceSetup (setup, true);
+            }
+            if (error.isEmpty())
+            {
+                channels[0].desiredType = inChoice.type;
+                channels[0].desiredName = preserveEarSeparate ? juce::String()
+                                                              : inChoice.name;
+                if (preserveEarSeparate)
+                {
+                    outputBuses[0].mode.store (2);
+                    outputBuses[0].desiredType = outChoice.type;
+                    outputBuses[0].desiredName = outChoice.name;
+                }
+                else
+                {
+                    outputBuses[0].mode.store (1);
+                    outputBuses[0].desiredType.clear();
+                    outputBuses[0].desiredName.clear();
+                }
+            }
+        }
+        if (error.isEmpty())
+        {
+            auto* now = deviceManager.getCurrentAudioDevice();
+            if (now == nullptr)
+                error = juce::String::fromUTF8 ("メイン デバイスが開いていません");
+            else if (! preserveEarUnassigned && ! preserveEarSeparate
+                     && now->getActiveOutputChannels().countNumberOfSetBits() == 0)
+                error = juce::String::fromUTF8 ("出力チャンネルがありません: ") + outChoice.name;
+            else if ((sameDevice || sameTypeSeparate || preserveEarSeparate)
+                     && ! preserveInputSpecial
+                     && now->getActiveInputChannels().countNumberOfSetBits() == 0)
+                error = juce::String::fromUTF8 ("入力チャンネルがありません: ") + inChoice.name;
+            if (error.isNotEmpty())
+            {
+                // 意図を成功扱いにしない。ch1/耳バスの書き換えも戻す。
+                channels[0].desiredType = savedInputType;
+                channels[0].desiredName = savedInputName;
+                outputBuses[0].mode.store (savedEarMode);
+                outputBuses[0].desiredType = savedEarType;
+                outputBuses[0].desiredName = savedEarName;
+            }
+        }
+        if (error.isEmpty())
+        {
+            if (preserveInputSpecial)
+            {
+                channels[0].desiredType = savedInputType;
+                channels[0].desiredName = savedInputName;
+            }
+            if (preserveEarUnassigned)
+            {
+                outputBuses[0].mode.store (0);
+                outputBuses[0].desiredType.clear();
+                outputBuses[0].desiredName.clear();
+            }
+            pendingInitialInputType.clear(); pendingInitialInputName.clear();
+            pendingInitialOutputType.clear(); pendingInitialOutputName.clear();
+            preservedMainDeviceType.clear();
+            preservedMainInputName.clear();
+            preservedMainOutputName.clear();
+        }
+        else
+        {
+            juce::String rollbackError;
+            if (deviceManager.getCurrentAudioDeviceType() != oldType
+                && oldType.isNotEmpty())
+                deviceManager.setCurrentAudioDeviceType (oldType, true);
+            if (oldSetup.outputDeviceName.isNotEmpty()
+                || oldSetup.inputDeviceName.isNotEmpty())
+                rollbackError = deviceManager.setAudioDeviceSetup (oldSetup, true);
+            if (rollbackError.isNotEmpty())
+                error += juce::String::fromUTF8 ("／旧デバイスへも戻せませんでした: ")
+                       + rollbackError;
+            // 閉じた別入力/バスを開き直す
+            populateInputDevices (true);
+            populateOutputDevices();
+            for (int b = 0; b < 3; ++b)
+                if (b == 0 || closedBus[b]) applyOutputBus (b);
+            for (int b = 0; b < 3; ++b)
+                if (outputBuses[(size_t) b].mode.load() == 2
+                    && ! outputBuses[(size_t) b].onMain.load()
+                    && feedForBus[b].load() < 0)
+                    applyOutputBus (b); // 共用側救済
+        }
+        applyingInitialDevices = false;
+        if (error.isNotEmpty())
+        {
+            pendingInitialInputType.clear(); pendingInitialInputName.clear();
+            pendingInitialOutputType.clear(); pendingInitialOutputName.clear();
+            initialDeviceStatusOverride = juce::String::fromUTF8 (
+                "⚠ デバイスを開けませんでした: ") + error
+                + juce::String::fromUTF8 ("（表示は今の配線に戻します）");
+            populateInitialDeviceBoxes();
+            soloStatusLabel.setText (initialDeviceStatusOverride,
+                                     juce::dontSendNotification);
+            return;
+        }
+        populateInputDevices (true);
+        populateOutputDevices();
+        for (int b = 0; b < 3; ++b)
+            if (b == 0 || closedBus[b]) applyOutputBus (b);
+        for (int b = 0; b < 3; ++b)
+            if (outputBuses[(size_t) b].mode.load() == 2
+                && ! outputBuses[(size_t) b].onMain.load()
+                && feedForBus[b].load() < 0)
+                applyOutputBus (b); // 共用側救済
+        const bool separateInput = ! (sameDevice || sameTypeSeparate)
+                                && ! preserveInputSpecial && ! preserveEarSeparate;
+        const bool separateInputOk = ! separateInput
+            || feedForChannel[0].load() >= 0;
+        if (! separateInputOk)
+        {
+            channels[0].muted.store (true); // 意図しないメイン入力へ落とさない
+            channels[0].muteButton.setToggleState (true, juce::dontSendNotification);
+        }
+        juce::String rateText;
+        if (auto* now = deviceManager.getCurrentAudioDevice())
+            rateText = " " + juce::String (now->getCurrentSampleRate(), 0)
+                     + "Hz buffer " + juce::String (now->getCurrentBufferSizeSamples());
+        initialDeviceStatusOverride =
+            (separateInputOk ? juce::String() : juce::String::fromUTF8 ("⚠ 入力を開けませんでした。ch1をミュートしました: "))
+            + juce::String::fromUTF8 ("入力: ")
+            + (preserveInputSpecial ? savedInputName + " [" + savedInputType + "]"
+                                    : inChoice.name + " [" + inChoice.type + "]")
+            + juce::String::fromUTF8 (" ／ 出力: ")
+            + outChoice.name + " [" + outChoice.type + "]" + rateText
+            + ((sameDevice || sameTypeSeparate)
+                   ? juce::String::fromUTF8 ("（メイン入出力）")
+                   : preserveEarSeparate
+                         ? juce::String::fromUTF8 ("（入力=メイン、耳は別デバイス出力のまま）")
+                         : juce::String::fromUTF8 ("（出力=メイン、入力=ch1別デバイス入力。溜まり分だけ遅延増）"))
+            + (preserveEarUnassigned
+                   ? juce::String::fromUTF8 ("。耳バスは未割当のままです")
+                   : juce::String())
+            + juce::String::fromUTF8 ("。「メインと同じ」の他ch／バスもメイン変更に追随します。");
+        populateInitialDeviceBoxes();
+        soloStatusLabel.setText (initialDeviceStatusOverride,
+                                 juce::dontSendNotification);
     }
     void applyOutputBus (int b)
     {
@@ -5800,8 +6307,10 @@ public:
                 text.setText (juce::String::fromUTF8 (
                     "TVVSM（Tami Voice VST Stream Mixer）\n同じ処理済みの声を、ゲームにも配信にも届けるミキサーです。\n\n"
                     "1) デバイスを選ぶ\n"
-                    "「設定」→「設定（デバイス・遅延・出力分け）」。最速はASIO同一デバイス（推奨ボタンあり）。\n"
-                    "ASIOでなくてもWindows Audioで使えます。\n\n"
+                    "「設定」→「設定（デバイス・遅延・出力分け）」→「デバイス」タブ。\n"
+                    "一番上の「入力・出力を別々に選ぶ」で、入力デバイスと出力デバイスを"
+                    "別々のドロップダウンで選べます（種類もASIO／Windows Audioを別々に可）。\n"
+                    "最速はASIO同一デバイス（推奨ボタンあり）。ASIOでなくてもWindows Audioで使えます。\n\n"
                     "2) 声を聞く\n"
                     "設定のトークバックで耳へ返ります。\n"
                     "DIRECTは耳だけ素の声、配信は処理済みのまま。\n\n"
@@ -6321,6 +6830,7 @@ public:
     void openMainSettings()
     {
         populateOutputDevices(); // 後から接続した出力デバイスも一覧に出す(v0.34)
+        populateInitialDeviceBoxes (true); // 入力/出力別々ドロップダウン(v0.64.3)
         refreshApoInstallUi();   // APO導入状態を取り直す(v0.62)
         refreshObsInstallUi();   // OBS導入状態も取り直す(v0.63)
         if (mainSettingsWindow != nullptr)
@@ -6346,7 +6856,26 @@ public:
                     auto area = getLocalBounds().reduced (16);
                     if (mode == 0) // デバイス
                     {
-                        owner.selector.setBounds (area.removeFromTop (430));
+                        // 入力/出力別々ドロップダウン(v0.64.3)を一番上へ
+                        owner.initialDeviceTitleLabel.setBounds (area.removeFromTop (34));
+                        {
+                            auto r = area.removeFromTop (48);
+                            owner.initialInputLabel.setBounds (r.removeFromLeft (190));
+                            owner.initialInputTypeBox.setBounds (
+                                r.removeFromLeft (260).reduced (0, 4));
+                            r.removeFromLeft (10);
+                            owner.initialInputDeviceBox.setBounds (r.reduced (0, 4));
+                        }
+                        {
+                            auto r = area.removeFromTop (48);
+                            owner.initialOutputLabel.setBounds (r.removeFromLeft (190));
+                            owner.initialOutputTypeBox.setBounds (
+                                r.removeFromLeft (260).reduced (0, 4));
+                            r.removeFromLeft (10);
+                            owner.initialOutputDeviceBox.setBounds (r.reduced (0, 4));
+                        }
+                        owner.initialDeviceStatusLabel.setBounds (area.removeFromTop (56));
+                        owner.selector.setBounds (area.removeFromTop (418));
                         owner.bufferAdviceLabel.setBounds (area.removeFromTop (56));
                         auto r = area.removeFromTop (52);
                         owner.minBufferButton.setBounds (r.removeFromLeft (240).reduced (0, 4));
@@ -6438,6 +6967,14 @@ public:
                 auto* latencyPage = new Page (o, 1, nullptr, nullptr);
                 auto* busPage = new Page (o, 2, nullptr, &busTitle);
                 auto* notePage = new Page (o, 3, &note, nullptr);
+                devicePage->addAndMakeVisible (owner.initialDeviceTitleLabel);
+                devicePage->addAndMakeVisible (owner.initialInputLabel);
+                devicePage->addAndMakeVisible (owner.initialInputTypeBox);
+                devicePage->addAndMakeVisible (owner.initialInputDeviceBox);
+                devicePage->addAndMakeVisible (owner.initialOutputLabel);
+                devicePage->addAndMakeVisible (owner.initialOutputTypeBox);
+                devicePage->addAndMakeVisible (owner.initialOutputDeviceBox);
+                devicePage->addAndMakeVisible (owner.initialDeviceStatusLabel);
                 devicePage->addAndMakeVisible (owner.selector);
                 devicePage->addAndMakeVisible (owner.bufferAdviceLabel);
                 devicePage->addAndMakeVisible (owner.minBufferButton);
@@ -6525,6 +7062,7 @@ public:
             {
                 setUsingNativeTitleBar (true);
                 setContentOwned (new Content (o), true);
+                setResizeLimits (760, 860, 10000, 10000);
                 centreWithSize (getWidth(), getHeight());
                 setVisible (true);
             }
@@ -6666,13 +7204,19 @@ public:
             populateInputDevices (true); // 閉じた別入力を開き直す
             return;
         }
+        preservedMainDeviceType.clear();
+        preservedMainInputName.clear();
+        preservedMainOutputName.clear();
         soloStatusLabel.setText (juce::String::fromUTF8 ("ASIO最速に切替: ")
             + now->getName() + " " + juce::String (now->getCurrentSampleRate(), 0)
             + "Hz buffer " + juce::String (now->getCurrentBufferSizeSamples())
-            + juce::String::fromUTF8 ("（出力先もこの機器です。バチバチしたらバッファを1段大きく）"),
+            + (outputBuses[0].mode.load() == 1
+                   ? juce::String::fromUTF8 ("（耳の出力先もこの機器です。バチバチしたらバッファを1段大きく）")
+                   : juce::String::fromUTF8 ("（耳バスは別割当/未割当のままです。バチバチしたらバッファを1段大きく）")),
             juce::dontSendNotification);
         // 同一デバイスになったchはメイン入力へ寄せ、溜まりを無くす
         populateInputDevices (true);
+        populateInitialDeviceBoxes();
     }
 
     // SOLO状態を表に明示する。現段階は物理出力1系統なので、
@@ -9457,11 +10001,17 @@ private:
         duck->setAttribute ("thresholdDb", (double) duckThresholdDb.load());
         auto* mainDev = root->createNewChildElement ("mainDevice");
         const auto setup = deviceManager.getAudioDeviceSetup();
-        mainDev->setAttribute ("type", deviceManager.getCurrentAudioDeviceType());
-        mainDev->setAttribute ("input", setup.inputDeviceName);
-        mainDev->setAttribute ("output", setup.outputDeviceName);
-        mainDev->setAttribute ("sampleRate", setup.sampleRate);
-        mainDev->setAttribute ("bufferSize", setup.bufferSize);
+        const bool usePreservedMain = preservedMainDeviceType.isNotEmpty();
+        mainDev->setAttribute ("type", usePreservedMain ? preservedMainDeviceType
+                                     : deviceManager.getCurrentAudioDeviceType());
+        mainDev->setAttribute ("input", usePreservedMain ? preservedMainInputName
+                                      : setup.inputDeviceName);
+        mainDev->setAttribute ("output", usePreservedMain ? preservedMainOutputName
+                                       : setup.outputDeviceName);
+        mainDev->setAttribute ("sampleRate", usePreservedMain
+                                     ? preservedMainSampleRate : setup.sampleRate);
+        mainDev->setAttribute ("bufferSize", usePreservedMain
+                                     ? preservedMainBufferSize : setup.bufferSize);
         for (int c = 0; c < channelCount(); ++c)
         {
             auto& ch = channels[(size_t) c];
@@ -9609,6 +10159,9 @@ private:
         if (loadingState) return -1; // 読込中の再入防止(v0.29.1)
         if (! root.hasTagName ("LatencyProbeState")) return -1; // 別形式XMLで全消去しない
         loadingState = true;
+        pendingInitialInputType.clear(); pendingInitialInputName.clear();
+        pendingInitialOutputType.clear(); pendingInitialOutputName.clear();
+        initialDeviceStatusOverride.clear();
         loadMuteGate.store (true); // 適用完了まで中間状態を音に出さない(v0.29.1)
         int failures = 0;
         preservedFailedFx.clear(); // 前の構成の保持分を持ち越さない
@@ -9818,13 +10371,28 @@ private:
             auto setup = deviceManager.getAudioDeviceSetup();
             const auto inName = mainDev->getStringAttribute ("input");
             const auto outName = mainDev->getStringAttribute ("output");
-            if (inName.isNotEmpty())  setup.inputDeviceName = inName;
-            if (outName.isNotEmpty()) setup.outputDeviceName = outName;
+            setup.inputDeviceName = inName;   // 空=入力なしも意図として戻す
+            setup.outputDeviceName = outName;
             const double sr = mainDev->getDoubleAttribute ("sampleRate", 0.0);
             const int buf = mainDev->getIntAttribute ("bufferSize", 0);
             if (sr > 0.0) setup.sampleRate = sr;
             if (buf > 0)  setup.bufferSize = buf;
-            deviceManager.setAudioDeviceSetup (setup, true);
+            const auto restoreError = deviceManager.setAudioDeviceSetup (setup, true);
+            if (restoreError.isNotEmpty() && type.isNotEmpty())
+            {
+                // 開けなかった組み合わせを自動保存で消さない(v0.64.3監査)
+                preservedMainDeviceType = type;
+                preservedMainInputName = inName;
+                preservedMainOutputName = outName;
+                preservedMainSampleRate = sr;
+                preservedMainBufferSize = buf;
+            }
+            else
+            {
+                preservedMainDeviceType.clear();
+                preservedMainInputName.clear();
+                preservedMainOutputName.clear();
+            }
         }
         // 既存チェーンとクイックボタンを入れ替える
         {
@@ -10071,6 +10639,11 @@ private:
         for (int c = 0; c < channelCount(); ++c) applyInputSelection (c);
         populateOutputDevices(); // 出力分けの割当を適用(v0.34)
         applyAllOutputBuses(); // 共用バスの取り残し防止(v0.36.1)
+        if (preservedMainDeviceType.isNotEmpty())
+            initialDeviceStatusOverride = juce::String::fromUTF8 (
+                "⚠ 保存したメイン デバイスを開けませんでした。接続すると次回起動で戻ります: ")
+                + preservedMainOutputName + " [" + preservedMainDeviceType + "]";
+        populateInitialDeviceBoxes(); // 復元した入出力へ追随(v0.64.3)
         updateSoloStatus();
         chainList.updateContent();
         refreshQuick();
@@ -15654,6 +16227,20 @@ private:
     int currentBlockSize = 0;
 
     juce::AudioDeviceSelectorComponent selector { deviceManager, 0, 2, 0, 2, false, false, false, false };
+    // 最初の設定(v0.64.3): 入力/出力別々ドロップダウン
+    juce::Label initialDeviceTitleLabel, initialInputLabel, initialOutputLabel;
+    juce::ComboBox initialInputTypeBox, initialInputDeviceBox;
+    juce::ComboBox initialOutputTypeBox, initialOutputDeviceBox;
+    juce::Label initialDeviceStatusLabel;
+    std::vector<InputChoice> initialInputChoices, initialOutputChoices;
+    juce::String pendingInitialInputType, pendingInitialInputName;
+    juce::String pendingInitialOutputType, pendingInitialOutputName;
+    juce::String initialDeviceStatusOverride;
+    juce::String preservedMainDeviceType, preservedMainInputName, preservedMainOutputName;
+    double preservedMainSampleRate = 0.0;
+    int preservedMainBufferSize = 0;
+    bool refreshingInitialDeviceBoxes = false;
+    bool applyingInitialDevices = false;
     juce::Slider gainSlider;
     juce::Label infoLabel;
     juce::TextButton scanButton { juce::String::fromUTF8 ("VST3をスキャン") };
