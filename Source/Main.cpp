@@ -20,7 +20,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.63.0";
+static constexpr const char* kAppVersion = "0.63.1";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -3991,7 +3991,8 @@ public:
         obsInstallStatusLabel.setFont (ui::fontSmall());
         obsInstallStatusLabel.setJustificationType (juce::Justification::topLeft);
         obsInstallButton.setTooltip (juce::String::fromUTF8 (
-            "OBSのユーザープラグインフォルダへプラグインを入れます（管理者確認なし）。"
+            "OBSが読むプラグインフォルダ（ProgramData配下）へプラグインを入れます。"
+            "書けない環境では管理者確認が出ます。"
             "導入後はOBSを再起動し、ソース追加から「LatencyProbe 配信バス」を選んでください。"));
         obsInstallButton.onClick = [this] { doObsInstall(); };
         obsRemoveButton.setTooltip (juce::String::fromUTF8 (
@@ -5905,8 +5906,9 @@ public:
     // ===== APO自動導入(v0.62) =====
     // 状態表示とボタンの有効/無効を導入記録に合わせる。導入/復元は
     // 管理者確認と待ちがあるため別スレッドで実行し、結果だけ戻す。
-    // OBSプラグイン導入(v0.63): 管理者確認なしで即実行し、結果を
-    // 状態表示へ出す。反映はOBS再起動後。
+    // OBSプラグイン導入(v0.63、配置先修正v0.63.1): ProgramData配下へ
+    // 入れる。書けない環境では管理者確認で昇格するため、待ちでUIを
+    // 固めないよう別スレッドで実行する。反映はOBS再起動後。
     void refreshObsInstallUi()
     {
         const auto st = obsInstall::queryState();
@@ -5930,35 +5932,50 @@ public:
         }
         else
             status = juce::String::fromUTF8 (
-                "状態: 未導入。「OBSプラグインを導入」を押してください（管理者確認なし）。\n")
+                "状態: 未導入。「OBSプラグインを導入」を押してください。\n")
                 + juce::String::fromUTF8 (st.path.c_str());
         obsInstallStatusLabel.setText (status, juce::dontSendNotification);
         obsInstallStatusLabel.setColour (juce::Label::textColourId, colour);
-        obsInstallButton.setEnabled (st.supported);
-        obsRemoveButton.setEnabled (st.supported && st.installed);
-        obsInstallRefreshButton.setEnabled (true);
+        obsInstallButton.setEnabled (st.supported && ! obsInstallBusy);
+        obsRemoveButton.setEnabled (st.supported && st.installed
+                                    && ! obsInstallBusy);
+        obsInstallRefreshButton.setEnabled (! obsInstallBusy);
     }
-    void doObsInstall()
+    void doObsInstall() { runObsOperation (true); }
+    void doObsRemove() { runObsOperation (false); }
+    void runObsOperation (bool install)
     {
-        const auto result = obsInstall::install();
-        refreshObsInstallUi();
+        if (obsInstallBusy) return;
+        obsInstallBusy = true;
+        obsInstallButton.setEnabled (false);
+        obsRemoveButton.setEnabled (false);
+        obsInstallRefreshButton.setEnabled (false);
         obsInstallStatusLabel.setText (
-            juce::String::fromUTF8 (result.message.c_str()),
+            juce::String::fromUTF8 (
+                "処理中…（管理者確認が出たら許可してください）"),
             juce::dontSendNotification);
-        obsInstallStatusLabel.setColour (
-            juce::Label::textColourId,
-            result.ok ? ui::green : ui::yellow);
-    }
-    void doObsRemove()
-    {
-        const auto result = obsInstall::remove();
-        refreshObsInstallUi();
-        obsInstallStatusLabel.setText (
-            juce::String::fromUTF8 (result.message.c_str()),
-            juce::dontSendNotification);
-        obsInstallStatusLabel.setColour (
-            juce::Label::textColourId,
-            result.ok ? ui::green : ui::yellow);
+        obsInstallStatusLabel.setColour (juce::Label::textColourId,
+                                         ui::text);
+        auto alive = apoInstallAlive; // 破棄後の通知防止(APOと共用)
+        std::thread ([this, alive, install]
+        {
+            const auto result = install ? obsInstall::install()
+                                        : obsInstall::remove();
+            if (! alive->load()) return;
+            juce::MessageManager::callAsync (
+                [this, alive, result]
+                {
+                    if (! alive->load()) return;
+                    obsInstallBusy = false;
+                    refreshObsInstallUi();
+                    obsInstallStatusLabel.setText (
+                        juce::String::fromUTF8 (result.message.c_str()),
+                        juce::dontSendNotification);
+                    obsInstallStatusLabel.setColour (
+                        juce::Label::textColourId,
+                        result.ok ? ui::green : ui::yellow);
+                });
+        }).detach();
     }
 
     void refreshApoInstallUi()
@@ -14976,6 +14993,7 @@ private:
     std::vector<std::wstring> apoMicGuids; // コンボ項目id-1が添字
     apoInstall::State apoInstallStateCache;
     bool apoInstallBusy = false;
+    bool obsInstallBusy = false; // v0.63.1 OBS導入/取り外しの二重実行防止
     std::shared_ptr<std::atomic<bool>> apoInstallAlive {
         std::make_shared<std::atomic<bool>> (true) };
     std::unique_ptr<juce::DocumentWindow> mainSettingsWindow;
@@ -15215,7 +15233,8 @@ public:
         // APO自動導入の昇格子(v0.62): GUIを開かず導入/復元だけして
         // 終了する(通常起動では引数が合わず素通りする)。
         int helperExitCode = 0;
-        if (apoInstall::handleHelperCommandLine (helperExitCode))
+        if (apoInstall::handleHelperCommandLine (helperExitCode)
+            || obsInstall::handleHelperCommandLine (helperExitCode))
             std::_Exit (helperExitCode);
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)
         // タイトルにバージョンを出す（古いexeを起動していないか一目で分かるように）

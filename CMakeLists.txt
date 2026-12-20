@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LatencyProbe VERSION 0.63.0)
+project(LatencyProbe VERSION 0.63.1)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -97,8 +97,8 @@ if(WIN32)
   # OBS直結プラグイン(v0.63): 公式ヘッダ(obs-studio 30.2.3)を
   # FetchContentで取得し、Source/Obs/ObsPlugin.cppをDLLビルドして
   # APO DLLと同じくexeへRCDATA(102)埋め込みする。導入時は
-  # ObsInstaller.hが %APPDATA%\obs-studio\plugins へ展開する
-  # (管理者権限不要)。リンク先obs.dllのインポートライブラリは
+  # ObsInstaller.hが %ProgramData%\obs-studio\plugins へ展開する(v0.63.1)
+  # (書けない環境では管理者確認)。リンク先obs.dllのインポートライブラリは
   # 配布物に無いため、使う2関数(obs_register_sourceマクロの実体obs_register_source_s含む)の.defからlib.exeで生成する。
   FetchContent_Declare(ObsStudio
     GIT_REPOSITORY https://github.com/obsproject/obs-studio.git
