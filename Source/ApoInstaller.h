@@ -483,8 +483,11 @@ namespace detail
                     + L"（管理者として実行できているか確認してください）";
             return false;
         }
+        // RT_RCDATAはUNICODE未定義のこのターゲットではLPSTR型に展開され
+        // FindResourceW(LPCWSTR)と合わない(v0.62.1ビルド失敗)。種類も
+        // 明示的にW版で作る(10 = RT_RCDATA)。
         HRSRC res = FindResourceW (nullptr, MAKEINTRESOURCEW (kDllResourceId),
-                                   RT_RCDATA);
+                                   MAKEINTRESOURCEW (10));
         HGLOBAL mem = res != nullptr ? LoadResource (nullptr, res) : nullptr;
         DWORD size = res != nullptr ? SizeofResource (nullptr, res) : 0;
         const BYTE* data = mem != nullptr ? (const BYTE*) LockResource (mem) : nullptr;
