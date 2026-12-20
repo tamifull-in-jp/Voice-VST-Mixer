@@ -12,5 +12,5 @@ jobs:
       - name: Upload exe
         uses: actions/upload-artifact@v4
         with:
-          name: LatencyProbe
-          path: build/LatencyProbe_artefacts/Release/LatencyProbe.exe
+          name: TVVSM
+          path: build/TVVSM_artefacts/Release/LatencyProbe.exe
