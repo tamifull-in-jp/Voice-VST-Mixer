@@ -13,4 +13,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: TVVSM
-          path: build/TVVSM_artefacts/Release/LatencyProbe.exe
+          path: build/TVVSM_artefacts/Release/TVVSM.exe
