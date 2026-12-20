@@ -542,10 +542,10 @@ namespace detail
         std::wstring apoKey =
             std::wstring (L"SOFTWARE\\Classes\\AudioEngine\\AudioProcessingObjects\\")
             + kClsidText;
-        return writeString (clsidKey, nullptr, L"LatencyProbe ApoProbe (gain/shared)")
+        return writeString (clsidKey, nullptr, L"TVVSM APO (gain/shared)")
                && writeString (clsidKey + L"\\InprocServer32", nullptr, dstDll)
                && writeString (clsidKey + L"\\InprocServer32", L"ThreadingModel", L"Both")
-               && writeString (apoKey, L"FriendlyName", L"LatencyProbe ApoProbe (gain/shared)")
+               && writeString (apoKey, L"FriendlyName", L"TVVSM APO (gain/shared)")
                && writeString (apoKey, L"Copyright", L"tami (prototype)")
                && writeDword (apoKey, L"MajorVersion", 2)
                && writeDword (apoKey, L"MinorVersion", 0)

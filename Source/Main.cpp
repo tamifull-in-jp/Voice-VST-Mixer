@@ -20,7 +20,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.63.1";
+static constexpr const char* kAppVersion = "0.64.1";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -3935,7 +3935,7 @@ public:
         // APO自動導入(v0.62): 設定「出力分け」タブ下部。状態は導入記録
         // (レジストリ)から読むので、別ツールで導入済みでも表示できる。
         apoInstallTitleLabel.setText (
-            juce::String::fromUTF8 ("APO導入（VC送信の受け口）"),
+            juce::String::fromUTF8 ("TVVSM APO導入（VC送信の受け口）"),
             juce::dontSendNotification);
         apoInstallTitleLabel.setFont (ui::fontHeading());
         apoMicLabel.setText (juce::String::fromUTF8 ("対象マイク"),
@@ -3971,7 +3971,7 @@ public:
         // 配信バス→OBS直結(v0.63): 既定OFF。設定「出力分け」タブに置く。
         obsStreamToggle.setToggleState (false, juce::dontSendNotification);
         obsStreamToggle.setTooltip (juce::String::fromUTF8 (
-            "配信バスの音を、OBSのソース「LatencyProbe 配信バス」へ直接送ります"
+            "配信バスの音を、OBSのソース「TVVSM 配信バス」へ直接送ります"
             "（仮想ケーブル不要。プラグインはこのタブ下部の「OBSプラグインを導入」で入れられます）。"
             "ONの間、OBSには配信バスの音が届きます（配信送りが0のチャンネルは無音になります）。"
             "配信バスをデバイスにも割り当てていると両方へ送られます。"
@@ -3985,7 +3985,7 @@ public:
         obsStatusLabel.setText (juce::String::fromUTF8 ("OBS送信: OFF"),
                                 juce::dontSendNotification);
         obsInstallTitleLabel.setText (
-            juce::String::fromUTF8 ("OBSプラグイン導入（配信バスの受け口）"),
+            juce::String::fromUTF8 ("TVVSM OBSプラグイン導入（配信バスの受け口）"),
             juce::dontSendNotification);
         obsInstallTitleLabel.setFont (ui::fontHeading());
         obsInstallStatusLabel.setFont (ui::fontSmall());
@@ -3993,7 +3993,7 @@ public:
         obsInstallButton.setTooltip (juce::String::fromUTF8 (
             "OBSが読むプラグインフォルダ（ProgramData配下）へプラグインを入れます。"
             "書けない環境では管理者確認が出ます。"
-            "導入後はOBSを再起動し、ソース追加から「LatencyProbe 配信バス」を選んでください。"));
+            "導入後はOBSを再起動し、ソース追加から「TVVSM 配信バス」を選んでください。"));
         obsInstallButton.onClick = [this] { doObsInstall(); };
         obsRemoveButton.setTooltip (juce::String::fromUTF8 (
             "OBSプラグインを取り外します。OBS起動中は閉じてから押してください。"));
@@ -5686,9 +5686,9 @@ public:
                 text.setLineSpacing (1.15f); // v0.46 縦長に見えるため詰める
                 text.setIndents (16, 14);
                 text.setText (juce::String::fromUTF8 (
-                    "同じ処理済みの声を、ゲームにも配信にも届けるミキサーです。\n\n"
+                    "TVVSM（Tami Voice VST Stream Mixer）\n同じ処理済みの声を、ゲームにも配信にも届けるミキサーです。\n\n"
                     "1) デバイスを選ぶ\n"
-                    "「設定」→「設定」。最速はASIO同一デバイス（推奨ボタンあり）。\n"
+                    "「設定」→「設定（デバイス・遅延・出力分け）」。最速はASIO同一デバイス（推奨ボタンあり）。\n"
                     "ASIOでなくてもWindows Audioで使えます。\n\n"
                     "2) 声を聞く\n"
                     "設定のトークバックで耳へ返ります。\n"
@@ -5705,8 +5705,9 @@ public:
                     "FXを表のボタンやPADに出してON/OFF。\n"
                     "右クリックでホットキーも割り当てられます。\n\n"
                     "5) 出力分け（耳／配信／VC）\n"
-                    "設定「出力分け」で配信／VCバスにデバイスを割り当て。\n"
-                    "例: 配信=仮想ケーブル→OBS、VC=仮想ケーブル→Discord。\n\n"
+                    "設定「出力分け」で、配信は「配信バスをOBSへ送る」、\n"
+                    "VCは「VCバスをAPOへ送る」をONにすると仮想ケーブルなしで届きます。\n"
+                    "初回は同タブ下部でOBSプラグインとAPOの導入が必要です。\n\n"
                     "6) 音声ファイル再生\n"
                     "設定でaudio typeを「音声ファイル」にすると曲を流せます。\n"
                     "曲の追加はPC側、再生操作はスマホPADからも可。\n\n"
@@ -5926,7 +5927,7 @@ public:
         else if (st.installed)
         {
             status = juce::String::fromUTF8 (
-                "状態: 導入済み。OBSでソース追加から「LatencyProbe 配信バス」を選んでください。\n")
+                "状態: 導入済み。OBSでソース追加から「TVVSM 配信バス」を選んでください。\n")
                 + juce::String::fromUTF8 (st.path.c_str());
             colour = ui::green;
         }
@@ -6375,7 +6376,7 @@ public:
                     "・「推奨: ASIO最速」ボタンで一括切替できる\n"
                     "・バッファは小さいほど速い。バチバチしたら1段大きく\n\n"
                     "【出力分け（耳／配信／VC）】\n"
-                    "・配信バス=「配信バスをOBSへ送る」ON＋OBSソース「LatencyProbe 配信バス」（仮想ケーブル不要。プラグインは出力分けタブ下部で導入）\n"
+                    "・配信バス=「配信バスをOBSへ送る」ON＋OBSソース「TVVSM 配信バス」（仮想ケーブル不要。プラグインは出力分けタブ下部で導入）\n"
                     "・または仮想ケーブル→OBSのマイク\n"
                     "・VCバス=別の仮想ケーブル→Discordのマイク\n"
                     "・または出力分けタブ下部の「VCバスをAPOへ送る」で実マイク経由（仮想ケーブル不要。APOは同タブの「APOを導入」で入れる）\n"
@@ -12262,7 +12263,7 @@ private:
         juce::String html =
             "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            "<title>PAD</title><style>"
+            "<title>TVVSM PAD</title><style>"
             "body{background:#0f1a2b;color:#e8f2ff;font-family:sans-serif;margin:12px}"
             ".tabs{display:flex;gap:8px;margin-bottom:12px}"
             ".tab{flex:1;min-height:56px;font-size:20px;border-radius:12px;"
@@ -12807,7 +12808,7 @@ private:
         fileChooser = std::make_unique<juce::FileChooser> (
             juce::String::fromUTF8 ("設定を書き出す"),
             juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
-                .getChildFile ("LatencyProbe-settings.xml"),
+                .getChildFile ("TVVSM-settings.xml"),
             "*.xml");
         fileChooser->launchAsync (
             juce::FileBrowserComponent::saveMode
@@ -15226,7 +15227,7 @@ private:
 class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
-    const juce::String getApplicationName() override { return "LatencyProbe"; }
+    const juce::String getApplicationName() override { return "TVVSM"; }
     const juce::String getApplicationVersion() override { return kAppVersion; }
     void initialise (const juce::String&) override
     {

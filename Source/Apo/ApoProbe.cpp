@@ -79,7 +79,7 @@
 static const CLSID CLSID_ApoProbe =
     {0x3a9a749c, 0x9bd2, 0x4ccf, {0xac, 0x07, 0xf2, 0x22, 0xd7, 0xa3, 0x7a, 0x4b}};
 static const wchar_t* kClsidText = L"{3A9A749C-9BD2-4CCF-AC07-F222D7A37A4B}";
-static const wchar_t* kFriendlyName = L"LatencyProbe ApoProbe (gain/shared)";
+static const wchar_t* kFriendlyName = L"TVVSM APO (gain/shared)";
 // Effect ID reported by IAudioSystemEffects2::GetEffectsList (own GUID,
 // generated for this prototype; not a Microsoft AUDIO_EFFECT_TYPE_* value).
 // {509E6891-9994-44EA-BC41-25CBB6B1F3C2}

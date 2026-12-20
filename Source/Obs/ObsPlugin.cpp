@@ -45,11 +45,11 @@ OBS_MODULE_AUTHOR("tami")
 
 MODULE_EXPORT const char* obs_module_name(void)
 {
-    return "LatencyProbe OBS";
+    return "TVVSM OBS";
 }
 MODULE_EXPORT const char* obs_module_description(void)
 {
-    return "LatencyProbe mixer stream bus input (shared memory).";
+    return "TVVSM (Tami Voice VST Stream Mixer) stream bus input (shared memory).";
 }
 
 namespace
@@ -308,7 +308,7 @@ struct StreamBusSource
 const char* sourceGetName (void*)
 {
     // OBSのソース追加一覧に出る名前(UTF-8)
-    return "LatencyProbe 配信バス";
+    return "TVVSM 配信バス";
 }
 void* sourceCreate (obs_data_t*, obs_source_t* source)
 {

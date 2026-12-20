@@ -296,7 +296,7 @@ namespace obsInstall
             removeOldAppDataCopy();
             return { true, ERROR_SUCCESS,
                      "OBSプラグインを導入しました。OBSを再起動して、"
-                     "ソース追加から「LatencyProbe 配信バス」を選んでください。" };
+                     "ソース追加から「TVVSM 配信バス」を選んでください。" };
         }
 
         inline DirectResult removeDirect()
@@ -380,7 +380,7 @@ namespace obsInstall
         if (code == 0 && st.installed && ! st.updateAvailable)
             return { true,
                      "OBSプラグインを導入しました。OBSを再起動して、"
-                     "ソース追加から「LatencyProbe 配信バス」を選んでください。" };
+                     "ソース追加から「TVVSM 配信バス」を選んでください。" };
         return { false,
                  "導入できませんでした。OBSが起動中なら閉じてから"
                  "やり直してください。" };

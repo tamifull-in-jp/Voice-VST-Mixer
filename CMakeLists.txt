@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LatencyProbe VERSION 0.63.1)
+project(TVVSM VERSION 0.64.1)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -16,23 +16,23 @@ FetchContent_Declare(RubberBand
   GIT_TAG v4.0.0
   SOURCE_SUBDIR do-not-add)
 FetchContent_MakeAvailable(RubberBand)
-juce_add_gui_app(LatencyProbe
-  PRODUCT_NAME "LatencyProbe"
+juce_add_gui_app(TVVSM
+  PRODUCT_NAME "TVVSM"
   COMPANY_NAME "tami"
   ICON_BIG Assets/icon.png
   ICON_SMALL Assets/icon.png)
-target_sources(LatencyProbe PRIVATE Source/Main.cpp
+target_sources(TVVSM PRIVATE Source/Main.cpp
   ${rubberband_SOURCE_DIR}/single/RubberBandSingle.cpp
   ${rubberband_SOURCE_DIR}/src/ext/kissfft/kiss_fft.c
   ${rubberband_SOURCE_DIR}/src/ext/kissfft/kiss_fftr.c)
-target_include_directories(LatencyProbe PRIVATE
+target_include_directories(TVVSM PRIVATE
   ${rubberband_SOURCE_DIR}
   ${rubberband_SOURCE_DIR}/src/ext/kissfft)
-target_compile_definitions(LatencyProbe PRIVATE
+target_compile_definitions(TVVSM PRIVATE
   NOMINMAX=1 ALREADY_CONFIGURED=1 HAVE_KISSFFT=1 USE_BQRESAMPLER=1
   NO_TIMING=1 NO_THREADING=1 NO_THREAD_CHECKS=1)
-juce_generate_juce_header(LatencyProbe)
-target_compile_definitions(LatencyProbe PRIVATE
+juce_generate_juce_header(TVVSM)
+target_compile_definitions(TVVSM PRIVATE
   JUCE_WEB_BROWSER=0
   JUCE_USE_CURL=0
   JUCE_PLUGINHOST_VST3=1
@@ -40,17 +40,17 @@ target_compile_definitions(LatencyProbe PRIVATE
   # ASIO有効化(v0.30): JUCE同梱ヘッダを使う。外部配布時はSteinbergとの
   # ASIOライセンス契約が必要（未契約のまま配布しないこと）。
   $<$<PLATFORM_ID:Windows>:JUCE_ASIO=1>
-  JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:LatencyProbe,JUCE_PRODUCT_NAME>"
-  JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:LatencyProbe,JUCE_VERSION>")
+  JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:TVVSM,JUCE_PRODUCT_NAME>"
+  JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:TVVSM,JUCE_VERSION>")
 if(MSVC)
-  target_compile_options(LatencyProbe PRIVATE /utf-8)
+  target_compile_options(TVVSM PRIVATE /utf-8)
 endif()
 if(WIN32)
   # アプリ音声取り込み(プロセスループバック, v0.30)用。
   # advapi32はVCバス→APO送信(v0.61)とAPO自動導入(v0.62)の
   # レジストリ/DACL操作用。shell32はUAC昇格(ShellExecuteExW)と
   # 引数解析(CommandLineToArgvW)用。
-  target_link_libraries(LatencyProbe PRIVATE mmdevapi ole32 advapi32 shell32)
+  target_link_libraries(TVVSM PRIVATE mmdevapi ole32 advapi32 shell32)
 
   # APO自動導入(v0.62): apo-probe v0.2.0 のDLLをビルドし、exeへ
   # RCDATAリソースとして埋め込む。配布物はexe単体のままで済み、
@@ -147,10 +147,10 @@ if(WIN32)
     "#pragma code_page(65001)\n101 RCDATA \"${APO_DLL_DIR}/ApoProbe.dll\"\n102 RCDATA \"${OBS_DLL_DIR}/latencyprobe-obs.dll\"\n")
   set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc"
     PROPERTIES OBJECT_DEPENDS "${APO_DLL_DIR}/ApoProbe.dll;${OBS_DLL_DIR}/latencyprobe-obs.dll")
-  target_sources(LatencyProbe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc")
-  add_dependencies(LatencyProbe ApoProbeDll LatencyProbeObs)
+  target_sources(TVVSM PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc")
+  add_dependencies(TVVSM ApoProbeDll LatencyProbeObs)
 endif()
-target_link_libraries(LatencyProbe PRIVATE
+target_link_libraries(TVVSM PRIVATE
   juce::juce_audio_utils
   juce::juce_dsp
   juce::juce_recommended_config_flags
