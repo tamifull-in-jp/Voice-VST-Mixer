@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LatencyProbe VERSION 0.62.0)
+project(LatencyProbe VERSION 0.62.1)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -59,21 +59,45 @@ if(WIN32)
   # 静的CRT必須: audiodg(SYSTEM)が読むDLLをVC++再頒布に依存させない。
   # マニフェスト埋め込み禁止もAPOの作法通り(apo-probeと同じ)。
   add_library(ApoProbeDll SHARED Source/Apo/ApoProbe.cpp Source/Apo/ApoProbe.def)
+  # DLLの出力先を全コンフィグ共通の固定パスにする(v0.62.1)。
+  # 既定ではVSマルチコンフィグでDebug/Releaseごとにパスが変わるため、
+  # $<TARGET_FILE:ApoProbeDll> を単一出力のfile(GENERATE)へ入れると
+  # "Evaluation file to be written multiple times with different
+  # content" でConfigureが落ちる(v0.62.0のビルド失敗)。固定パスなら
+  # ジェネレータ式なしで.rcに実パスを書ける。
+  set(APO_DLL_DIR "${CMAKE_CURRENT_BINARY_DIR}/ApoDllBin")
   set_target_properties(ApoProbeDll PROPERTIES
     OUTPUT_NAME ApoProbe
+    RUNTIME_OUTPUT_DIRECTORY "${APO_DLL_DIR}"
+    ARCHIVE_OUTPUT_DIRECTORY "${APO_DLL_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY "${APO_DLL_DIR}"
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  foreach(_apo_config IN LISTS CMAKE_CONFIGURATION_TYPES)
+    string(TOUPPER "${_apo_config}" _apo_config_upper)
+    set_target_properties(ApoProbeDll PROPERTIES
+      "RUNTIME_OUTPUT_DIRECTORY_${_apo_config_upper}" "${APO_DLL_DIR}"
+      "ARCHIVE_OUTPUT_DIRECTORY_${_apo_config_upper}" "${APO_DLL_DIR}"
+      "LIBRARY_OUTPUT_DIRECTORY_${_apo_config_upper}" "${APO_DLL_DIR}")
+  endforeach()
   target_compile_definitions(ApoProbeDll PRIVATE NOMINMAX UNICODE _UNICODE)
   target_link_libraries(ApoProbeDll PRIVATE ole32 advapi32)
   if(MSVC)
     target_link_options(ApoProbeDll PRIVATE /MANIFEST:NO)
     target_compile_options(ApoProbeDll PRIVATE /utf-8)
   endif()
-  # 生成.rcがDLLの実パスを指す。file(GENERATE)はジェネレータ式を
-  # 展開でき、add_dependenciesでDLL→rcコンパイルの順序を保証する。
-  # パスはスラッシュ区切りに変換する(.rcの文字列ではバックスラッシュが
-  # エスケープとして解釈され、DLLを見つけられない可能性があるため)。
-  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc"
-    CONTENT "101 RCDATA \"$<PATH:CMAKE_PATH,$<TARGET_FILE:ApoProbeDll>>\"\n")
+  # 生成.rcがDLLの固定パスを指す。CMAKE_CURRENT_BINARY_DIRは
+  # スラッシュ区切りなので、.rcの文字列でバックスラッシュが
+  # エスケープとして解釈される心配もない。add_dependenciesで
+  # DLL→rcコンパイルの順序を保証し、OBJECT_DEPENDSでDLLが
+  # 作り直されたら.rcも再コンパイルさせる(Makefile/Ninja系。
+  # VSの増分ビルドでは効かない場合があるが、GitHub Actionsは
+  # 毎回クリーンビルドなので問題にならない)。
+  # code_page指定は、ビルドパスに日本語が含まれてもrc.exeが
+  # UTF-8として読めるようにするため(ローカルビルド対策)。
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc"
+    "#pragma code_page(65001)\n101 RCDATA \"${APO_DLL_DIR}/ApoProbe.dll\"\n")
+  set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc"
+    PROPERTIES OBJECT_DEPENDS "${APO_DLL_DIR}/ApoProbe.dll")
   target_sources(LatencyProbe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc")
   add_dependencies(LatencyProbe ApoProbeDll)
 endif()
