@@ -22,7 +22,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.10";
+static constexpr const char* kAppVersion = "0.64.12";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -1787,6 +1787,149 @@ static const SlotKind builtinFxKinds[19] = {
     SlotKind::saturation, SlotKind::telephone, SlotKind::expander,
     SlotKind::beep, SlotKind::pitch, SlotKind::popguard, SlotKind::monoPhase,
     SlotKind::chorus, SlotKind::robot, SlotKind::tremolo };
+// 別デバイス経路用リサンプラ(v0.64.12): 窓付きsinc。
+// 旧Lagrange(5点)は同一SRでも常時補間を通るため、分数オフセットが
+// 0.5付近で高域歪みが大きい(実測THD+N: 5kHz -59dB、8kHz -39dB、
+// 10kHz -30dB、16kHz -12dB)。ギター高音のジジジの一因になりうる
+// ため、Kaiser窓(beta=8.6)+1024位相テーブル(位相間は線形補間、
+// DC利得正規化)へ替えた。実測THD+Nは5〜16kHzで-90〜-101dB、
+// 20kHzで-72dB。遅延は出力換算16サンプル(約0.33ms)。
+// SR不一致のダウンサンプル(例: MOTU 96k/192kHz→メイン48kHz)では
+// タップ数を比率に応じて32→64→128→256へ増やしカットオフを
+// 1/2、1/4、1/8へ寄せる(タップ固定だと192k→48kで10kHz THD+N
+// -52dBまで劣化し、係数をその場でsin計算すると負荷も跳ねるため
+// レベル別テーブルにした)。実測: 96k→48kで10kHz -94dB、
+// 192k→48kで10kHz -92dB/16kHz -96dB。負荷は2ch/512で
+// 比率1:約34us、2:約63us、4:約121us/ブロック(VM実測、
+// ブロック周期10.7msの約0.3〜1.1%/フィード)。
+// JUCE WindowedSinc(201タップ/遅延100サンプル)は遅延と負荷が
+// 大きく、Catmull-RomはLagrangeより高域歪みが大きいため不採用。
+struct FeedSincInterpolator
+{
+    static constexpr int phases = 1024, maxTaps = 256;
+    FeedSincInterpolator() { (void) tables(); reset(); }
+    void reset() noexcept
+    {
+        for (auto& v : history) v = 0.0f;
+        index = 0; subSamplePos = 1.0;
+    }
+    // juce::GenericInterpolatorと同じ契約: ratio=入力/出力サンプル比、
+    // 使った入力サンプル数を返す。不足分はゼロを詰める。
+    int process (double ratio, const float* input, float* output,
+                 int numOutput, int numInputAvailable) noexcept
+    {
+        const int level = levelForRatio (ratio);
+        int used = 0;
+        for (int i = 0; i < numOutput; ++i)
+        {
+            while (subSamplePos >= 1.0)
+            {
+                history[index] = used < numInputAvailable
+                    ? input[used++] : 0.0f;
+                if (++index == maxTaps) index = 0;
+                subSamplePos -= 1.0;
+            }
+            output[i] = valueAtOffset (subSamplePos, level);
+            subSamplePos += ratio;
+        }
+        return used;
+    }
+private:
+    // ratioに近いカットオフのテーブルを選ぶ(v0.64.12監査)。
+    // 旧4レベルは48k->44.1k(ratio1.088)でカットオフ半減=12kHz落ち
+    // だったため、中間レベルを足して高域を残す。
+    static int levelForRatio (double ratio) noexcept
+    {
+        if (ratio <= 1.01) return 0;
+        const double want = 1.02 / ratio;
+        const auto& t = tables();
+        for (int i = 1; i < Tables::numLevels; ++i)
+            if (t.cutoffs[i] <= want) return i;
+        return Tables::numLevels - 1;
+    }
+    struct Tables
+    {
+        static constexpr int numLevels = 10;
+        static constexpr int tapsArr[numLevels] =
+            { 32, 48, 64, 64, 64, 96, 128, 128, 192, 256 };
+        static constexpr double cutoffs[numLevels] =
+            { 1.0, 0.88, 0.72, 0.64, 0.5, 0.44, 0.32, 0.25, 0.16, 0.125 };
+        std::vector<float> data[numLevels];
+        Tables()
+        {
+            for (int i = 0; i < numLevels; ++i)
+            {
+                data[i].assign ((phases + 1) * tapsArr[i], 0.0f);
+                build (data[i].data(), tapsArr[i], cutoffs[i]);
+            }
+        }
+        static double besselI0 (double x)
+        {
+            double sum = 1.0, term = 1.0;
+            for (int k = 1; k < 30; ++k)
+            {
+                term *= (x / 2) * (x / 2) / (k * k);
+                sum += term;
+            }
+            return sum;
+        }
+        static void build (float* tbl, int taps, double cutoff)
+        {
+            const int half = taps / 2;
+            const double beta = 8.6, denom = besselI0 (beta);
+            const double pi = juce::MathConstants<double>::pi;
+            for (int p = 0; p <= phases; ++p)
+            {
+                const double frac = (double) p / phases;
+                double sum = 0.0;
+                for (int k = -half + 1; k <= half; ++k)
+                {
+                    const double d = frac - k;
+                    const double w = besselI0 (beta * std::sqrt (
+                        juce::jmax (0.0, 1.0 - (d / half) * (d / half))))
+                        / denom;
+                    const double cd = cutoff * d;
+                    const double c = cutoff * (std::abs (cd) < 1.0e-9 ? 1.0
+                        : std::sin (pi * cd) / (pi * cd)) * w;
+                    tbl[p * taps + k + half - 1] = (float) c;
+                    sum += c;
+                }
+                for (int j = 0; j < taps; ++j)
+                    tbl[p * taps + j] = (float) (tbl[p * taps + j] / sum);
+            }
+        }
+    };
+    static const Tables& tables()
+    {
+        static const Tables t; // 初回構築はフィード生成時(音声開始前)
+        return t;
+    }
+    float valueAtOffset (double frac, int level) const noexcept
+    {
+        const int taps = Tables::tapsArr[level];
+        const float* base = tables().data[level].data();
+        const double pf = frac * phases;
+        const int p = juce::jmin (phases - 1, (int) pf);
+        const float alpha = (float) (pf - p);
+        const float* c0 = base + p * taps;
+        const float* c1 = c0 + taps;
+        int start = index - taps;
+        if (start < 0) start += maxTaps;
+        float sum = 0.0f;
+        // 剰余を避けて2区間で回す(RT負荷対策)
+        const int first = juce::jmin (taps, maxTaps - start);
+        for (int j = 0; j < first; ++j)
+            sum += (c0[j] + alpha * (c1[j] - c0[j])) * history[start + j];
+        for (int j = first; j < taps; ++j)
+            sum += (c0[j] + alpha * (c1[j] - c0[j]))
+                * history[start + j - maxTaps];
+        return sum;
+    }
+    float history[maxTaps] {};
+    int index = 0;
+    double subSamplePos = 1.0;
+};
+
 // 2チャンネル化(v0.24): チャンネルごとのFXチェーンとストリップ部品。
 // 音声スレッドはatomicの値だけを読む（スライダー等UI部品には触らない）。
 // 別デバイス入力(v0.26): 入力専用デバイスのコールバックでリングバッファへ書き、
@@ -1805,6 +1948,10 @@ struct InputFeed : public juce::AudioIODeviceCallback
     // 溜まり目標(v0.31): 出力ブロック何個分を溜めるか。既定1.0(旧1.5)。
     // 小さいほど低遅延だが、入力が大きな塊で届くデバイスでは途切れやすい。
     std::atomic<float> targetFactor { 1.0f };
+    // 溜まり目標の下限(フレーム, v0.64.11)。再生APO吸収のように
+    // 書き側の塊+ワーカー起床の揺れが大きい入力で、スライダーが
+    // 小さくても周期枯渇(パチパチ)しないための下限。通常は0。
+    std::atomic<int> minTargetFrames { 0 };
     // Active channelsの並び(昇順)からL/Rへ引く位置(v0.64.4)。
     // 例: In2/In1を選ぶとactive順はIn1,In2なのでL=1,R=0。
     std::atomic<int> sourceMap[2] { 0, 1 };
@@ -1887,34 +2034,102 @@ struct InputFeed : public juce::AudioIODeviceCallback
             fifo.prepareToRead (fifo.getNumReady(), s1, n1, s2, n2);
             fifo.finishedRead (n1 + n2);
             primed = false; smoothedReady = 0.0; fade = 0.0f;
+            adaptiveBoost = 0.0; lastFactorSeen = -1.0f;
             interp[0].reset(); interp[1].reset();
         }
         const double inSR = sampleRate.load();
         if (! running.load() || inSR <= 0.0 || outSR <= 0.0)
         { out.clear (0, 0, num); out.clear (1, 0, num); primed = false; fade = 0.0f; return; }
-        const int ready = fifo.getNumReady();
-        // 目標の溜まり量(v0.31で削減): 既定は出力1ブロック分(旧1.5ブロック)。
-        // 入力ブロックの方が大きい時は、その塊の分だけ下限を上げる
-        // (塊で届く音を小さく溜めると周期的に枯渇するため)。
+        int ready = fifo.getNumReady();
         const double factor = juce::jlimit (0.5, 2.0, (double) targetFactor.load());
-        // v0.33: 入力チャンクが大きい時は、その塊の3/4まで溜めないと
-        // 位相次第で周期的に枯渇する。下限は小バッファ運用でも下げられるよう
-        // 出力ブロック連動にした。
-        const int chunkFloor = juce::jmin (blockSize.load() * 3 / 4, 4096);
-        const int target = juce::jlimit (juce::jmin (64, num * 2), 8192,
-            juce::jmax ((int) std::ceil (num * factor), chunkFloor));
+        // スライダーを下げた時だけ適応底上げを半分戻す(v0.64.12監査)。
+        // 全リセットだと安定が壊れて再び枯渇し、保持し続けると下げた
+        // 意味がなくなるため、部分的に戻して目標自体も実際に下げる
+        // (下の割り当て)。上げた時は底上げを保持し上限で再クランプする。
+        if (lastFactorSeen >= 0.0f && factor < (double) lastFactorSeen)
+            adaptiveBoost *= 0.5;
+        // スライダーを上げたら溜め直して即反映(v0.64.12監査。
+        // ドリフト経由だと余裕が増えるまで数秒かかる)。
+        if (lastFactorSeen >= 0.0f && factor > (double) lastFactorSeen + 0.05)
+            primed = false;
+        lastFactorSeen = (float) factor;
+        // 目標の溜まり量(v0.64.12で位相補正): 読み直前のreadyは書き塊の
+        // 到着位相で山/谷が変わる。旧版は目標=出力1ブロック分(512)を
+        // 読み直前readyの平均目標として制御したため、山側位相では
+        // 消費後の残りがほぼ0まで削られ、塊の到着が読みを跨ぐたび
+        // (クロックずれ・コールバックの揺れ)部分枯渇してパチパチした
+        // (ch2別ASIO入力で実機確認)。目標は「読み直前readyの平均」と
+        // 定義し直し、消費後も残る余裕(margin)と、サンプルされる
+        // readyの振れ幅(range)の半分を下限に含める。
+        // rangeは塊Cと消費needの最大公約数から見積もる: readyの列は
+        // needずつ減ってCずつ跳ねるため、振れ幅はC-gcd(C,need)になる
+        // (C=needなら0、C=480/need=512なら448、C=512/need=471[44.1k]
+        // なら511)。平均目標から谷がrange/2下がる分を先に積む。
+        const int need = juce::jmax (1, (int) std::ceil (num * inSR / outSR));
+        const int writerChunk = blockSize.load() > 0 ? blockSize.load() : need;
+        const int chunkFloor = juce::jmin (writerChunk * 3 / 4, 4096);
+        // 再生APO吸収等の下限は塊+消費量にも追随させる
+        // (v0.64.11監査: 固定768だと塊960/ブロック512で谷が割れる。
+        // v0.64.12監査で出力ブロック数num基準から消費need基準へ寄せた。
+        // APOは48kHz固定なので同レートでは従来と同値で回帰なし)。
+        const int apoFloor = minTargetFrames.load() > 0
+            ? juce::jmax (minTargetFrames.load(), writerChunk + need) : 0;
+        int gcdA = writerChunk, gcdB = need;
+        while (gcdB != 0) { const int t = gcdA % gcdB; gcdA = gcdB; gcdB = t; }
+        const int range = juce::jmax (0, writerChunk - gcdA);
+        // 小さい塊でもコールバック揺れ(時間)分の余裕を確保する
+        // (v0.64.12監査: marginに48kHz換算192フレーム=4msの下限、
+        // 入力SRでスケール)。塊64でも余裕が痩せない。
+        const int marginFloor = (int) std::llround (192.0 * inSR / 48000.0);
+        const int margin = juce::jmax (juce::jmin (writerChunk, need) / 2,
+                                       marginFloor) + 16;
+        const int base = juce::jmax (chunkFloor, need);
+        // 低遅延側の目標(スライダー0.5): 位相補正済みの下限のみ。
+        // 塊の到着が読みを跨ぐと1回枯渇しうるが、適応底上げで止まる。
+        const int lowTarget = juce::jmax (base + margin, apoFloor,
+                                          need + margin + range / 2);
+        // 跨ぎ耐性目標(スライダー1.0=既定): 塊1個分が丸ごと遅れて
+        // 読みを跨いでも割れない量を初期目標にする(v0.64.12監査。
+        // 適応底上げ任せだと必ず1回パチッと鳴るため)。小さい塊では
+        // 揺れ時間分(48kHz換算256フレーム=約5.3ms)を塊の代わりに使う。
+        // 再生APO吸収は受信ワーカーが小刻みに流すため塊480の跨ぎは
+        // 起きず、v0.64.11で実機確認済みのapoFloorをそのまま使う
+        // (遅延を増やさない)。
+        const int jitterFloor = (int) std::llround (256.0 * inSR / 48000.0);
+        const int crossingTarget = apoFloor > 0 ? apoFloor
+            : need + juce::jmax (writerChunk, jitterFloor) + 64;
+        // スライダー割り当て(v0.64.12監査): 0.5=低遅延目標、
+        // 1.0=跨ぎ耐性目標、間は補間、1.0超は消費量分を上乗せ。
+        // 0.5〜1.0が無効だった旧割り当てを直し、下げれば実際に下がる。
+        double sliderTarget;
+        if (factor <= 1.0)
+            sliderTarget = lowTarget + (crossingTarget - lowTarget)
+                * ((factor - 0.5) / 0.5);
+        else
+            sliderTarget = crossingTarget + need * (factor - 1.0);
+        const int target0 = juce::jlimit (64, 8192,
+            juce::jmax (lowTarget, (int) std::llround (sliderTarget)));
+        // 適応底上げの上限は跨ぎ耐性+64到達分まで。塊やスライダーが
+        // 変わって上限が下がった場合に備え、毎ブロック再クランプする
+        // (v0.64.12監査。古い底上げが残って遅延だけ増えるのを防ぐ)。
+        // 上限は跨ぎ耐性+消費1回分まで(v0.64.12監査: +64だけだと
+        // 繰り返すストールを学習できず偶発パチパチが止まらない)。
+        const double boostCap = juce::jmax (0.0,
+            (double) (juce::jmax (crossingTarget, lowTarget) + need - target0));
+        adaptiveBoost = juce::jmin (adaptiveBoost, boostCap);
+        const int target = juce::jmin (8192,
+            target0 + (int) std::llround (adaptiveBoost));
         if (! primed)
         {
-            // v0.33.1: 溜まり量は「入力チャンク到着で跳ね上がり、出力で
-            // 減る」ノコギリ波になる。目標量はその平均なので、再開時は
-            // 平均+振幅/2(波の山)まで溜めてから始めないと、山の位置で
-            // 目標量まで捨てた分だけ谷が0を割って周期的に枯渇する
-            // (例: アプリ音声480サンプル塊+出力64〜96で毎回途切れた)。
-            const int primeTarget = target + juce::jmax (blockSize.load(), num) / 2;
+            // 再開時は山の位置(平均目標+振れ幅/2)まで溜めてから始める。
+            // 平均目標ちょうどで捨てて始めると、山で捨てた分だけ谷が
+            // 割れて周期枯渇する(v0.33.1の教訓をrange見積もりで継続)。
+            const int primeTarget = juce::jmin (ringSize / 2,
+                                                target + range / 2);
             if (ready < primeTarget) // 溜まるまで無音(途切れより先に溜める)
             { out.clear (0, 0, num); out.clear (1, 0, num); return; }
             // 枯渇後の再開で古い音が溜まったまま遅延が増え続けないよう、
-            // 山の位置を超えた分だけ捨ててから再開する(v0.33、位置を修正)。
+            // 山の位置を超えた分だけ捨ててから再開する(v0.33)。
             if (ready > primeTarget)
             {
                 int d1, dn1, d2, dn2;
@@ -1923,12 +2138,26 @@ struct InputFeed : public juce::AudioIODeviceCallback
             }
             primed = true; smoothedReady = target; fade = 0.0f;
         }
+        // 過剰に溜まったら山の位置まで捨てる(v0.64.12監査。読み停止
+        // 明けに0.68秒分の遅延が居座るのを防ぐ)。
+        if (ready > juce::jmax (target + range / 2 + need, target * 2))
+        {
+            const int keep = target + range / 2;
+            int d1, dn1, d2, dn2;
+            fifo.prepareToRead (ready - keep, d1, dn1, d2, dn2);
+            fifo.finishedRead (dn1 + dn2);
+            interp[0].reset(); interp[1].reset();
+            fade = 0.0f; smoothedReady = keep; ready = keep;
+        }
         smoothedReady = smoothedReady * 0.92 + ready * 0.08;
-        // 補正は弱く長く効かせる(強くするとピッチが揺れる)。定常ずれは数十サンプル程度
+        // 補正は弱く長く効かせる(強くするとピッチが揺れる)。不足側は
+        // 速めに戻す(v0.64.12監査: 対称だと枯渇後の余裕回復に約9秒)。
+        const double driftGain = smoothedReady < target ? 60.0 : 500.0;
         const double drift = juce::jlimit (-0.002, 0.002,
-                                           (smoothedReady - target) / (target * 500.0));
+                                           (smoothedReady - target) / (target * driftGain));
         const double ratio = (inSR / outSR) * (1.0 + drift); // 入力サンプル/出力サンプル
-        const bool severeUnderrun = ready < (int) (num * ratio * 0.25);
+        const int needNow = (int) std::ceil (num * ratio);
+        const bool underrun = ready < needNow;
         int done = 0;
         while (done < num)
         {
@@ -1951,27 +2180,66 @@ struct InputFeed : public juce::AudioIODeviceCallback
             for (int ch = 0; ch < 2; ++ch)
                 used = juce::jmax (used, interp[ch].process (ratio, scratch.getReadPointer (ch),
                                                              out.getWritePointer (ch) + done,
-                                                             chunk, copied, 0));
+                                                             chunk, copied));
             fifo.finishedRead (juce::jlimit (0, copied, used));
             done += chunk;
         }
-        // 開始・枯渇時はブロック単位でフェードしてバチッを避ける
-        const float targetFade = severeUnderrun ? 0.0f : 1.0f;
-        if (fade != targetFade)
+        // 開始・枯渇時は短いフェード(最大64サンプル=約1.3ms)で
+        // バチッを避ける(v0.64.12)。旧版は再開フェードインが
+        // ブロック全体(512で約10.7ms)にかかり音量変調になった。
+        // 部分枯渇でも音がある範囲の末尾で落とす(v0.64.11)。
+        // fade==0のまま部分枯渇した時も末尾を落とす(旧版はfade>0の
+        // 時だけ落としており、開始直後の枯渇でぶつ切りが残った)。
+        const int valid = underrun
+            ? juce::jlimit (0, num, (int) (ready / ratio)) : num;
+        if (fade == 0.0f && valid > 0)
         {
-            out.applyGainRamp (0, 0, num, fade, targetFade);
-            out.applyGainRamp (1, 0, num, fade, targetFade);
-            fade = targetFade;
+            const int ramp = juce::jmin (64, valid);
+            out.applyGainRamp (0, 0, ramp, 0.0f, 1.0f);
+            out.applyGainRamp (1, 0, ramp, 0.0f, 1.0f);
         }
-        if (severeUnderrun) primed = false; // 溜め直してから再開
+        if (underrun)
+        {
+            const int ramp = juce::jmin (64, valid);
+            if (ramp > 0)
+            {
+                out.applyGainRamp (0, valid - ramp, ramp, 1.0f, 0.0f);
+                out.applyGainRamp (1, valid - ramp, ramp, 1.0f, 0.0f);
+            }
+            if (valid < num)
+            {
+                out.clear (0, valid, num - valid);
+                out.clear (1, valid, num - valid);
+            }
+            fade = 0.0f;
+            // 適応底上げ(v0.64.12): 既定(スライダー1.0)では初期目標が
+            // 跨ぎ耐性を持つため通常は発動せず、ストール等の想定外で
+            // 枯渇した時と、低遅延側(0.5寄り)で跨いだ時の保険。
+            // 大きい不足では溜め直してから再開し、パチパチの繰り返しを
+            // 1回の短い途切れに変える。小さい不足はフェードで隠して
+            // ドリフト補正で溜め戻す。底上げはデバイス再開(flush)まで
+            // 保持し、スライダーを下げた時だけ半分戻す(上記)。
+            const int shortfall = needNow - ready;
+            adaptiveBoost = juce::jmin (boostCap, adaptiveBoost + shortfall
+                + juce::jmax (64, juce::jmin (writerChunk, need) / 4));
+            // 不足量によらず溜め直す(v0.64.12監査: 小不足で再開すると
+            // 余裕ゼロから即再枯渇し数秒パチパチが続く。1回の短い
+            // 途切れに変える)。interp履歴の古い断片も消す。
+            primed = false;
+            interp[0].reset(); interp[1].reset();
+        }
+        else
+            fade = 1.0f;
     }
 
 private:
-    juce::LagrangeInterpolator interp[2];
+    FeedSincInterpolator interp[2];
     juce::AudioBuffer<float> scratch { 2, 16384 };
     bool primed = false;
     double smoothedReady = 0.0;
     float fade = 0.0f;
+    double adaptiveBoost = 0.0; // 枯渇時の適応底上げ(読み側専用, v0.64.12)
+    float lastFactorSeen = -1.0f;
 };
 
 
@@ -2035,13 +2303,14 @@ struct OutputFeed : public juce::AudioIODeviceCallback
             fifo.prepareToRead (fifo.getNumReady(), s1, n1, s2, n2);
             fifo.finishedRead (n1 + n2);
             primed = false; smoothedReady = 0.0; fade = 0.0f;
+            adaptiveBoost = 0.0;
             interp[0].reset(); interp[1].reset();
         }
         const double srcSR = sourceRate.load();
         const double outSR = deviceRate.load();
         if (srcSR <= 0.0 || outSR <= 0.0 || numOutputChannels <= 0) return;
         const double ratio0 = srcSR / outSR; // 入力サンプル/出力サンプル
-        const int ready = fifo.getNumReady();
+        int ready = fifo.getNumReady();
         // 目標の溜まり量(v0.34.1): 入力側(v0.33.1)と同じ考え方。
         // 溜まりは「書き側の塊で跳ね上がり、読みで減る」ノコギリ波で、
         // 目標はその平均。書き側(メイン480等)より読み側(このデバイスは
@@ -2054,9 +2323,27 @@ struct OutputFeed : public juce::AudioIODeviceCallback
         // 足さないと谷の溜まりが消費量ちょうどになり、クロックずれで
         // 周期的に枯渇する（再開時だけ山まで溜めてもドリフト補正が
         // 平均を目標まで下げてしまう）。
-        const int target = juce::jlimit (64, 8192,
-            juce::jmax (outInSrc, chunkFloor)
-                + juce::jmax (writerBlock.load(), outInSrc) / 2);
+        // v0.64.12監査: 入力側と同じく跨ぎ耐性を初期目標へ入れる。
+        // 旧目標(振幅/2込み)だけでは塊の到着が読みを跨ぐと1回枯渇
+        // しうるため、消費+塊+64(小さい塊では揺れ時間分256相当)を
+        // 下限にする。書き512/読み512で768→1088。
+        const int writer = writerBlock.load() > 0
+            ? writerBlock.load() : outInSrc;
+        const int jitterFloor = (int) std::llround (256.0 * srcSR / 48000.0);
+        const int crossingTarget = outInSrc
+            + juce::jmax (writer, jitterFloor) + 64;
+        const int target0 = juce::jlimit (64, 8192,
+            juce::jmax (juce::jmax (outInSrc, chunkFloor)
+                            + juce::jmax (writer, outInSrc) / 2,
+                        crossingTarget));
+        // 適応底上げ上限は跨ぎ耐性+64到達分まで。初期目標で既に
+        // 足りる組み合わせでは上限が小さく/0になるが、それでよい
+        // (初期目標自体が跨ぎ耐性を持つ)。毎ブロック再クランプする。
+        const double boostCap = juce::jmax (0.0,
+            (double) (crossingTarget + outInSrc - target0));
+        adaptiveBoost = juce::jmin (adaptiveBoost, boostCap);
+        const int target = juce::jmin (8192,
+            target0 + (int) std::llround (adaptiveBoost));
         if (! primed)
         {
             const int primeTarget = target; // 余裕込みが定常目標(v0.36.1)
@@ -2069,11 +2356,21 @@ struct OutputFeed : public juce::AudioIODeviceCallback
             }
             primed = true; smoothedReady = target; fade = 0.0f;
         }
+        if (ready > juce::jmax (target + outInSrc, target * 2))
+        {
+            int d1, dn1, d2, dn2;
+            fifo.prepareToRead (ready - target, d1, dn1, d2, dn2);
+            fifo.finishedRead (dn1 + dn2);
+            interp[0].reset(); interp[1].reset();
+            fade = 0.0f; smoothedReady = target; ready = target;
+        }
         smoothedReady = smoothedReady * 0.92 + ready * 0.08;
+        const double driftGain = smoothedReady < target ? 60.0 : 500.0;
         const double drift = juce::jlimit (-0.002, 0.002,
-                                           (smoothedReady - target) / (target * 500.0));
+                                           (smoothedReady - target) / (target * driftGain));
         const double ratio = ratio0 * (1.0 + drift);
-        const bool severeUnderrun = ready < (int) (numSamples * ratio * 0.25);
+        const int needNow = (int) std::ceil (numSamples * ratio);
+        const bool underrun = ready < needNow;
         int done = 0;
         while (done < numSamples)
         {
@@ -2105,39 +2402,67 @@ struct OutputFeed : public juce::AudioIODeviceCallback
                     // スタックに32KBの配列を置かない)
                     float* mono = monoScratch.getWritePointer (0);
                     used = juce::jmax (used, interp[ch].process (ratio, scratch.getReadPointer (ch),
-                                                                 mono, chunk, copied, 0));
+                                                                 mono, chunk, copied));
                     for (int i = 0; i < chunk; ++i)
                         outPtr[done + i] = (outPtr[done + i] + mono[i]) * 0.5f;
                 }
                 else
                     used = juce::jmax (used, interp[ch].process (ratio, scratch.getReadPointer (ch),
-                                                                 outPtr + done, chunk, copied, 0));
+                                                                 outPtr + done, chunk, copied));
             }
             fifo.finishedRead (juce::jlimit (0, copied, used));
             done += chunk;
         }
-        const float targetFade = severeUnderrun ? 0.0f : 1.0f;
-        if (fade != targetFade)
+        // 開始・枯渇時は短いフェード(最大64サンプル)でバチッを避ける
+        // (v0.64.12)。旧版は重度枯渇(<25%)の時だけブロック全体に
+        // フェードし、部分枯渇(25〜100%)はゼロ埋めぶつ切りだった。
+        const int valid = underrun
+            ? juce::jlimit (0, numSamples, (int) (ready / ratio))
+            : numSamples;
+        if (fade == 0.0f || underrun)
         {
+            const int rampUp = juce::jmin (64, valid);
+            const int rampDown = juce::jmin (64, valid);
             for (int ch = 0; ch < numOutputChannels; ++ch)
-                if (outputChannelData[ch] != nullptr)
-                    for (int i = 0; i < numSamples; ++i)
-                    {
-                        const float t = numSamples > 1
-                            ? (float) i / (float) (numSamples - 1) : 1.0f;
-                        outputChannelData[ch][i] *= fade + (targetFade - fade) * t;
-                    }
-            fade = targetFade;
+            {
+                if (outputChannelData[ch] == nullptr) continue;
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    float g = 1.0f;
+                    if (fade == 0.0f && i < rampUp)
+                        g *= rampUp > 0 ? (float) i / (float) rampUp : 1.0f;
+                    if (underrun && i >= valid - rampDown && i < valid)
+                        g *= rampDown > 0
+                            ? (float) (valid - i) / (float) rampDown
+                            : 0.0f;
+                    if (i >= valid) g = 0.0f;
+                    outputChannelData[ch][i] *= g;
+                }
+            }
         }
-        if (severeUnderrun) primed = false;
+        if (underrun)
+        {
+            fade = 0.0f;
+            // 適応底上げ+再プライミングは入力側と同じ考え方(v0.64.12)。
+            // 初期目標が跨ぎ耐性を持つため通常は発動せず、ストール等
+            // 想定外の枯渇時の保険。
+            const int shortfall = needNow - ready;
+            adaptiveBoost = juce::jmin (boostCap, adaptiveBoost + shortfall
+                + juce::jmax (64, juce::jmin (writer, outInSrc) / 4));
+            primed = false; // 小不足でも溜め直す(入力側と同じ)
+            interp[0].reset(); interp[1].reset();
+        }
+        else
+            fade = 1.0f;
     }
 private:
-    juce::LagrangeInterpolator interp[2];
+    FeedSincInterpolator interp[2];
     juce::AudioBuffer<float> scratch { 2, 16384 };
     juce::AudioBuffer<float> monoScratch { 1, 8192 }; // モノ出力用(v0.34.1)
     bool primed = false;
     double smoothedReady = 0.0;
     float fade = 0.0f;
+    double adaptiveBoost = 0.0; // 枯渇時の適応底上げ(読み側専用, v0.64.12)
 };
 
 // ===== バス→共有メモリ送信(v0.61 VC→APO、v0.63 配信→OBS) =====
@@ -3184,7 +3509,7 @@ public:
                 if (asyncOp != nullptr) asyncOp->Release();
                 error = juce::String::fromUTF8 ("アプリ音声を開けませんでした (タイムアウト)");
                 if (needUninit) CoUninitialize();
-                return false;
+                feedPtr = nullptr; return false;
             }
             hr = handler->result;
             audioClient = handler->client;
@@ -3198,7 +3523,7 @@ public:
                   + juce::String::toHexString ((int) hr) + ")";
             releaseClient();
             if (needUninit) CoUninitialize();
-            return false;
+            feedPtr = nullptr; return false;
         }
 
         // 公式サンプルと同じWAVEFORMATEXTENSIBLE(float 48kHz ステレオ)で開く
@@ -3231,7 +3556,7 @@ public:
             error = juce::String::fromUTF8 ("アプリ音声の開始に失敗しました (HRESULT 0x")
                   + juce::String::toHexString ((int) hr) + ")";
             releaseClient();
-            return false;
+            feedPtr = nullptr; return false;
         }
         // COM初期化はstopまで保持する(v0.30.1)。先にCoUninitializeすると
         // キャプチャスレッドが使うIAudioClientが切断される場合がある。
@@ -3255,6 +3580,7 @@ public:
         currentPid = 0;
         if (feedPtr != nullptr)
             feedPtr->running.store (false);
+        feedPtr = nullptr;
         if (comInitOnCaller) { CoUninitialize(); comInitOnCaller = false; }
     }
 
@@ -3286,10 +3612,22 @@ private:
                 hr = captureClient->GetBuffer (&data, &frames, &flags,
                                                nullptr, nullptr);
                 if (FAILED (hr)) { failed = true; break; }
-                if (frames == 0) break; // 空パケットで回り続けない
+                if (frames == 0) { captureClient->ReleaseBuffer (0); break; } // 空パケットで回り続けない
                 if (feedPtr != nullptr)
+                {
                     feedPtr->pushInterleaved ((const float*) data, (int) frames, 2,
                                               (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0);
+                    // 実パケットの塊を溜まり計算へ反映する(v0.64.12)。
+                    // 固定480想定より大きい塊で届くと谷が割れて枯渇する
+                    // ため、大きい方へ即追随し小さい方へは戻す。単発の
+                    // 大パケット(合体配送)で目標が跳ねたままにならない
+                    // よう上限1024・減衰0.98/パケットにする(監査対応:
+                    // 持続的に大きい塊なら毎回再び上がるので追随は保ち、
+                    // 単発なら約0.3秒で通常へ戻る)。
+                    const int prev = feedPtr->blockSize.load();
+                    feedPtr->blockSize.store (juce::jlimit (128, 1024,
+                        juce::jmax ((int) frames, (int) (prev * 0.98))));
+                }
                 captureClient->ReleaseBuffer (frames);
                 hr = captureClient->GetNextPacketSize (&packet);
                 if (FAILED (hr)) { failed = true; break; }
@@ -3374,6 +3712,10 @@ public:
         // APOはエンジン周期(目安10ms=480フレーム)の塊で書く。
         // 実測した塊の大きさで後から追随させる(溜まり目標の計算用)。
         feed.blockSize.store (480);
+        // 溜まり下限768(16ms, v0.64.11): APOの塊(目安480)+受信
+        // ワーカー起床の揺れで谷が0を割ると周期的に枯渇して
+        // パチパチする。平均16msまで溜めて谷に余裕を持たせる。
+        feed.minTargetFrames.store (768);
         feed.running.store (true);
         quit.store (false);
         status.store (statusWaiting);
@@ -3381,6 +3723,8 @@ public:
         catch (...)
         {
             feed.running.store (false);
+            feed.minTargetFrames.store (0);
+            feedPtr = nullptr;
             status.store (statusError);
             error = juce::String::fromUTF8 ("APO吸収の受信スレッドを開始できませんでした");
             return false;
@@ -3397,13 +3741,60 @@ public:
         status.store (statusOff);
         backlog.store (0);
         if (feedPtr != nullptr)
+        {
             feedPtr->running.store (false);
+            feedPtr->minTargetFrames.store (0);
+        }
         feedPtr = nullptr;
     }
 
 private:
     void workerLoop()
     {
+        // 約2ms周期の受信が遅れるとフィードが枯れてパチパチする
+        // (v0.64.11)。送信側ワーカーと同じく優先度を一段上げ、
+        // 高分解能タイマーで待つ。Sleep(2)は環境により約15ms刻み
+        // になり、その間フィードへ何も入らず谷が0を割っていた。
+        SetThreadPriority (GetCurrentThread(),
+                           THREAD_PRIORITY_ABOVE_NORMAL);
+        HANDLE timerHandle = CreateWaitableTimerExW (
+            nullptr, nullptr, 0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/,
+            TIMER_ALL_ACCESS);
+        using TimePeriodFn = UINT (WINAPI*) (UINT);
+        HMODULE winmm = nullptr;
+        TimePeriodFn timeEndPeriodFn = nullptr;
+        if (timerHandle == nullptr)
+        {
+            winmm = LoadLibraryW (L"winmm.dll");
+            if (winmm != nullptr)
+            {
+                auto beginFn = (TimePeriodFn) GetProcAddress (
+                    winmm, "timeBeginPeriod");
+                timeEndPeriodFn = (TimePeriodFn) GetProcAddress (
+                    winmm, "timeEndPeriod");
+                if (beginFn == nullptr || beginFn (1) != 0)
+                {
+                    timeEndPeriodFn = nullptr;
+                    FreeLibrary (winmm);
+                    winmm = nullptr;
+                }
+            }
+        }
+        auto waitStep = [&]
+        {
+            if (timerHandle != nullptr)
+            {
+                LARGE_INTEGER due {};
+                due.QuadPart = -20000; // 2ms
+                if (SetWaitableTimer (timerHandle, &due, 0,
+                                      nullptr, nullptr, FALSE))
+                {
+                    WaitForSingleObject (timerHandle, 50);
+                    return;
+                }
+            }
+            Sleep (2);
+        };
         RenderApoSharedMapping mapping;
         RenderApoReader reader;
         std::vector<float> buf (4096 * 2);
@@ -3464,8 +3855,11 @@ private:
                     ? writePos - lastWritePos : 0;
                 if (burst >= 32 && burst <= 8192 && feedPtr != nullptr)
                 {
-                    burstEstimate = juce::jmax (burstEstimate * 0.98,
-                                                (double) juce::jmin<uint64_t> (burst, 1024));
+                    // APOは64フレームごとにwritePosを公開するため
+                    // 観測deltaは塊そのものより小さい。下限480を
+                    // 割らせないと溜まり計算が痩せて枯渇する(v0.64.11)。
+                    burstEstimate = juce::jmax (burstEstimate * 0.995, 480.0,
+                        (double) juce::jmin<uint64_t> (burst, 1024));
                     feedPtr->blockSize.store (
                         juce::jlimit (128, 1024, (int) burstEstimate));
                 }
@@ -3474,8 +3868,11 @@ private:
             }
             status.store (lastAdvanceTick != 0 && now - lastAdvanceTick <= 700
                               ? statusReceiving : statusWaiting);
-            Sleep (2);
+            waitStep();
         }
+        if (timerHandle != nullptr) CloseHandle (timerHandle);
+        if (timeEndPeriodFn != nullptr) timeEndPeriodFn (1);
+        if (winmm != nullptr) FreeLibrary (winmm);
         // chを外す/終了: enabledを落としてAPOを素通しへ戻す。
         if (mapping.view != nullptr)
             RenderApoReceiverStop (mapping.view, pid);
@@ -4500,8 +4897,9 @@ public:
         feedTargetSlider.setTextValueSuffix (juce::String::fromUTF8 (" ブロック"));
         feedTargetSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 92, 28);
         feedTargetSlider.setTooltip (juce::String::fromUTF8 (
-            "別デバイス/アプリ音声を何ブロック分溜めるか。小さいほど低遅延、"
-            "小さすぎると途切れ・バチバチの原因になります。"
+            "別デバイス/アプリ音声の溜まり量。1.0（既定）は入力の塊が"
+            "遅れても途切れない量、1.0未満は低遅延寄り（まれに1回途切れて"
+            "自動で底上げする場合があります）、2.0はさらに多めです。"
             "入力の塊が大きい場合（アプリ音声など）は途切れ防止の下限が"
             "優先され、このスライダーが効かない範囲があります。"));
         feedTargetSlider.onValueChange = [this]
