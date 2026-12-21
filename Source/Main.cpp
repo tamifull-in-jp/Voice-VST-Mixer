@@ -22,7 +22,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.9";
+static constexpr const char* kAppVersion = "0.64.10";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -2980,6 +2980,9 @@ private:
 // APO自動導入(v0.62): 設定「出力分け」タブの導入/元に戻す。
 // windows.hは上のVCバス→APO送信節で取り込み済み。
 #include "ApoInstaller.h"
+// 再生APO吸収(v0.64.10): 逆向き共有メモリ契約と再生APO自動導入。
+#include "Apo/RenderApoShared.h"
+#include "RenderApoInstaller.h"
 // OBS直結(v0.63): 共有メモリ契約とプラグイン導入。
 #include "Obs/ObsShared.h"
 #include "ObsInstaller.h"
@@ -3327,6 +3330,184 @@ public:
 };
 #endif
 
+
+
+// ===== 再生APO吸収の受信(v0.64.10) =====
+// 未使用の再生エンドポイントへ入れたGFX APO(TvVsmRenderApo.dll)が、
+// TVVSM受信中だけそのエンドポイントを無音化してフロントL/Rを共有
+// メモリリング(48kHzステレオ)へ書く。ここは受信側: ワーカースレッド
+// がheartbeat/enabledを維持し、リングを読んで既存の別デバイス入力
+// フィードへ流す(溜まり/リサンプル/EQ等のFXはそのまま掛かる)。
+// ゲーム音をEQして耳へ返す時、アプリ音声取り込みでは元音を消せず
+// 二重になるが、吸収経路は元音自体を止めるので二重にならない。
+// TVVSMを閉じる/chを外すとenabledを落とし、APOは素通しに戻る
+// (未使用デバイスなので無音のまま)。クラッシュでもheartbeat切れ
+// 500msで素通しに戻る。複数chで選ばれた場合は同一フィードを共用
+// する(吸収は1つ、EQ違いの複数chが可能)。別TVVSMが受信中なら
+// 競合として待機し、横取りしない。
+#if JUCE_WINDOWS
+class RenderApoCapture
+{
+public:
+    enum Status : int
+    {
+        statusOff = 0,       // 未使用
+        statusWaiting = 1,   // APO待ち(未導入/再起動前/ゲーム未再生等)
+        statusReceiving = 2, // 受信中
+        statusConflict = 3,  // 別TVVSMが受信中
+        statusError = 4,
+        statusUnsupported = 5
+    };
+    ~RenderApoCapture() { stop(); }
+    bool isRunning() const { return running.load(); }
+    int getStatus() const { return status.load(); }
+    // 共有リング側の溜まり(遅延表示用。フィード側の溜まりと合算する)
+    uint64_t backlogFrames() const { return backlog.load(); }
+    uint32_t writerRate() const { return rate.load(); }
+
+    bool start (InputFeed& feed, juce::String& error)
+    {
+        stop();
+        feedPtr = &feed;
+        feed.flushPending.store (true);
+        feed.sampleRate.store (48000.0);
+        // APOはエンジン周期(目安10ms=480フレーム)の塊で書く。
+        // 実測した塊の大きさで後から追随させる(溜まり目標の計算用)。
+        feed.blockSize.store (480);
+        feed.running.store (true);
+        quit.store (false);
+        status.store (statusWaiting);
+        try { thread = std::thread ([this] { workerLoop(); }); }
+        catch (...)
+        {
+            feed.running.store (false);
+            status.store (statusError);
+            error = juce::String::fromUTF8 ("APO吸収の受信スレッドを開始できませんでした");
+            return false;
+        }
+        running.store (true);
+        return true;
+    }
+    void stop()
+    {
+        quit.store (true);
+        if (thread.joinable())
+            thread.join(); // ワーカーがenabledを落としてから戻る
+        running.store (false);
+        status.store (statusOff);
+        backlog.store (0);
+        if (feedPtr != nullptr)
+            feedPtr->running.store (false);
+        feedPtr = nullptr;
+    }
+
+private:
+    void workerLoop()
+    {
+        RenderApoSharedMapping mapping;
+        RenderApoReader reader;
+        std::vector<float> buf (4096 * 2);
+        const uint32_t pid = (uint32_t) GetCurrentProcessId();
+        uint64_t lastWritePos = 0;
+        uint64_t lastAdvanceTick = 0;
+        double burstEstimate = 480.0;
+        while (! quit.load())
+        {
+            if (mapping.view == nullptr)
+            {
+                // Global名前空間の作成権限が無い通常ユーザーは、APO
+                // (audiodg)が作るまで開けない。その間はAPO待ち表示で
+                // 再試行する(ゲームを対象デバイスで鳴らすとAPOが作る)。
+                if (! RenderApoSharedCreateOrOpen (mapping))
+                {
+                    status.store (statusWaiting);
+                    Sleep (200);
+                    continue;
+                }
+                if (mapping.created)
+                    RenderApoSharedInitialize (mapping.view);
+                reader.Reset();
+                lastWritePos = 0;
+                lastAdvanceTick = 0;
+            }
+            auto* shared = mapping.view;
+            if (! RenderApoSharedIsReady (shared))
+            {
+                status.store (statusWaiting);
+                Sleep (50);
+                continue;
+            }
+            const uint64_t now = GetTickCount64();
+            if (! RenderApoReceiverTouch (shared, pid, now))
+            {
+                status.store (statusConflict);
+                backlog.store (0);
+                Sleep (100);
+                continue;
+            }
+            // リング→フィード。読める分は全部移す(共有側に溜めない)。
+            for (;;)
+            {
+                const uint32_t n = reader.Poll (shared, buf.data(), 4096);
+                if (n == 0) break;
+                if (feedPtr != nullptr)
+                    feedPtr->pushInterleaved (buf.data(), (int) n, 2, false);
+                if (n < 4096) break;
+            }
+            backlog.store (reader.Backlog (shared));
+            rate.store (shared->writerRate.load (std::memory_order_acquire));
+            const uint64_t writePos =
+                shared->writePos.load (std::memory_order_acquire);
+            if (writePos != lastWritePos)
+            {
+                const uint64_t burst = writePos > lastWritePos
+                    ? writePos - lastWritePos : 0;
+                if (burst >= 32 && burst <= 8192 && feedPtr != nullptr)
+                {
+                    burstEstimate = juce::jmax (burstEstimate * 0.98,
+                                                (double) juce::jmin<uint64_t> (burst, 1024));
+                    feedPtr->blockSize.store (
+                        juce::jlimit (128, 1024, (int) burstEstimate));
+                }
+                lastWritePos = writePos;
+                lastAdvanceTick = now;
+            }
+            status.store (lastAdvanceTick != 0 && now - lastAdvanceTick <= 700
+                              ? statusReceiving : statusWaiting);
+            Sleep (2);
+        }
+        // chを外す/終了: enabledを落としてAPOを素通しへ戻す。
+        if (mapping.view != nullptr)
+            RenderApoReceiverStop (mapping.view, pid);
+        RenderApoSharedClose (mapping);
+    }
+
+    InputFeed* feedPtr = nullptr;
+    std::thread thread;
+    std::atomic<bool> running { false }, quit { false };
+    std::atomic<int> status { statusOff };
+    std::atomic<uint64_t> backlog { 0 };
+    std::atomic<uint32_t> rate { 0 };
+};
+#else
+class RenderApoCapture
+{
+public:
+    enum Status : int { statusOff = 0, statusWaiting = 1,
+                        statusReceiving = 2, statusConflict = 3,
+                        statusError = 4, statusUnsupported = 5 };
+    bool isRunning() const { return false; }
+    int getStatus() const { return statusUnsupported; }
+    uint64_t backlogFrames() const { return 0; }
+    uint32_t writerRate() const { return 0; }
+    bool start (InputFeed&, juce::String& error)
+    {
+        error = juce::String::fromUTF8 ("APO吸収はWindows専用です");
+        return false;
+    }
+    void stop() {}
+};
+#endif
 
 // 音声同期(v0.32): チャンネルごとの遅延線。主軸チャンネルより速い経路を
 // 遅らせてタイミングを揃える（遅い経路は早められない）。
@@ -4130,6 +4311,52 @@ public:
         apoInstallNoteLabel.setColour (juce::Label::textColourId, ui::yellow);
         apoInstallNoteLabel.setJustificationType (juce::Justification::centredLeft);
         refreshApoInstallUi();
+        // 再生APO吸収の導入(v0.64.10): 設定「出力分け」タブ下部。
+        // ゲーム音をEQして耳へ返すための受け口。未使用の再生デバイスへ
+        // GFX APOを入れ、ゲーム出力先をそこへ向ける。
+        renderApoInstallTitleLabel.setText (
+            juce::String::fromUTF8 ("再生APO吸収（ゲーム音の受け口）"),
+            juce::dontSendNotification);
+        renderApoInstallTitleLabel.setFont (ui::fontHeading());
+        renderApoDeviceLabel.setText (juce::String::fromUTF8 ("対象再生デバイス"),
+                                      juce::dontSendNotification);
+        renderApoDeviceLabel.setFont (ui::fontBodyBold());
+        renderApoDeviceLabel.setJustificationType (juce::Justification::centredLeft);
+        renderApoDeviceBox.setTooltip (juce::String::fromUTF8 (
+            "使っていない再生デバイス（例: 未使用のHDMI／光デジタル／別IFの出力）を"
+            "選んでください。普段聞いているデバイスを選ぶと、吸収中はその"
+            "デバイス自体が無音になります。このデバイスのGFXスロットにAPOを入れます。"));
+        renderApoInstallStatusLabel.setFont (ui::fontSmall());
+        renderApoInstallStatusLabel.setJustificationType (juce::Justification::topLeft);
+        renderApoInstallButton.setTooltip (juce::String::fromUTF8 (
+            "選んだ再生デバイスに再生APOを導入します（管理者確認が出ます）。"
+            "触る設定はバックアップされ、「元に戻す」で戻せます。"
+            "既存のドライバAPOは上書きしません。導入後はPC再起動が必要です。"));
+        renderApoInstallButton.onClick = [this] { confirmRenderApoInstall(); };
+        renderApoUninstallButton.setTooltip (juce::String::fromUTF8 (
+            "導入前の設定に戻します（管理者確認が出ます）。"
+            "反映にはPC再起動が必要です。"));
+        renderApoUninstallButton.onClick = [this] { confirmRenderApoUninstall(); };
+        renderApoInstallRefreshButton.setTooltip (juce::String::fromUTF8 (
+            "再生デバイス一覧と導入状態を取り直します。"));
+        renderApoInstallRefreshButton.onClick = [this] { refreshRenderApoInstallUi(); };
+        renderApoInstallNoteLabel.setText (
+            juce::String::fromUTF8 (
+                "手順: 未使用デバイスへ導入→PC再起動→Windowsの音量ミキサーで"
+                "ゲームの出力デバイスをそのデバイスへ→ch入力で「APO吸収」を選び、"
+                "耳フェーダーを上げてEQしてください。"
+                "吸収を導入しないと、ゲーム音EQを耳へ返した時に元音と二重に聞こえます"
+                "（アプリ音声取り込みでも元音は消せません）。"),
+            juce::dontSendNotification);
+        renderApoInstallNoteLabel.setFont (ui::fontSmallBold());
+        renderApoInstallNoteLabel.setColour (juce::Label::textColourId, ui::yellow);
+        renderApoInstallNoteLabel.setJustificationType (juce::Justification::topLeft);
+        renderCaptureStatusLabel.setFont (ui::fontSmall());
+        renderCaptureStatusLabel.setJustificationType (juce::Justification::centredLeft);
+        renderCaptureStatusLabel.setText (
+            juce::String::fromUTF8 ("吸収状態: 未使用（ch入力で「APO吸収」を選ぶと受信開始）"),
+            juce::dontSendNotification);
+        refreshRenderApoInstallUi();
         // 配信バス→OBS直結(v0.63): 既定OFF。設定「出力分け」タブに置く。
         obsStreamToggle.setToggleState (false, juce::dontSendNotification);
         obsStreamToggle.setTooltip (juce::String::fromUTF8 (
@@ -4650,6 +4877,9 @@ public:
                 // 曲が流れず、マイク入力が返ってしまう)
                 if (cc.desiredType == fileAudioTypeName())
                     cc.desiredName = fileAudioChoiceName();
+                // APO吸収も選択肢が1つだけなので同じ扱い(v0.64.10)
+                if (cc.desiredType == renderApoTypeName())
+                    cc.desiredName = renderApoChoiceName();
                 populateInputDevices (false);
                 applyInputSelection (c);
                 selectChannel (c);
@@ -5022,6 +5252,7 @@ public:
         saveAutosaveNow(); // 終了時にも自動保存(v0.27)
         deviceManager.removeChangeListener (this);
         for (int c = 0; c < maxChannels; ++c) closeExternalInput (c);
+        renderCapture.stop(); // APO吸収のenabledを確実に落とす(v0.64.10)
         for (int b = 0; b < 3; ++b) closeOutputBus (b);
         shutdownAudio();
         for (auto& ch : channels)
@@ -5039,6 +5270,10 @@ public:
     { return juce::String::fromUTF8 ("音声ファイル（プレイリスト）"); }
     static juce::String fileAudioChoiceName()
     { return juce::String::fromUTF8 ("プレイリスト再生"); }
+    static juce::String renderApoTypeName() // 再生APO吸収(v0.64.10)
+    { return juce::String::fromUTF8 ("APO吸収（再生デバイス）"); }
+    static juce::String renderApoChoiceName()
+    { return juce::String::fromUTF8 ("再生APO吸収"); }
     // 選択の同一性(v0.30.1): アプリ音声は同じexeでもPIDが違えば別物。
     // exe名だけで比べるとChrome等の複数プロセスで選択が勝手に移る。
     static juce::String choiceIdentity (const InputChoice& choice)
@@ -5050,6 +5285,7 @@ public:
         const auto& ch = channels[(size_t) c];
         if (ch.desiredName.isEmpty()) return false;
         if (ch.desiredType == fileAudioTypeName()) return false; // v0.39
+        if (ch.desiredType == renderApoTypeName()) return false; // v0.64.10
         if (auto* main = deviceManager.getCurrentAudioDevice();
             main != nullptr && main->getTypeName() == ch.desiredType
             && main->getName() == ch.desiredName)
@@ -5117,6 +5353,14 @@ public:
                     break;
                 }
         }
+        // 再生APO吸収(v0.64.10): 選択肢は1つだけ。対象デバイスの指定は
+        // 設定「出力分け」タブの導入欄とWindows側の出力先設定で行う。
+       #if JUCE_WINDOWS
+        typeNames.add (renderApoTypeName());
+        inputChoices.push_back ({ renderApoTypeName(), renderApoChoiceName(),
+                                  juce::String::fromUTF8 ("再生APO吸収（ゲーム音の受け口）"),
+                                  -3 });
+       #endif
         // 音声ファイル入力(v0.39): デバイスではなくプレイリスト再生を
         // 入力にできる。pid=-2が目印。曲の追加はPC側のプレイリスト窓から。
         typeNames.add (fileAudioTypeName());
@@ -5203,6 +5447,11 @@ public:
         feedForChannel[c].store (-1);
         openedIdentity[c].clear();
         appCaptures[(size_t) c].stop(); // アプリ音声(v0.30)
+        if (c == renderOwnerChannel) // 再生APO吸収(v0.64.10)
+        {
+            renderCapture.stop(); // enabledを落として素通しへ戻す
+            renderOwnerChannel = -1;
+        }
         if (externalDevices[(size_t) c] != nullptr)
         {
             externalDevices[(size_t) c]->stop();
@@ -5249,7 +5498,10 @@ public:
             }
             if (feed >= 0 && feed < maxChannels
                 && (externalDevices[(size_t) feed] != nullptr
-                    || appCaptures[(size_t) feed].isRunning())
+                    || appCaptures[(size_t) feed].isRunning()
+                    || (inputChoices[(size_t) (id - 2)].pid == -3
+                        && feed == renderOwnerChannel
+                        && renderCapture.isRunning()))
                 && feeds[(size_t) feed].running.load())
             {
                 selectedChoice[c] = id - 2;
@@ -5303,9 +5555,11 @@ public:
                 && choiceIdentity (inputChoices[(size_t) selectedChoice[other]])
                        == choiceIdentity (choice)
                 && (externalDevices[(size_t) other] != nullptr
-                    || appCaptures[(size_t) other].isRunning()))
+                    || appCaptures[(size_t) other].isRunning()
+                    || (choice.pid == -3 && other == renderOwnerChannel
+                        && renderCapture.isRunning())))
             {
-            if (c == 0 && choice.pid <= 0)
+            if (c == 0 && choice.pid <= 0 && choice.pid != -3)
             {   // ch1はActive channels指定で開き直すため、既定2chで開いた
                 // 共用先を閉じてから下で開く(他chは後で共用し直す)(v0.64.4)
                 closeExternalInput (other);
@@ -5320,6 +5574,23 @@ public:
                 return;
             }
             }
+        }
+        if (choice.pid == -3) // 再生APO吸収(v0.64.10): 共有メモリから受信
+        {
+            juce::String error;
+            if (! renderCapture.start (feeds[(size_t) c], error))
+            {
+                inputStatus[c] = error + juce::String::fromUTF8 ("（メイン入力で動作中）");
+                selectedChoice[c] = -1;
+                return;
+            }
+            feeds[(size_t) c].targetFactor.store (feedTargetFactor.load());
+            feedForChannel[c].store (c);
+            renderOwnerChannel = c;
+            openedIdentity[c] = choiceIdentity (choice);
+            inputStatus[c] = juce::String::fromUTF8 (
+                "APO吸収: APO待ち（再生APO導入→PC再起動→ゲーム出力先を対象デバイスへ）");
+            return;
         }
         if (choice.pid > 0) // アプリ音声(v0.30): プロセスループバックで取り込む
         {
@@ -5622,7 +5893,8 @@ public:
         const auto& ch = channels[0];
         if (ch.desiredName.isNotEmpty()
             && ch.desiredType != appAudioTypeName()
-            && ch.desiredType != fileAudioTypeName())
+            && ch.desiredType != fileAudioTypeName()
+            && ch.desiredType != renderApoTypeName())
             return ch.desiredType;
         if (pendingInitialInputType.isNotEmpty()) return pendingInitialInputType;
         return deviceManager.getCurrentAudioDeviceType();
@@ -5633,7 +5905,8 @@ public:
         const auto& ch = channels[0];
         if (ch.desiredName.isNotEmpty()
             && ch.desiredType != appAudioTypeName()
-            && ch.desiredType != fileAudioTypeName())
+            && ch.desiredType != fileAudioTypeName()
+            && ch.desiredType != renderApoTypeName())
             return ch.desiredName;
         const auto setup = deviceManager.getAudioDeviceSetup();
         if (setup.inputDeviceName.isNotEmpty()) return setup.inputDeviceName;
@@ -5807,6 +6080,7 @@ public:
             && channels[0].desiredName.isNotEmpty()
             && channels[0].desiredType != appAudioTypeName()
             && channels[0].desiredType != fileAudioTypeName()
+            && channels[0].desiredType != renderApoTypeName()
             && (externalDevices[0] != nullptr || feedForChannel[0].load() >= 0))
         {
             closeExternalInput (0);
@@ -5955,9 +6229,10 @@ public:
             "入力と出力は別々に選べます（ASIO／Windows Audioも別々で可）。"
             "Active channelsも入力側・出力側で別々に選べます。");
         if (channels[0].desiredType == appAudioTypeName()
-            || channels[0].desiredType == fileAudioTypeName())
+            || channels[0].desiredType == fileAudioTypeName()
+            || channels[0].desiredType == renderApoTypeName())
             note += juce::String::fromUTF8 (
-                " 現在ch1はアプリ音声/音声ファイル入力です。ここで選ぶと置き換わります。");
+                " 現在ch1はアプリ音声/音声ファイル/APO吸収入力です。ここで選ぶと置き換わります。");
         if (outputBuses[0].mode.load() == 0)
             note += juce::String::fromUTF8 (
                 " 現在耳バスは未割当です。出力デバイスを選ぶと耳へ出ます。");
@@ -6046,7 +6321,8 @@ public:
         const bool preserveInputSpecial = ! inputSide
             && pendingInitialInputName.isEmpty()
             && (channels[0].desiredType == appAudioTypeName()
-                || channels[0].desiredType == fileAudioTypeName());
+                || channels[0].desiredType == fileAudioTypeName()
+                || channels[0].desiredType == renderApoTypeName());
         const bool preserveEarUnassigned = inputSide
             && pendingInitialOutputName.isEmpty()
             && outputBuses[0].mode.load() == 0;
@@ -6957,7 +7233,10 @@ public:
                     "Mは選択中レイヤーだけ止まります（他はそのまま出ます）。\n"
                     "設定「出力分け」で、配信は「配信バスをOBSへ送る」、\n"
                     "VCは「VCバスをAPOへ送る」をONにすると仮想ケーブルなしで届きます。\n"
-                    "初回は同タブ下部でOBSプラグインとAPOの導入が必要です。\n\n"
+                    "初回は同タブ下部でOBSプラグインとAPOの導入が必要です。\n"
+                    "ゲーム音をEQして耳へ返す時は、同タブの「再生APO吸収」も導入してください"
+                    "（導入しないと元音と二重に聞こえます。アプリ音声取り込みでも元音は消せません。"
+                    "配信だけEQなら二重になりません）。\n\n"
                     "6) 音声ファイル再生\n"
                     "設定でaudio typeを「音声ファイル」にすると曲を流せます。\n"
                     "曲の追加はPC側、再生操作はスマホPADからも可。\n\n"
@@ -7112,6 +7391,9 @@ public:
                     "【入力】\n"
                     "・audio typeで入力の種類を選ぶ\n"
                     "・アプリ音声は再生中のアプリだけ出る（出なければ「更新」）\n"
+                    "・APO吸収（再生デバイス）=未使用デバイスへ向けたゲーム音の受け口\n"
+                    "・ゲーム音EQを耳へ返す時はAPO吸収を導入しないと元音と二重に聞こえる"
+                    "（アプリ音声でも元音は消せない）。配信だけEQなら二重にならない\n"
                     "・音声ファイルを選ぶと曲をこのchへ流せる\n"
                     "・入力ゲイン=FX前の増幅、PAN=左右\n\n"
                     "【耳・送り】\n"
@@ -7453,6 +7735,229 @@ public:
             juce::String::fromUTF8 (result.message.c_str()));
     }
 
+
+    // ===== 再生APO吸収の導入(v0.64.10) =====
+    // マイクAPO導入と同じ流れ(状態表示/確認/別スレッド実行/force確認)。
+    void refreshRenderApoInstallUi()
+    {
+        if (renderApoInstallBusy) return;
+        const auto st = renderApoInstall::queryState();
+        renderApoInstallStateCache = st;
+        const int prevId = renderApoDeviceBox.getSelectedId();
+        const std::wstring prevGuid =
+            prevId >= 1 && prevId <= (int) renderApoDeviceGuids.size()
+                ? renderApoDeviceGuids[(size_t) prevId - 1] : std::wstring();
+        renderApoDeviceBox.clear (juce::dontSendNotification);
+        renderApoDeviceGuids.clear();
+        int selectId = 0, firstActiveId = 0;
+        for (size_t i = 0; i < st.endpoints.size(); ++i)
+        {
+            const auto& ep = st.endpoints[i];
+            const char* stateText = ep.state == 1 ? "［有効］"
+                                  : ep.state == 2 ? "［無効］"
+                                  : ep.state == 4 ? "［接続なし］"
+                                  : ep.state == 8 ? "［抜かれている］"
+                                                  : "［不明］";
+            renderApoDeviceBox.addItem (juce::String::fromUTF8 (ep.name.c_str())
+                                            + juce::String::fromUTF8 (stateText),
+                                        (int) i + 1);
+            renderApoDeviceGuids.push_back (ep.guid);
+            if (firstActiveId == 0 && ep.state == 1)
+                firstActiveId = (int) i + 1;
+            if (! st.endpointGuid.empty() && ep.guid == st.endpointGuid)
+                selectId = (int) i + 1;
+            else if (selectId == 0 && ! prevGuid.empty() && ep.guid == prevGuid)
+                selectId = (int) i + 1;
+        }
+        if (selectId == 0) selectId = firstActiveId;
+        if (selectId == 0 && ! st.endpoints.empty()) selectId = 1;
+        if (selectId > 0)
+            renderApoDeviceBox.setSelectedId (selectId, juce::dontSendNotification);
+
+        juce::String status;
+        juce::Colour colour = ui::text;
+        bool canInstall = false, canUninstall = false, canSelect = false;
+        if (! st.supported)
+        {
+            status = juce::String::fromUTF8 ("状態: 再生APO導入はWindowsでのみ使えます。");
+        }
+        else if (st.incomplete)
+        {
+            status = juce::String::fromUTF8 (
+                "状態: 導入記録が不完全です（自動では触りません）。\n"
+                "記録は残してあります。この表示を報告してください。");
+            colour = ui::yellow;
+        }
+        else if (st.installed)
+        {
+            status = juce::String::fromUTF8 ("状態: 導入済み — ")
+                     + juce::String::fromUTF8 (st.endpointName.c_str())
+                     + juce::String::fromUTF8 ("（")
+                     + juce::String::fromUTF8 (st.slotName.c_str())
+                     + juce::String::fromUTF8 ("）");
+            if (st.slotRewritten)
+            {
+                status += juce::String::fromUTF8 (
+                    "\n※スロットが書き換わっています。「元に戻す」で確認が出ます。");
+                colour = ui::yellow;
+            }
+            else if (! st.slotMatches)
+            {
+                status += juce::String::fromUTF8 (
+                    "\n※スロット実値が一致しません。再起動前か確認してください。");
+                colour = ui::yellow;
+            }
+            else if (! st.dllExists)
+            {
+                status += juce::String::fromUTF8 (
+                    "\nDLLが見つかりません。「元に戻す」→PC再起動→「再生APOを導入」で入れ直してください。");
+                colour = ui::yellow;
+            }
+            else
+            {
+                status += juce::String::fromUTF8 (
+                    "\nDLL: あり。ゲームの出力先をこのデバイスへ向け、ch入力で「APO吸収」を選んでください。");
+                colour = ui::green;
+            }
+            canUninstall = true;
+        }
+        else if (st.orphan)
+        {
+            status = juce::String::fromUTF8 (
+                "状態: 記録なしで再生APOが入っています（自動では触りません）。\n"
+                "二重導入を避けるため「再生APOを導入」は止めています。");
+            colour = ui::yellow;
+        }
+        else
+        {
+            status = juce::String::fromUTF8 ("状態: 未導入\n")
+                     + juce::String::fromUTF8 (st.endpoints.empty()
+                         ? "再生デバイスが見つかりません。"
+                         : "未使用の再生デバイスを選んで「再生APOを導入」を押してください（管理者確認が出ます）。");
+            canInstall = selectId > 0;
+            canSelect = selectId > 0;
+        }
+        renderApoInstallStatusLabel.setText (status, juce::dontSendNotification);
+        renderApoInstallStatusLabel.setColour (juce::Label::textColourId, colour);
+        renderApoInstallButton.setEnabled (canInstall);
+        renderApoUninstallButton.setEnabled (canUninstall);
+        renderApoDeviceBox.setEnabled (canSelect);
+        renderApoInstallRefreshButton.setEnabled (true);
+    }
+
+    void confirmRenderApoInstall()
+    {
+        if (renderApoInstallBusy) return;
+        const int id = renderApoDeviceBox.getSelectedId();
+        if (id < 1 || id > (int) renderApoDeviceGuids.size()) return;
+        const std::wstring guid = renderApoDeviceGuids[(size_t) id - 1];
+        auto* alert = new juce::AlertWindow (
+            juce::String::fromUTF8 ("再生APOを導入"),
+            juce::String::fromUTF8 ("「") + renderApoDeviceBox.getText()
+                + juce::String::fromUTF8 (
+                    "」に再生APOを導入します。\n"
+                    "・使っていない再生デバイスを選んでください"
+                    "（吸収中はそのデバイス自体が無音になります）\n"
+                    "・管理者確認（UAC）が出たら許可してください\n"
+                    "・触る設定はバックアップされ「元に戻す」で戻せます\n"
+                    "・未署名APOのため、Windowsの保護付きオーディオ"
+                    "（DisableProtectedAudioDG）を無効化します"
+                    "（マイクAPOと共有。両方外すと元の値に戻ります）\n"
+                    "・既存のドライバAPOは上書きしません\n"
+                    "・導入後はPC再起動が必要です\n\n続けますか？"),
+            juce::AlertWindow::QuestionIcon);
+        alert->addButton (juce::String::fromUTF8 ("導入する"), 1);
+        alert->addButton (juce::String::fromUTF8 ("やめる"), 0);
+        alert->enterModalState (true,
+            juce::ModalCallbackFunction::create ([this, alert, guid] (int result)
+            {
+                delete alert;
+                if (result == 1) runRenderApoOperation (true, guid, false);
+            }), false);
+    }
+
+    void confirmRenderApoUninstall()
+    {
+        if (renderApoInstallBusy) return;
+        auto* alert = new juce::AlertWindow (
+            juce::String::fromUTF8 ("元に戻す"),
+            juce::String::fromUTF8 ("「")
+                + juce::String::fromUTF8 (renderApoInstallStateCache.endpointName.c_str())
+                + juce::String::fromUTF8 (
+                    "」の再生APOを外し、導入前の設定に戻します。\n"
+                    "・管理者確認（UAC）が出たら許可してください\n"
+                    "・反映にはPC再起動が必要です\n\n続けますか？"),
+            juce::AlertWindow::QuestionIcon);
+        alert->addButton (juce::String::fromUTF8 ("元に戻す"), 1);
+        alert->addButton (juce::String::fromUTF8 ("やめる"), 0);
+        alert->enterModalState (true,
+            juce::ModalCallbackFunction::create ([this, alert] (int result)
+            {
+                delete alert;
+                if (result == 1) runRenderApoOperation (false, std::wstring(), false);
+            }), false);
+    }
+
+    void runRenderApoOperation (bool install, std::wstring guid, bool force)
+    {
+        if (renderApoInstallBusy) return;
+        renderApoInstallBusy = true;
+        renderApoInstallButton.setEnabled (false);
+        renderApoUninstallButton.setEnabled (false);
+        renderApoInstallRefreshButton.setEnabled (false);
+        renderApoDeviceBox.setEnabled (false);
+        renderApoInstallStatusLabel.setText (
+            juce::String::fromUTF8 ("処理中…（管理者確認が出たら許可してください）"),
+            juce::dontSendNotification);
+        renderApoInstallStatusLabel.setColour (juce::Label::textColourId, ui::text);
+        auto alive = apoInstallAlive;
+        std::thread ([this, alive, install, guid, force]
+        {
+            const auto result = install ? renderApoInstall::runInstall (guid, force)
+                                        : renderApoInstall::runUninstall (force);
+            if (! alive->load()) return;
+            juce::MessageManager::callAsync (
+                [this, alive, install, guid, result]
+                {
+                    if (! alive->load()) return;
+                    finishRenderApoOperation (install, guid, result);
+                });
+        }).detach();
+    }
+
+    void finishRenderApoOperation (bool install, const std::wstring& guid,
+                                   const renderApoInstall::Result& result)
+    {
+        renderApoInstallBusy = false;
+        refreshRenderApoInstallUi();
+        if (result.code == renderApoInstall::codeNeedsForce)
+        {
+            auto* alert = new juce::AlertWindow (
+                juce::String::fromUTF8 (install ? "再生APO導入の確認" : "元に戻す確認"),
+                juce::String::fromUTF8 (result.message.c_str())
+                    + (renderApoInstall::isAdmin()
+                           ? juce::String()
+                           : juce::String::fromUTF8 ("\n（もう一度管理者確認が出ます）")),
+                juce::AlertWindow::WarningIcon);
+            alert->addButton (juce::String::fromUTF8 (
+                                  install ? "それでも導入する" : "それでも元に戻す"), 1);
+            alert->addButton (juce::String::fromUTF8 ("やめる"), 0);
+            alert->enterModalState (true,
+                juce::ModalCallbackFunction::create (
+                    [this, alert, install, guid] (int chosen)
+                    {
+                        delete alert;
+                        if (chosen == 1) runRenderApoOperation (install, guid, true);
+                    }), false);
+            return;
+        }
+        juce::AlertWindow::showMessageBoxAsync (
+            result.code == renderApoInstall::codeOk ? juce::AlertWindow::InfoIcon
+                                                    : juce::AlertWindow::WarningIcon,
+            juce::String::fromUTF8 (install ? "再生APOを導入" : "元に戻す"),
+            juce::String::fromUTF8 (result.message.c_str()));
+    }
+
     // メイン設定窓(v0.30): デバイス設定・バッファ提案・遅延内訳を集約。
     // 部品そのものを移すので二重管理・同期ずれが無い。
     void openMainSettings()
@@ -7460,6 +7965,7 @@ public:
         populateOutputDevices(); // 後から接続した出力デバイスも一覧に出す(v0.34)
         populateInitialDeviceBoxes (true); // 入力/出力別々ドロップダウン(v0.64.3)
         refreshApoInstallUi();   // APO導入状態を取り直す(v0.62)
+        refreshRenderApoInstallUi(); // 再生APO導入状態も取り直す(v0.64.10)
         refreshObsInstallUi();   // OBS導入状態も取り直す(v0.63)
         if (mainSettingsWindow != nullptr)
         {
@@ -7473,6 +7979,8 @@ public:
             juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
             juce::TextEditor note; // 説明文が全文見えるようスクロール可能に(v0.34)
             juce::Label busTitle;
+            juce::Viewport busViewport; // 出力分けタブは縦スクロール(v0.64.10)
+            juce::Component* busPagePtr = nullptr;
             struct Page : public juce::Component
             {
                 MainComponent& owner; int mode;
@@ -7600,6 +8108,29 @@ public:
                             owner.obsInstallNoteLabel.setBounds (
                                 area.removeFromTop (32));
                         }
+                        {   // 再生APO吸収の導入(v0.64.10)
+                            area.removeFromTop (14);
+                            owner.renderApoInstallTitleLabel.setBounds (
+                                area.removeFromTop (32));
+                            auto r = area.removeFromTop (48);
+                            owner.renderApoDeviceLabel.setBounds (r.removeFromLeft (190));
+                            owner.renderApoDeviceBox.setBounds (r.reduced (0, 4));
+                            owner.renderApoInstallStatusLabel.setBounds (
+                                area.removeFromTop (48));
+                            auto br = area.removeFromTop (52);
+                            owner.renderApoInstallButton.setBounds (
+                                br.removeFromLeft (220).reduced (0, 4));
+                            br.removeFromLeft (12);
+                            owner.renderApoUninstallButton.setBounds (
+                                br.removeFromLeft (200).reduced (0, 4));
+                            br.removeFromLeft (12);
+                            owner.renderApoInstallRefreshButton.setBounds (
+                                br.removeFromLeft (200).reduced (0, 4));
+                            owner.renderApoInstallNoteLabel.setBounds (
+                                area.removeFromTop (76));
+                            owner.renderCaptureStatusLabel.setBounds (
+                                area.removeFromTop (36));
+                        }
                     }
                     else if (notePtr != nullptr)
                         notePtr->setBounds (area);
@@ -7610,6 +8141,7 @@ public:
                 auto* devicePage = new Page (o, 0, nullptr, nullptr);
                 auto* latencyPage = new Page (o, 1, nullptr, nullptr);
                 auto* busPage = new Page (o, 2, nullptr, &busTitle);
+                busPagePtr = busPage;
                 auto* notePage = new Page (o, 3, &note, nullptr);
                 devicePage->addAndMakeVisible (owner.initialDeviceTitleLabel);
                 devicePage->addAndMakeVisible (owner.initialInputLabel);
@@ -7664,6 +8196,15 @@ public:
                 busPage->addAndMakeVisible (owner.obsRemoveButton);
                 busPage->addAndMakeVisible (owner.obsInstallRefreshButton);
                 busPage->addAndMakeVisible (owner.obsInstallNoteLabel);
+                busPage->addAndMakeVisible (owner.renderApoInstallTitleLabel); // v0.64.10
+                busPage->addAndMakeVisible (owner.renderApoDeviceLabel);
+                busPage->addAndMakeVisible (owner.renderApoDeviceBox);
+                busPage->addAndMakeVisible (owner.renderApoInstallStatusLabel);
+                busPage->addAndMakeVisible (owner.renderApoInstallButton);
+                busPage->addAndMakeVisible (owner.renderApoUninstallButton);
+                busPage->addAndMakeVisible (owner.renderApoInstallRefreshButton);
+                busPage->addAndMakeVisible (owner.renderApoInstallNoteLabel);
+                busPage->addAndMakeVisible (owner.renderCaptureStatusLabel);
                 note.setMultiLine (true);
                 note.setReadOnly (true);
                 note.setScrollbarsShown (true);
@@ -7688,6 +8229,12 @@ public:
                     "・未割当のバスは無音（APO送信ONのVCバスとOBS送信ONの配信バスは未割当でも届く）\n"
                     "・APO送信中は相手にVCバスの音が届く（VC送り0は無音）。入力が同じマイクの共有モード取得だとループするのでASIO等で。ハウリングしたらすぐOFF\n"
                     "・別デバイス送りは少し遅延が増える（耳はメインが最速）\n"
+                    "【ゲーム音EQ・APO吸収】\n"
+                    "・ゲーム音をEQして耳へ返す時は、再生APO吸収を導入しないと"
+                    "元音と二重に聞こえる（アプリ音声取り込みでも元音は消せない）\n"
+                    "・配信だけEQする（耳へ返さない）場合は二重にならない\n"
+                    "・手順: 未使用再生デバイスへ再生APO導入→PC再起動→音量ミキサーで"
+                    "ゲーム出力先をそのデバイスへ→ch入力「APO吸収」→耳フェーダー+EQ\n"
                     "・同じデバイスを複数バスで選ぶと合算される\n"
                     "・配信／VCを「メインと同じ出力」にすると二重に聞こえる"),
                     false);
@@ -7695,14 +8242,24 @@ public:
                 tabs.setTabBarDepth (44); // v0.35 大きいタブ
                 tabs.addTab (juce::String::fromUTF8 ("デバイス"), ui::panel, devicePage, true);
                 tabs.addTab (juce::String::fromUTF8 ("遅延"), ui::panel, latencyPage, true);
-                tabs.addTab (juce::String::fromUTF8 ("出力分け"), ui::panel, busPage, true);
+                busViewport.setViewedComponent (busPage, true);
+                busViewport.setScrollBarsShown (true, false);
+                tabs.addTab (juce::String::fromUTF8 ("出力分け"), ui::panel, &busViewport, false);
                 tabs.addTab (juce::String::fromUTF8 ("説明"), ui::panel, notePage, true);
                 addAndMakeVisible (tabs);
                 setWantsKeyboardFocus (true); // 設定窓でもホットキー(v0.36.1)
                 addKeyListener (&owner);
                 setSize (880, 990); // v0.35 タブ化、v0.62 APO導入欄、v0.63 OBS欄の分だけ縦を伸ばした
             }
-            void resized() override { tabs.setBounds (getLocalBounds()); }
+            void resized() override
+            {
+                tabs.setBounds (getLocalBounds());
+                // 出力分けの中身は窓より縦に長いので、幅は表示幅に合わせ
+                // 高さは中身分を確保してViewportでスクロールさせる。
+                if (busPagePtr != nullptr)
+                    busPagePtr->setSize (juce::jmax (0, busViewport.getWidth() - 16),
+                                         juce::jmax (1240, busViewport.getHeight()));
+            }
         };
         struct Window : public juce::DocumentWindow
         {
@@ -18248,6 +18805,42 @@ private:
             if (obsStatusLabel.getText() != obsText)
                 obsStatusLabel.setText (obsText, juce::dontSendNotification);
         }
+        {   // 再生APO吸収の状態表示(v0.64.10)
+            juce::String text;
+            if (! renderCapture.isRunning())
+                text = juce::String::fromUTF8 (
+                    "吸収状態: 未使用（ch入力で「APO吸収」を選ぶと受信開始）");
+            else if (renderCapture.getStatus() == RenderApoCapture::statusReceiving)
+                text = juce::String::fromUTF8 ("吸収状態: 受信中（対象デバイス ")
+                       + juce::String ((int) renderCapture.writerRate())
+                       + juce::String::fromUTF8 ("Hz → 48000Hz）");
+            else if (renderCapture.getStatus() == RenderApoCapture::statusConflict)
+                text = juce::String::fromUTF8 ("吸収状態: 別TVVSMが受信中のため待機");
+            else if (renderCapture.getStatus() == RenderApoCapture::statusUnsupported)
+                text = juce::String::fromUTF8 ("吸収状態: Windows以外では使えません");
+            else
+                text = juce::String::fromUTF8 (
+                    "吸収状態: APO待ち（導入→PC再起動→ゲーム出力先を対象デバイスへ。"
+                    "鳴らない場合はMANUALのログ確認へ）");
+            if (renderCaptureStatusLabel.getText() != text)
+                renderCaptureStatusLabel.setText (text, juce::dontSendNotification);
+            if (renderOwnerChannel >= 0 && renderOwnerChannel < channelCount()
+                && renderCapture.isRunning())
+            {
+                juce::String inputText;
+                if (renderCapture.getStatus() == RenderApoCapture::statusReceiving)
+                    inputText = juce::String::fromUTF8 ("APO吸収: 受信中 ")
+                                + juce::String ((int) renderCapture.writerRate())
+                                + juce::String::fromUTF8 ("Hz→48000Hz");
+                else if (renderCapture.getStatus() == RenderApoCapture::statusConflict)
+                    inputText = juce::String::fromUTF8 ("APO吸収: 別TVVSMが受信中のため待機");
+                else
+                    inputText = juce::String::fromUTF8 (
+                        "APO吸収: APO待ち（導入→PC再起動→ゲーム出力先を対象デバイスへ）");
+                if (inputStatus[renderOwnerChannel] != inputText)
+                    inputStatus[renderOwnerChannel] = inputText;
+            }
+        }
         servicePlayerKeys(); // スペース/矢印(v0.41)
         // マウスを離したのにmouseUpが届かなかった場合(Alt+Tab等)の
         // アンラッチ残り防止(v0.38.1)。PAD窓経由の押下も拾う。
@@ -18449,8 +19042,13 @@ private:
                 if (external && feeds[(size_t) f].running.load()
                     && feeds[(size_t) f].sampleRate.load() > 0.0)
                 {
-                    const double instant = feeds[(size_t) f].fifo.getNumReady() * 1000.0
+                    double instant = feeds[(size_t) f].fifo.getNumReady() * 1000.0
                                          / feeds[(size_t) f].sampleRate.load();
+                    // APO吸収(v0.64.10): 共有リング側の溜まりも合算する
+                    // (音は共有リング→フィードの順に溜まるため)。
+                    if (f == renderOwnerChannel && renderCapture.isRunning())
+                        instant += (double) renderCapture.backlogFrames()
+                                   * 1000.0 / 48000.0;
                     // パケット単位で届くため瞬間値は振れる。表示と警告色が
                     // ちらつかないよう平滑化する(v0.30.1)。
                     smoothedFeedMs[c] = smoothedFeedMs[c] <= 0.0 ? instant
@@ -18554,7 +19152,10 @@ private:
                         + juce::String::fromUTF8 ("ms = 往復目安 ") + juce::String (totalMs[c], 1)
                         + juce::String::fromUTF8 ("ms（最大要因: ")
                         + juce::String::fromUTF8 (biggest)
-                        + (external ? juce::String::fromUTF8 ("／別デバイス経路")
+                        + (external ? juce::String::fromUTF8 (
+                                     channels[(size_t) c].desiredType == renderApoTypeName()
+                                         ? "／APO吸収経路（共有リング+溜まり）"
+                                         : "／別デバイス経路")
                                     : juce::String::fromUTF8 ("／メイン直接・溜まりなし"))
                         + juce::String::fromUTF8 ("）\n");
             }
@@ -18832,6 +19433,8 @@ private:
     std::array<InputFeed, maxChannels> feeds;
     std::array<std::unique_ptr<juce::AudioIODevice>, maxChannels> externalDevices;
     std::array<AppAudioCapture, maxChannels> appCaptures; // アプリ音声(v0.30)
+    RenderApoCapture renderCapture; // 再生APO吸収(v0.64.10)。吸収は1つだけ
+    int renderOwnerChannel = -1;    // フィードを持つch(UIスレッド専用)
     std::vector<InputChoice> inputChoices;
     int selectedChoice[maxChannels] = { -1, -1, -1, -1, -1, -1, -1, -1 }; // UIスレッド専用
     juce::String openedIdentity[maxChannels]; // 実際に開いている入力(v0.30.1。UIスレッド専用)
@@ -18941,6 +19544,20 @@ private:
     std::vector<std::wstring> apoMicGuids; // コンボ項目id-1が添字
     apoInstall::State apoInstallStateCache;
     bool apoInstallBusy = false;
+    // 再生APO吸収の導入(v0.64.10): 設定「出力分け」タブ下部
+    juce::Label renderApoInstallTitleLabel, renderApoDeviceLabel;
+    juce::Label renderApoInstallStatusLabel, renderApoInstallNoteLabel;
+    juce::Label renderCaptureStatusLabel;
+    juce::ComboBox renderApoDeviceBox;
+    juce::TextButton renderApoInstallButton {
+        juce::String::fromUTF8 ("再生APOを導入") };
+    juce::TextButton renderApoUninstallButton {
+        juce::String::fromUTF8 ("元に戻す") };
+    juce::TextButton renderApoInstallRefreshButton {
+        juce::String::fromUTF8 ("状態を再確認") };
+    std::vector<std::wstring> renderApoDeviceGuids;
+    renderApoInstall::State renderApoInstallStateCache;
+    bool renderApoInstallBusy = false;
     bool obsInstallBusy = false; // v0.63.1 OBS導入/取り外しの二重実行防止
     std::shared_ptr<std::atomic<bool>> apoInstallAlive {
         std::make_shared<std::atomic<bool>> (true) };
@@ -19194,6 +19811,7 @@ public:
         // 終了する(通常起動では引数が合わず素通りする)。
         int helperExitCode = 0;
         if (apoInstall::handleHelperCommandLine (helperExitCode)
+            || renderApoInstall::handleHelperCommandLine (helperExitCode)
             || obsInstall::handleHelperCommandLine (helperExitCode))
             std::_Exit (helperExitCode);
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)

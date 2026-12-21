@@ -18,6 +18,10 @@
 //  - ゲインは導入時に1.000(GainMilli=1000)へそろえる。元の値は
 //    バックアップ済みで「元に戻す」で戻る。ツールはゲインを触らな
 //    かったが、素通しが既定という前提を自動導入でも保証するため。
+//  - DisableProtectedAudioDG は再生APO(v0.64.10)と共有の値のため、
+//    元の値は共有記録(HKLM\SOFTWARE\TVVSM\ProtectedAudioBackup)に
+//    1つだけ保持し、どちらか一方でも導入中は1を維持する。両方外した
+//    時に元の値へ戻す。
 //  - Audiosrv再起動は失敗実績があるため行わない。導入/復元の後は
 //    PC再起動を案内する。
 //  - 管理者権限が要る。非管理者時は自プロセスを runas で再起動し、
@@ -377,6 +381,78 @@ namespace detail
         readValue (kBackupKey, (p + L"Data").c_str(), data);
         v.data = data.data;
         return v;
+    }
+
+
+    // DisableProtectedAudioDG はマイクAPOと再生APOで共有の値(v0.64.10)。
+    // 元の値は共有記録に1つだけ保持し、どちらか一方でも導入中は1を
+    // 維持する。片方を外しただけで、もう片方のAPOが読めなくなる
+    // (保護付きオーディオで弾かれる)事故を防ぐため。
+    inline const wchar_t* kSharedProtectedKey =
+        L"SOFTWARE\\TVVSM\\ProtectedAudioBackup";
+    inline const wchar_t* kOtherBackupKey = L"SOFTWARE\\TVVSMRenderApo\\Backup";
+
+    inline bool otherApoInstalled()
+    {
+        return readDwordValue (kOtherBackupKey, L"Complete", 0) != 0
+               && ! readStringValue (kOtherBackupKey, L"EndpointGuid").empty();
+    }
+    inline RegValue loadBackupOneFrom (const wchar_t* key,
+                                       const wchar_t* prefix)
+    {
+        RegValue v;
+        std::wstring p = prefix;
+        v.exists = readDwordValue (key, (p + L"Exists").c_str(), 0) != 0;
+        v.type = readDwordValue (key, (p + L"Type").c_str(), 0);
+        RegValue data;
+        readValue (key, (p + L"Data").c_str(), data);
+        v.data = data.data;
+        return v;
+    }
+    // 導入前: 共有記録が無ければ元の値をそこへ控える。もう片方のAPOが
+    // 導入中なら現在値は1に書き換わっているので、元の値はそちらの
+    // バックアップから写す(旧版で導入済みのPCでも元の値を失わない)。
+    inline bool ensureSharedProtectedBackup (const RegValue& current)
+    {
+        if (readDwordValue (kSharedProtectedKey, L"Complete", 0) != 0)
+            return true;
+        RegValue original = otherApoInstalled()
+            ? loadBackupOneFrom (kOtherBackupKey, L"DisableProtected")
+            : current;
+        std::wstring p = L"DisableProtected";
+        bool ok = writeDword (kSharedProtectedKey, (p + L"Exists").c_str(),
+                              original.exists ? 1 : 0)
+                  && writeDword (kSharedProtectedKey, (p + L"Type").c_str(),
+                                 original.type);
+        if (ok && original.exists)
+            ok = writeValue (kSharedProtectedKey, (p + L"Data").c_str(),
+                             REG_BINARY, original.data.data(),
+                             (DWORD) original.data.size());
+        return ok && writeDword (kSharedProtectedKey, L"Complete", 1);
+    }
+    // 導入が成立しなかった時: もう片方が導入中でなければ共有記録も
+    // 消し、手動変更を古い記録で上書きしないようにする。
+    inline void discardSharedProtectedBackupIfAlone()
+    {
+        if (! otherApoInstalled())
+            RegDeleteTreeW (HKEY_LOCAL_MACHINE, kSharedProtectedKey);
+    }
+    // 元に戻す時: もう片方が導入中なら1を維持し共有記録も残す。
+    // 両方外れる時だけ共有記録(無ければ自分のバックアップ)の
+    // 元の値へ戻して共有記録を消す。
+    inline bool restoreProtectedOnUninstall()
+    {
+        if (otherApoInstalled())
+            return writeDword (kAudioKey, L"DisableProtectedAudioDG", 1);
+        RegValue original =
+            readDwordValue (kSharedProtectedKey, L"Complete", 0) != 0
+                ? loadBackupOneFrom (kSharedProtectedKey, L"DisableProtected")
+                : loadBackupOne (L"DisableProtected");
+        bool ok = restoreValue (kAudioKey, L"DisableProtectedAudioDG",
+                                original);
+        if (ok)
+            RegDeleteTreeW (HKEY_LOCAL_MACHINE, kSharedProtectedKey);
+        return ok;
     }
 
     inline std::wstring programDataDir()
@@ -763,6 +839,7 @@ namespace detail
             && backupOne (L"Modes2", absent)
             && backupOne (L"DisableSysFx", oldDisableSysFx)
             && backupOne (L"DisableProtected", oldDisableProtected)
+            && ensureSharedProtectedBackup (oldDisableProtected)
             && backupOne (L"Gain", oldGain)
             && writeDword (kBackupKey, L"Complete", 1);
         if (! backupOk)
@@ -770,6 +847,7 @@ namespace detail
             // ここまでは対象マイク側を何も変えていないので、途中記録は
             // 消してよい(残すと「不完全なバックアップ」で二度と進めなく
             // なる)。消せなかった時だけ記録を残して報告してもらう。
+            discardSharedProtectedBackupIfAlone();
             LSTATUS del = RegDeleteTreeW (HKEY_LOCAL_MACHINE, kBackupKey);
             if (del == ERROR_SUCCESS || del == ERROR_FILE_NOT_FOUND)
                 return { codeError,
@@ -835,6 +913,7 @@ namespace detail
             deleteRegistration();
             if (rolledBack)
             {
+                discardSharedProtectedBackupIfAlone();
                 RegDeleteTreeW (HKEY_LOCAL_MACHINE, kBackupKey);
                 return { codeError,
                          L"登録中に失敗したため、元の設定へ戻しました。"
@@ -913,8 +992,7 @@ namespace detail
         }
         ok = restoreValue (fxKey, kDisableSysFxName,
                            loadBackupOne (L"DisableSysFx")) && ok;
-        ok = restoreValue (kAudioKey, L"DisableProtectedAudioDG",
-                           loadBackupOne (L"DisableProtected")) && ok;
+        ok = restoreProtectedOnUninstall() && ok;
         ok = restoreValue (kAppKey, L"GainMilli", loadBackupOne (L"Gain"))
              && ok;
         if (! ok)

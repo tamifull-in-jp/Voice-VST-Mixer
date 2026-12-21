@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(TVVSM VERSION 0.64.9)
+project(TVVSM VERSION 0.64.10)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -85,6 +85,31 @@ if(WIN32)
     target_link_options(ApoProbeDll PRIVATE /MANIFEST:NO)
     target_compile_options(ApoProbeDll PRIVATE /utf-8)
   endif()
+  # 再生APO吸収(v0.64.10): 未使用再生エンドポイントのGFXスロットへ
+  # 入れる別DLL。マイクAPOとは別CLSID・別共有メモリ。固定パス出力+
+  # 静的CRT+/MANIFEST:NO はマイクAPOと同じ作法。RCDATA 103で埋め込む。
+  add_library(RenderApoDll SHARED Source/Apo/RenderApo.cpp Source/Apo/RenderApo.def)
+  set(RENDER_APO_DLL_DIR "${CMAKE_CURRENT_BINARY_DIR}/RenderApoDllBin")
+  set_target_properties(RenderApoDll PROPERTIES
+    OUTPUT_NAME TvVsmRenderApo
+    PREFIX ""
+    RUNTIME_OUTPUT_DIRECTORY "${RENDER_APO_DLL_DIR}"
+    ARCHIVE_OUTPUT_DIRECTORY "${RENDER_APO_DLL_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY "${RENDER_APO_DLL_DIR}"
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  foreach(_render_config IN LISTS CMAKE_CONFIGURATION_TYPES)
+    string(TOUPPER "${_render_config}" _render_config_upper)
+    set_target_properties(RenderApoDll PROPERTIES
+      "RUNTIME_OUTPUT_DIRECTORY_${_render_config_upper}" "${RENDER_APO_DLL_DIR}"
+      "ARCHIVE_OUTPUT_DIRECTORY_${_render_config_upper}" "${RENDER_APO_DLL_DIR}"
+      "LIBRARY_OUTPUT_DIRECTORY_${_render_config_upper}" "${RENDER_APO_DLL_DIR}")
+  endforeach()
+  target_compile_definitions(RenderApoDll PRIVATE NOMINMAX UNICODE _UNICODE)
+  target_link_libraries(RenderApoDll PRIVATE ole32 advapi32)
+  if(MSVC)
+    target_link_options(RenderApoDll PRIVATE /MANIFEST:NO)
+    target_compile_options(RenderApoDll PRIVATE /utf-8)
+  endif()
   # 生成.rcがDLLの固定パスを指す。CMAKE_CURRENT_BINARY_DIRは
   # スラッシュ区切りなので、.rcの文字列でバックスラッシュが
   # エスケープとして解釈される心配もない。add_dependenciesで
@@ -144,11 +169,11 @@ if(WIN32)
       "${CMAKE_CURRENT_BINARY_DIR}/obs_import.lib")
   endif()
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc"
-    "#pragma code_page(65001)\n101 RCDATA \"${APO_DLL_DIR}/ApoProbe.dll\"\n102 RCDATA \"${OBS_DLL_DIR}/latencyprobe-obs.dll\"\n")
+    "#pragma code_page(65001)\n101 RCDATA \"${APO_DLL_DIR}/ApoProbe.dll\"\n102 RCDATA \"${OBS_DLL_DIR}/latencyprobe-obs.dll\"\n103 RCDATA \"${RENDER_APO_DLL_DIR}/TvVsmRenderApo.dll\"\n")
   set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc"
-    PROPERTIES OBJECT_DEPENDS "${APO_DLL_DIR}/ApoProbe.dll;${OBS_DLL_DIR}/latencyprobe-obs.dll")
+    PROPERTIES OBJECT_DEPENDS "${APO_DLL_DIR}/ApoProbe.dll;${OBS_DLL_DIR}/latencyprobe-obs.dll;${RENDER_APO_DLL_DIR}/TvVsmRenderApo.dll")
   target_sources(TVVSM PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ApoDll.rc")
-  add_dependencies(TVVSM ApoProbeDll LatencyProbeObs)
+  add_dependencies(TVVSM ApoProbeDll LatencyProbeObs RenderApoDll)
 endif()
 target_link_libraries(TVVSM PRIVATE
   juce::juce_audio_utils
