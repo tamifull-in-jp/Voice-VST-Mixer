@@ -8,6 +8,8 @@
 #include <functional>
 #include <thread>
 #include <map>
+#include <set>
+#include <tuple>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -20,7 +22,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.5";
+static constexpr const char* kAppVersion = "0.64.8";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -1330,6 +1332,14 @@ struct PluginSlot
         }
     }
     std::atomic<bool> momentary { false }; // true=アンラッチ(押している間だけ有効) false=ラッチ
+    // 行き先パターン(v0.64.8 たみ指定): 耳/配信/VCの複数に掛けるFXは
+    // バスごとの連携コピーとして置き、同じlinkIdで束ねる(0=単独/共通)。
+    // 1つの実体を複数バスで使い回すとディレイ等の状態がバス数分進んで
+    // しまうため、コピー同士の設定・ON/OFFを同期する方式にした。
+    // PADは連携コピー全部を対象にした1ボタンになる。
+    int linkId = 0;
+    // 連携同期の前回値(UIスレッド専用)。どれか1つのコピーが前回値と
+    // 違ったら、その値を他のコピーへ写す。
     // EQプリセット(v0.64.2): ゲーム別などにEQ設定(params[0..32])を
     // 名前付きで複数持ち、EQ窓/クイックボタンで切り替える。UIスレッド
     // だけが触る(音声側はparamsのatomicだけを読む)。
@@ -1339,6 +1349,17 @@ struct PluginSlot
     // 開いているEQ窓への同期通知(v0.64.2監査)。クイック/ホットキー/
     // スマホで切り替えた時、EQ窓の古い表示で上書き・削除させない。
     std::function<void()> eqEditorSync;
+    std::function<void()> builtinEditorSync; // 再表示時に表示を合わせる(v0.64.8監査)
+    // 連携同期の前回値(UIスレッド専用、v0.64.8)。どれか1つのコピーが
+    // 前回値と違ったら、その値を他のコピーへ写す。
+    bool linkSnapshotValid = false;
+    std::array<float, 40> linkParams {};
+    bool linkBypassed = false, linkMomentary = false;
+    int linkEqPresetIndex = -2;
+    std::vector<EqPreset> linkEqPresets;
+    juce::MemoryBlock linkVstState;
+    juce::MemoryBlock linkPendingVstState; // 安定確認中のVST状態(v0.64.8監査)
+    int linkPendingVstCount = 0;
     // 標準FXパラメータ (kindごとに意味が変わる)
     std::array<std::atomic<float>, 40> params {};
     float env = 0.0f;
@@ -3507,7 +3528,20 @@ struct ChannelStrip
     std::atomic<bool> fileInput { false }; // 音声ファイル(プレイリスト)入力(v0.39)
     std::atomic<float> inGainDb { 0.0f }, streamGain { 1.0f },
                        talkbackGain { 0.0f }, panValue { 0.0f };
-    std::atomic<bool> muted { false }, solo { false };
+    // レイヤー別ミュート(v0.64.6 たみ指定): [0]=耳 [1]=配 [2]=VC。
+    // Mボタン/Mキーは選択中フェーダーレイヤーだけを切り替える。
+    // 以前は全体で1つだったため、耳だけ/配信だけFXをMで切り分け
+    // できず「両方入る・Mが同期する」状態だった。旧設定の単一
+    // "muted"属性は読込時に全バスへ移行する(applyStateXml)。
+    std::array<std::atomic<bool>, 3> busMuted {{ false, false, false }};
+    std::atomic<bool> solo { false };
+    bool busMutedAt (int layer) const
+    { return busMuted[(size_t) juce::jlimit (0, 2, layer)].load(); }
+    bool anyBusMuted() const
+    { return busMuted[0].load() || busMuted[1].load() || busMuted[2].load(); }
+    bool allBusMuted() const
+    { return busMuted[0].load() && busMuted[1].load() && busMuted[2].load(); }
+    void setAllBusMuted (bool m) { for (auto& b : busMuted) b.store (m); }
     // 平滑化用（前ブロックのゲイン）。追加・削除・詰め替えでUI側が初期化
     // するためatomic(v0.29.1)。初期化しないと、前に使っていたchの
     // 入力ゲイン(+24dB等)から1ブロックだけ爆音で始まることがある。
@@ -3926,9 +3960,9 @@ public:
         addAndMakeVisible (faderLayerLabel); // 見出し復活(v0.59.3)
         {
             const char* tips[3] = {
-                "表フェーダーで各chのトークバック（自分の耳への返し量）を調整します。右クリックで名前を変更できます",
-                "表フェーダーで各chのデバイス音量（配信への送り量）を調整します。右クリックで名前を変更できます",
-                "表フェーダーで各chのVC送り（通話への送り量）を調整します。右クリックで名前を変更できます" };
+                "表フェーダーとMボタンで各chのトークバック（自分の耳への返し）を調整します。Mはこのレイヤーだけ止めます。右クリックで名前を変更できます",
+                "表フェーダーとMボタンで各chのデバイス音量（配信への送り）を調整します。Mはこのレイヤーだけ止めます。右クリックで名前を変更できます",
+                "表フェーダーとMボタンで各chのVC送り（通話への送り）を調整します。Mはこのレイヤーだけ止めます。右クリックで名前を変更できます" };
             for (int i = 0; i < 3; ++i)
             {
                 auto& b = faderLayerButtons[(size_t) i];
@@ -4021,7 +4055,8 @@ public:
         mixMonitorToggle.setToggleState (false, juce::dontSendNotification);
         mixMonitorToggle.setTooltip (juce::String::fromUTF8 (
             "OFF: 耳への返しはトークバックだけ（0なら返りません）。"
-            "ON: デバイス音量のミックスも耳に出ます（トークバックとは加算せず大きい方だけ）。"));
+            "ON: 配信バスの音（配信だけFXも含む）も耳に出ます"
+            "（トークバックとは加算せず大きい方だけ。配レイヤーがM中なら補充分も止まります）。"));
         mixMonitorToggle.onClick = [this]
         {
             mixMonitor.store (mixMonitorToggle.getToggleState());
@@ -4286,7 +4321,7 @@ public:
         // バス別FX切替(v0.64.5): 共通の後段に耳/配信/VC専用チェーンを
         // 付けられる。既定は共通で、切り替えた先へ一覧・追加・削除・
         // 並べ替え・編集・表/PADへ出す、がそのまま効く。
-        fxBusLabel.setText (juce::String::fromUTF8 ("FXの行き先"),
+        fxBusLabel.setText (juce::String::fromUTF8 ("FX一覧"),
                             juce::dontSendNotification);
         fxBusLabel.setJustificationType (juce::Justification::centredRight);
         addAndMakeVisible (fxBusLabel);
@@ -4296,9 +4331,10 @@ public:
         fxBusBox.addItem (juce::String::fromUTF8 ("VCだけ"), 4);
         fxBusBox.setSelectedId (1, juce::dontSendNotification);
         fxBusBox.setTooltip (juce::String::fromUTF8 (
-            "共通=耳・配信・VC全部に掛かるFX。耳だけ/配信だけ/VCだけは"
-            "共通の後ろに付く、その行き先専用のFXです（例: VCだけ"
-            "ノイズ抑制を強く、耳だけリバーブ）。空のままなら従来通りです。"));
+            "表示するFX一覧の切替です。共通=耳・配信・VC全部に掛かるFX。"
+            "耳だけ/配信だけ/VCだけは共通の後ろに付く専用FXです。"
+            "FXごとの行き先は右の「かける先」チェック（複数可）で変えます"
+            "（例: 配信+VCだけディレイ）。"));
         fxBusBox.onChange = [this]
         {
             fxBusTarget = juce::jlimit (0, 3, fxBusBox.getSelectedId() - 1);
@@ -4311,8 +4347,30 @@ public:
                     + juce::String ((int) fxChain().size())
                     + juce::String::fromUTF8 ("件）"),
                 juce::dontSendNotification);
+            refreshFxDestToggles();
         };
         addAndMakeVisible (fxBusBox);
+        // 行き先パターン(v0.64.8 たみ指定): 選択中FXを耳/配信/VCの
+        // どれに掛けるかをチェックで選ぶ(複数可)。例: 配信+VCだけ
+        // ディレイ、耳には掛けない。PADを並べて合成しなくても
+        // 1つのFX・1つのPADボタンで済むようにする。
+        fxDestLabel.setText (juce::String::fromUTF8 ("かける先"),
+                             juce::dontSendNotification);
+        fxDestLabel.setJustificationType (juce::Justification::centredRight);
+        addAndMakeVisible (fxDestLabel);
+        {
+            const char* destNames[3] = { "耳", "配信", "VC" };
+            for (int b = 0; b < 3; ++b)
+            {
+                auto& t = fxDestToggles[(size_t) b];
+                t.setButtonText (juce::String::fromUTF8 (destNames[b]));
+                t.setTooltip (juce::String::fromUTF8 (
+                    "一覧で選んだFXをこの行き先に掛けるかどうか（複数選べます）。"
+                    "全部チェック=共通（全バス）。最低1つは必要です。"));
+                t.onClick = [this, b] { applyFxDestinationToggle (b); };
+                addAndMakeVisible (t);
+            }
+        }
         editorButton.setTooltip (juce::String::fromUTF8 ("選択したFXの窓を開く"));
         editorButton.onClick = [this] { openEditor(); };
         addAndMakeVisible (editorButton);
@@ -4322,7 +4380,7 @@ public:
         {
             if (auto* slot = selectedSlot(); slot != nullptr && slot->momentary.load())
             {
-                slot->setBypassed (! bypassButton.isDown());
+                setLinkedBypassed (slot->id, ! bypassButton.isDown());
                 chainList.repaint();
             }
         };
@@ -4761,7 +4819,10 @@ public:
             ch.soloButton.setComponentID ("stripIcon");
             ch.fxButton.setComponentID ("stripFx"); // v0.55 幅基準フォント
             ch.removeButton.setComponentID ("stripIcon");
-            ch.muteButton.setTooltip (juce::String::fromUTF8 ("ミュート（Mキー）"));
+            ch.muteButton.setTooltip (juce::String::fromUTF8 (
+                "ミュート（Mキー）: 選択中レイヤー（耳/配/VC）だけを止めます。"
+                "他のレイヤーはそのままです。レイヤーを切り替えるとM表示も"
+                "そのレイヤーの状態に変わります。"));
             ch.soloButton.setTooltip (juce::String::fromUTF8 ("SOLO（Sキー。このチャンネルだけ聞く。音量は耳フェーダーに追従）"));
             ch.fxButton.setTooltip (juce::String::fromUTF8 ("FX+: エフェクト一覧を開く"));
             ch.muteButton.setClickingTogglesState (true);
@@ -4773,7 +4834,9 @@ public:
             ch.muteButton.onClick = [this, c]
             {
                 auto& cc = channels[(size_t) c];
-                cc.muted.store (cc.muteButton.getToggleState());
+                // Mは選択中レイヤーだけ(v0.64.6)。他バスのMは触らない。
+                const int layer = juce::jlimit (0, 2, faderLayer.load());
+                cc.busMuted[(size_t) layer].store (cc.muteButton.getToggleState());
                 cc.muteButton.setColour (juce::TextButton::buttonOnColourId, ui::red);
                 updateSoloStatus();
                 selectChannel (c);
@@ -6228,15 +6291,15 @@ public:
             || feedForChannel[0].load() >= 0;
         if (! separateInputOk)
         {
-            channels[0].muted.store (true); // 意図しないメイン入力へ落とさない
-            channels[0].muteButton.setToggleState (true, juce::dontSendNotification);
+            channels[0].setAllBusMuted (true); // 意図しないメイン入力へ落とさない(全バスM v0.64.6)
+            refreshMuteButtons();
         }
         juce::String rateText;
         if (auto* now = deviceManager.getCurrentAudioDevice())
             rateText = " " + juce::String (now->getCurrentSampleRate(), 0)
                      + "Hz buffer " + juce::String (now->getCurrentBufferSizeSamples());
         initialDeviceStatusOverride =
-            (separateInputOk ? juce::String() : juce::String::fromUTF8 ("⚠ 入力を開けませんでした。ch1をミュートしました: "))
+            (separateInputOk ? juce::String() : juce::String::fromUTF8 ("⚠ 入力を開けませんでした。ch1を全バス（耳/配/VC）ミュートしました: "))
             + juce::String::fromUTF8 ("入力: ")
             + (preserveInputSpecial ? savedInputName + " [" + savedInputType + "]"
                                     : inChoice.name + " [" + inChoice.type + "]")
@@ -6397,6 +6460,34 @@ public:
         return layer == 0 ? ch.talkbackGain.load()
              : layer == 2 ? ch.vcGain.load() : ch.streamGain.load();
     }
+    // Mボタン表示を全ch選択中レイヤーへ追随させる(v0.64.6)。
+    // レイヤー切替・追加/削除・読込・並べ替えの後に呼ぶ。ボタンは
+    // 1個しかないため、表示は常に「今のレイヤーのM状態」になる。
+    void refreshMuteButtons()
+    {
+        const int layer = juce::jlimit (0, 2, faderLayer.load());
+        for (auto& ch : channels)
+        {
+            ch.muteButton.setToggleState (ch.busMutedAt (layer),
+                                          juce::dontSendNotification);
+            ch.muteButton.setColour (juce::TextButton::buttonOnColourId, ui::red);
+            ch.muteButton.setTooltip (juce::String::fromUTF8 (
+                    "ミュート（Mキー）: 選択中レイヤー「")
+                + faderLayerNames[(size_t) layer]
+                + juce::String::fromUTF8 (
+                    "」だけを止めます。他のレイヤー（耳/配/VC）はそのままです。"
+                    "レイヤーを切り替えるとM表示もそのレイヤーの状態に変わります。"));
+        }
+    }
+    // メニュー表示用: どのレイヤーがM中か（例［M中:耳/配］）(v0.64.6)
+    juce::String busMutedLabel (ChannelStrip& ch)
+    {
+        juce::StringArray who;
+        for (int i = 0; i < 3; ++i)
+            if (ch.busMutedAt (i)) who.add (faderLayerNames[(size_t) i]);
+        return who.isEmpty() ? juce::String()
+            : juce::String::fromUTF8 ("［M中:") + who.joinIntoString ("/") + "］";
+    }
     void refreshFaderLayer()
     {
         const int layer = juce::jlimit (0, 2, faderLayer.load());
@@ -6432,6 +6523,7 @@ public:
             ch.streamSlider.setTooltip (status
                 + juce::String::fromUTF8 ("。左のレイヤーボタンで切替（右クリックで名前変更）、各バスの値は保存されます。ダブルクリックでは戻りません。"));
         }
+        refreshMuteButtons(); // M表示も選択中レイヤーへ追随(v0.64.6)
         repaint();
     }
     void setFaderLayer (int layer)
@@ -6547,7 +6639,8 @@ public:
                 &scanButton, &categoryBox, &pluginBox, &addButton,
                 &editorButton, &bypassButton, &upButton, &downButton,
                 &removeButton, &statusLabel, &quickAddButton,
-                &templateButton, &fxBusLabel, &fxBusBox, &chainList })
+                &templateButton, &fxBusLabel, &fxBusBox, &fxDestLabel,
+                &fxDestToggles[0], &fxDestToggles[1], &fxDestToggles[2], &chainList })
             addAndMakeVisible (comp);
         if (fxWindow != nullptr) fxWindow->setVisible (false);
     }
@@ -6706,8 +6799,7 @@ public:
                                : juce::String())
                         + (ch.solo.load() ? juce::String::fromUTF8 ("［SOLO中］")
                                           : juce::String())
-                        + (ch.muted.load() ? juce::String::fromUTF8 ("［M中］")
-                                           : juce::String());
+                        + busMutedLabel (ch); // どのレイヤーがM中か(v0.64.6)
                     stripMenu.addSubMenu (label, chMenu);
                 }
                 stripMenu.addSeparator();
@@ -6836,6 +6928,8 @@ public:
                     "FXを表のボタンやPADに出してON/OFF。\n"
                     "右クリックでホットキーも割り当てられます。\n\n"
                     "5) 出力分け（耳／配信／VC）\n"
+                    "左の「耳」「配」「VC」でフェーダーとミュート（M）の対象が切り替わります。\n"
+                    "Mは選択中レイヤーだけ止まります（他はそのまま出ます）。\n"
                     "設定「出力分け」で、配信は「配信バスをOBSへ送る」、\n"
                     "VCは「VCバスをAPOへ送る」をONにすると仮想ケーブルなしで届きます。\n"
                     "初回は同タブ下部でOBSプラグインとAPOの導入が必要です。\n\n"
@@ -7796,7 +7890,9 @@ public:
             if (channels[(size_t) c].solo.load())
             {
                 who.add ("ch" + juce::String (c + 1));
-                if (! channels[(size_t) c].muted.load()) anyAudibleSolo = true;
+                // SOLOは耳側だけの仕様なので、無音判定は耳M基準(v0.64.6)。
+                // 配/VCだけM中でも耳では聞こえるため「無音」と言わない。
+                if (! channels[(size_t) c].busMutedAt (0)) anyAudibleSolo = true;
             }
         if (who.isEmpty())
         {
@@ -7811,7 +7907,7 @@ public:
         juce::String text = juce::String::fromUTF8 ("SOLO中：") + who.joinIntoString ("+")
             + juce::String::fromUTF8 ("だけ聞こえます（音量は耳フェーダー追従）／他はモニターミュート");
         if (! anyAudibleSolo)
-            text += juce::String::fromUTF8 (" ※M中のため無音");
+            text += juce::String::fromUTF8 (" ※耳レイヤーM中のため無音");
         soloStatusLabel.setColour (juce::Label::textColourId, ui::amber);
         soloStatusLabel.setText (text, juce::dontSendNotification);
         refreshMonitorTabs(); // v0.53 スペアナ対象表示
@@ -8077,7 +8173,8 @@ public:
             int inputSource = 0, inputBoxId = 1;
             double inGain = 0, stream = 1, talkback = 0, pan = 0, vc = 1;
             float inGainDb = 0, streamGain = 1, talkbackGain = 0, panValue = 0, vcGain = 1;
-            bool direct = false, muted = false, solo = false;
+            bool direct = false, solo = false;
+            bool busMuted[3] = { false, false, false }; // レイヤー別M(v0.64.6)
             float lastVcL = 0, lastVcR = 0, lastStreamL = 0, lastStreamR = 0;
             int talkbackTap = 1;
             double syncTrim = 0; float syncTrimMs = 0, syncBaseMs = 0;
@@ -8100,7 +8197,8 @@ public:
             sn.talkback = ch.talkbackSlider.getValue(); sn.talkbackGain = ch.talkbackGain.load();
             sn.pan = ch.panSlider.getValue(); sn.panValue = ch.panValue.load();
             sn.vc = ch.vcSlider.getValue(); sn.vcGain = ch.vcGain.load();
-            sn.direct = ch.direct.load(); sn.muted = ch.muted.load(); sn.solo = ch.solo.load();
+            sn.direct = ch.direct.load(); sn.solo = ch.solo.load();
+            for (int b = 0; b < 3; ++b) sn.busMuted[b] = ch.busMutedAt (b);
             sn.lastVcL = ch.lastVcL.load(); sn.lastVcR = ch.lastVcR.load();
             sn.lastStreamL = ch.lastStreamL.load(); sn.lastStreamR = ch.lastStreamR.load();
             sn.talkbackTap = ch.talkbackTap.load();
@@ -8133,8 +8231,11 @@ public:
             ch.vcGain.store (sn.vcGain);
             ch.direct.store (sn.direct);
             ch.directButton.setToggleState (sn.direct, juce::dontSendNotification);
-            ch.muted.store (sn.muted); ch.solo.store (sn.solo);
-            ch.muteButton.setToggleState (sn.muted, juce::dontSendNotification);
+            for (int b = 0; b < 3; ++b)
+                ch.busMuted[(size_t) b].store (sn.busMuted[b]);
+            ch.solo.store (sn.solo);
+            // Mボタン表示は並べ替え後のrefreshChannelVisibilityで
+            // 選択中レイヤーへ合わせ直す(v0.64.6)。
             ch.soloButton.setToggleState (sn.solo, juce::dontSendNotification);
             ch.lastVcL.store (sn.lastVcL); ch.lastVcR.store (sn.lastVcR);
             ch.lastStreamL.store (sn.lastStreamL); ch.lastStreamR.store (sn.lastStreamR);
@@ -8269,7 +8370,7 @@ public:
         ch.directButton.setToggleState (false, juce::dontSendNotification);
         ch.lastVcL.store (0.0f); ch.lastVcR.store (0.0f);
         ch.lastStreamL.store (0.0f); ch.lastStreamR.store (0.0f);
-        ch.muted.store (false);
+        ch.setAllBusMuted (false); // 初期化は全バスM解除(v0.64.6)。追加時は呼び側で全バスMにする
         ch.solo.store (false);
         ch.muteButton.setToggleState (false, juce::dontSendNotification);
         ch.soloButton.setToggleState (false, juce::dontSendNotification);
@@ -8311,10 +8412,11 @@ public:
         if (n >= maxChannels) return;
         closeBeepEditors();
         resetChannelDefaults (n);
-        // 新chはM中で開始する(v0.29.1)。初期入力はメインIN1・配信へ1.0
-        // なので、そのままだとch1の声が二重になって急に大きくなる。
-        channels[(size_t) n].muted.store (true);
-        channels[(size_t) n].muteButton.setToggleState (true, juce::dontSendNotification);
+        // 新chは全バスM中で開始する(v0.29.1、v0.64.6で全バス明示)。
+        // 初期入力はメインIN1・配信へ1.0なので、そのままだとch1の声が
+        // 二重になって急に大きくなる。耳/配/VCどのレイヤーで見ても
+        // M点灯から始まり、使うレイヤーごとにMを外す。
+        channels[(size_t) n].setAllBusMuted (true);
         numChannels.store (n + 1);
         rebuildDuckBoxes();
         rebuildSyncBoxes();
@@ -8329,7 +8431,7 @@ public:
             verticalLayout ? stripsContent.getHeight() : 0);
         selectChannel (n);
         soloStatusLabel.setText (juce::String::fromUTF8 ("ch") + juce::String (n + 1)
-                                     + juce::String::fromUTF8 ("を追加しました（M中で開始。入力を選んでMを外してください）"),
+                                     + juce::String::fromUTF8 ("を追加しました（全バスM中で開始。入力を選んで、使うレイヤーごとにMを外してください）"),
                                  juce::dontSendNotification);
     }
 
@@ -8439,9 +8541,10 @@ public:
             dst.syncSnapPending.store (true);
             dst.syncResetPending.store (true); // 遅延線は音声側で空にする(v0.64.5監査)
             dst.lastTbL.store (0.0f); dst.lastTbR.store (0.0f);
-            dst.muted.store (src.muted.load());
+            for (int b = 0; b < 3; ++b) // レイヤー別Mも内容と一緒に詰める(v0.64.6)
+                dst.busMuted[(size_t) b].store (src.busMutedAt (b));
             dst.solo.store (src.solo.load());
-            dst.muteButton.setToggleState (src.muted.load(), juce::dontSendNotification);
+            // Mボタン表示は削除後のrefreshChannelVisibilityで合わせ直す。
             dst.soloButton.setToggleState (src.solo.load(), juce::dontSendNotification);
             // 平滑化ゲインも内容と一緒に移す(v0.29.1。移さないと詰めた先の
             // 旧ゲインから1ブロックだけ音量が跳ねる)
@@ -9504,7 +9607,10 @@ public:
             const double srNow = currentSampleRate > 0 ? currentSampleRate : 48000.0;
             const bool beepSuppress = beepSounding[src] || beepMixMute[src];
             duckDetectSuppressed.store (beepSuppress);
-            const float peak = (channels[(size_t) src].muted.load() || beepSuppress)
+            // 検出は全バスMの時だけ止める(v0.64.6)。耳だけMでも配信/VC
+            // では声が出ていてダッキングが要るため、選択中レイヤーや
+            // 耳だけを基準にしない。
+            const float peak = (channels[(size_t) src].allBusMuted() || beepSuppress)
                                    ? 0.0f : channels[(size_t) src].detectPeak.load();
             const float release = (float) std::exp (-(double) num / (srNow * 0.15));
             duckEnv = juce::jmax (peak, duckEnv * release);
@@ -9563,18 +9669,27 @@ public:
             const float pan = ch.panValue.load() / 50.0f; // -1..1
             const float panL = std::sqrt (juce::jlimit (0.0f, 1.0f, 1.0f - pan));
             const float panR = std::sqrt (juce::jlimit (0.0f, 1.0f, 1.0f + pan));
-            const bool muted = ch.muted.load() || beepMixMute[c]
-                               || ch.swapGate.load(); // 並べ替え中も全バス無音(v0.64.5監査)
-            const float stream = muted ? 0.0f : ch.streamGain.load(); // デバイス音量=ミックス量
+            // レイヤー別M(v0.64.6): 耳/配/VCを個別に止める。
+            // beepMixMute(相手BEEP)とswapGate(並べ替え中)は従来通り
+            // 全バス無音。以前はMが全体で1つだったため、耳バスと
+            // 配信バスが同じヘッドホンへ合算される構成では、耳だけ
+            // FXも配信だけFXも両方聞こえ、Mで片方だけ止めて
+            // 切り分けることができなかった。
+            const bool allGate = beepMixMute[c] || ch.swapGate.load();
+            const bool earMuted    = allGate || ch.busMutedAt (0);
+            const bool streamMuted = allGate || ch.busMutedAt (1);
+            const bool vcMuted     = allGate || ch.busMutedAt (2);
+            const float stream = streamMuted ? 0.0f : ch.streamGain.load(); // デバイス音量=ミックス量
             // 耳への返しはトークバックだけが担当する(v0.31)。以前は
             // デバイス音量+トークバックを同じ出力へ加算していたため、
             // トークバック0でもデバイス音量で耳に返ってしまっていた。
             // SOLO中も耳フェーダー(トークバック量)に追従する(v0.55
             // たみ指定)。以前は最低1.0で聞く作りで、下げている
             // 音楽chをSOLOすると急に大音量になっていた。
-            // M中のチャンネルはSOLOでも無音（Mを勝手に解除しない）。
+            // 耳M中のチャンネルはSOLOでも無音（Mを勝手に解除しない）。
+            // SOLOは耳側だけに効き、配信/VC送りは止めない(従来通り)。
             const bool monitorMutedBySolo = anySolo && ! ch.solo.load();
-            const float mon = (muted || monitorMutedBySolo) ? 0.0f
+            const float mon = (earMuted || monitorMutedBySolo) ? 0.0f
                 : ch.talkbackGain.load();
             float duckFactor = 1.0f;
             if (c == duckTarget.load())
@@ -9590,22 +9705,38 @@ public:
                     -juce::Decibels::gainToDecibels (duckGainState, -60.0f)));
             }
             // 物理出力は1系統。耳への返し（トークバック取り出し位置の音）と
-            // ミックス（FX後の音）を分けて足す(v0.32)。
+            // ミックス補充分を分けて足す(v0.32、v0.64.6で音源を修正)。
             //   既定: トークバック分だけ（デバイス音量はミックス量で耳には出ない）
             //   「ミックスを耳で聞く」ON: 合計がデバイス音量とトークバックの
-            //     大きい方になるよう、不足分だけFX後の音で補う（加算で
-            //     二重に大きくならない。取り出し=FX後なら従来と完全に同じ）
-            // BEEP鳴動中だけは、押した本人が確認できるようFX後の音で
-            // ミックス量以上を出す（取り出し位置によらずビープが聞こえる）。
+            //     大きい方になるよう、不足分だけ「配信バスの音」
+            //     (busSrc[1]=共通+配信だけFX後)で補う。以前は共通work
+            //     だったため、耳だけディレイでも素の声が補充分で同時に出て
+            //     耳専用FXを迂回していた。配信だけディレイなら補充分も
+            //     ディレイ付きになり、配信へ出る音そのものが耳で確認できる。
+            //   補充分は耳へ出る音なので耳Mで止め、配信バスの音なので
+            //     配Mでも止まる(streamが0になる)。どちらかMなら補充なし。
+            // BEEP鳴動中だけは、押した本人が確認できるよう共通FX後の音
+            // (work)でミックス量以上を出す（取り出し位置によらず聞こえる）。
+            // 補充分と違いworkを使うのは、配信だけFX(ディレイ等)で
+            // 確認音が遅れたり繰り返したりしないため。鳴動中は補充分と
+            // トークバック分を止めて二重にしない(従来の聞こえ方を維持)。
+            // 確認音は耳へ出る音なので耳M/SOLO対象外では出さないが、
+            // 配/VCだけM中でも本人確認のため耳には出す(そのバスへは
+            // BEEP自体が送られない)。
             float tbGain = mon;
             float mixGain = 0.0f;
-            if (! anySolo && mixMonitor.load() && ! ch.direct.load())
+            if (! anySolo && mixMonitor.load() && ! ch.direct.load() && ! earMuted)
                 mixGain = juce::jmax (0.0f, stream - tbGain); // DIRECT中は素の声だけ(v0.34)
-            if (beepSounding[c] && ! muted && ! monitorMutedBySolo)
+            float beepGain = 0.0f;
+            const bool beepConfirm = beepSounding[c] && ! earMuted
+                                     && ! monitorMutedBySolo;
+            if (beepConfirm)
             {
-                mixGain = juce::jmax (mixGain, stream, 0.8f, tbGain);
+                beepGain = juce::jmax (mixGain, stream, 0.8f, tbGain);
+                mixGain = 0.0f;
                 tbGain = 0.0f;
             }
+            const float earAddGain = beepConfirm ? beepGain : mixGain;
             // トークバック候補を作る: FX前=素の音 / 空間系のみ=素の音+変化分 /
             // FX後=workそのもの（候補は素の音を流し続け、切替時の履歴を保つ）
             const int tap = tapForChannel[c];
@@ -9644,7 +9775,8 @@ public:
             // の元へ。空チェーンはコピーもせず従来経路のまま。
             // DIRECT/取り出し位置は候補の作り方で既に決まっているため、
             // 耳専用FXはその候補にだけ掛かる(「ミックスを耳で聞く」の
-            // 補充分とBEEP確認音は共通側の音のまま耳へ出る)。
+            // 補充分は配信バスの音=busSrc[1]、BEEP確認音は共通work。
+            // どちらも耳専用FXは通らない v0.64.6)。
             const juce::AudioBuffer<float>* busSrc[3] = { &tbSrc, &work, &work };
             float busPeak[3] = { -1.0f, -1.0f, -1.0f }; // -1=専用FXなし
             if (! ch.swapGate.load())
@@ -9699,13 +9831,13 @@ public:
             }
             const float tgtTbL = tbGain * duckFactor * panL;
             const float tgtTbR = tbGain * duckFactor * panR;
-            const float tgtL = mixGain * duckFactor * panL;
-            const float tgtR = mixGain * duckFactor * panR;
+            const float tgtL = earAddGain * duckFactor * panL;
+            const float tgtR = earAddGain * duckFactor * panR;
             // 配信/VCバスへの送り(v0.34)。SOLOは耳側だけに効き、
             // 配信/VCは止めない（出力分け後はその方が自然）。
-            // MとBEEPミュート対象は全バスで消す。
-            const float streamSend = muted ? 0.0f : stream;
-            const float vcSend = muted ? 0.0f : ch.vcGain.load();
+            // Mはバス別(v0.64.6)、BEEPミュート対象と並べ替え中は全バス。
+            const float streamSend = stream; // 配M時は上で0
+            const float vcSend = vcMuted ? 0.0f : ch.vcGain.load();
             const float tgtStreamL = streamSend * duckFactor * panL;
             const float tgtStreamR = streamSend * duckFactor * panR;
             const float tgtVcL = vcSend * duckFactor * panL;
@@ -9714,6 +9846,9 @@ public:
             const float prevL = ch.lastOutL.load(), prevR = ch.lastOutR.load();
             const float prevVcL = ch.lastVcL.load(), prevVcR = ch.lastVcR.load();
             const float prevStreamL = ch.lastStreamL.load(), prevStreamR = ch.lastStreamR.load();
+            // 補充分は配信バスの音(busSrc[1])、BEEP確認音だけ共通work
+            // (v0.64.6)。ゲイン平滑化(lastOut)は共通で、切替時に跳ねない。
+            const auto& earAddSrc = beepConfirm ? work : *busSrc[1];
             for (int i = 0; i < num; ++i)
             {
                 const float t = num > 1 ? (float) i / (float) (num - 1) : 1.0f;
@@ -9725,7 +9860,8 @@ public:
                 const float gVcR = prevVcR + (tgtVcR - prevVcR) * t;
                 const float gStreamL = prevStreamL + (tgtStreamL - prevStreamL) * t;
                 const float gStreamR = prevStreamR + (tgtStreamR - prevStreamR) * t;
-                const float wl = work.getSample (0, i), wr = work.getSample (1, i);
+                const float wl = earAddSrc.getSample (0, i);
+                const float wr = earAddSrc.getSample (1, i);
                 earBuf.setSample (0, i, earBuf.getSample (0, i)
                     + busSrc[0]->getSample (0, i) * gTbL + wl * gl);
                 earBuf.setSample (1, i, earBuf.getSample (1, i)
@@ -9744,10 +9880,12 @@ public:
             ch.lastVcL.store (tgtVcL); ch.lastVcR.store (tgtVcR);
             ch.lastStreamL.store (tgtStreamL); ch.lastStreamR.store (tgtStreamR);
             // メーターは選択中レイヤーのフェーダー後(v0.35)。
-            // 耳=トークバック量、配=デバイス音量、VC=VC送りで下がる。M中は0。
+            // 耳=トークバック量、配=デバイス音量、VC=VC送りで下がる。
+            // そのレイヤーがM中なら0(v0.64.6。mon/stream/vcSendは
+            // 各バスMで既に0。耳はSOLO対象外でも0になる)。
             const int layer = faderLayer.load();
-            const float meterGain = muted ? 0.0f
-                : layer == 0 ? mon : layer == 2 ? vcSend : stream;
+            const float meterGain = layer == 0 ? mon
+                                  : layer == 2 ? vcSend : stream;
             // 専用FXがあるバスはその出力ピークで、無いバスは従来通り
             // 共通FX後の検出ピークでメーターを振る(v0.64.5)
             const int layerBus = layer == 0 ? 0 : layer == 2 ? 2 : 1;
@@ -9937,7 +10075,8 @@ public:
                     &scanButton, &categoryBox, &pluginBox, &addButton,
                     &editorButton, &bypassButton, &upButton, &downButton,
                     &removeButton, &statusLabel, &quickAddButton,
-                    &templateButton, &fxBusLabel, &fxBusBox, &chainList })
+                    &templateButton, &fxBusLabel, &fxBusBox, &fxDestLabel,
+                    &fxDestToggles[0], &fxDestToggles[1], &fxDestToggles[2], &chainList })
                 if (c->getParentComponent() == this) c->setBounds ({});
         };
         // v0.59: 一番上のデバイス・遅延詳細は格納(設定「遅延」タブ)。
@@ -10022,10 +10161,14 @@ public:
                     addButton.setBounds (row.removeFromRight (60));
                     pluginBox.setBounds (row);
                     auto srow = content.removeFromTop (32);
-                    quickAddButton.setBounds (srow.removeFromRight (150));
-                    templateButton.setBounds (srow.removeFromRight (170));
-                    fxBusLabel.setBounds (srow.removeFromLeft (84));
-                    fxBusBox.setBounds (srow.removeFromLeft (150));
+                    quickAddButton.setBounds (srow.removeFromRight (130));
+                    templateButton.setBounds (srow.removeFromRight (150));
+                    fxBusLabel.setBounds (srow.removeFromLeft (64));
+                    fxBusBox.setBounds (srow.removeFromLeft (120));
+                    fxDestLabel.setBounds (srow.removeFromLeft (52));
+                    fxDestToggles[0].setBounds (srow.removeFromLeft (48));
+                    fxDestToggles[1].setBounds (srow.removeFromLeft (56));
+                    fxDestToggles[2].setBounds (srow.removeFromLeft (48));
                     statusLabel.setBounds (srow);
                     chainList.setBounds (content);
                 }
@@ -10454,9 +10597,13 @@ public:
             auto& ch = channels[(size_t) c];
             auto card = ch.bounds.toFloat();
             if (card.isEmpty() || ! clip.intersects (ch.bounds)) continue;
-            // カード状ストリップ(v0.38)。M中は沈めて、状態が一目で分かる
+            // カード状ストリップ(v0.38)。選択中レイヤーがM中なら沈める
+            // (v0.64.6)。他レイヤーだけM中は沈めない(今見ている量は
+            // 出ているため)。どのレイヤーがM中かは表示メニューの
+            // ［M中:耳/配］と、レイヤー切替時のMボタンで分かる。
             const bool soloMuted = anySolo && ! ch.solo.load();
-            const bool dimmed = ch.muted.load() || soloMuted;
+            const bool layerMuted = ch.busMutedAt (faderLayer.load());
+            const bool dimmed = layerMuted || soloMuted;
             ui::drawCard (g, card,
                           dimmed ? ui::panel.darker (0.25f) : ui::panelHi,
                           dimmed ? ui::panelSoft.darker (0.2f) : ui::panel,
@@ -10469,16 +10616,16 @@ public:
                              .withAlpha (dimmed ? 0.35f : 0.95f));
             g.fillRect (card.withHeight (3.5f));
             g.restoreState();
-            // 枠: SOLO=アンバー / M中=赤の薄枠 / SOLOで消えている=暗い赤 /
+            // 枠: SOLO=アンバー / 選択中レイヤーM中=赤の薄枠 / SOLOで消えている=暗い赤 /
             // 選択中（FX+・スペアナ対象）=テーマのアクセント / 通常=境界色
             g.setColour (ch.solo.load() ? ui::amber
-                         : ch.muted.load() ? ui::red.withAlpha (0.75f)
+                         : layerMuted ? ui::red.withAlpha (0.75f)
                          : soloMuted ? ui::red.withMultipliedBrightness (0.55f)
                          : c == fxChannel ? ui::accent
                                           : ui::borderSoft);
             g.drawRoundedRectangle (card.reduced (0.5f), ui::cardRadius,
                                     (ch.solo.load() || c == fxChannel) ? 2.2f
-                                    : ch.muted.load() ? 1.6f : 1.0f);
+                                    : layerMuted ? 1.6f : 1.0f);
             // 対象chは状態色より外側にアクセント枠を重ねる(v0.54)。
             // M/SOLO中でも「今どれを触っているか」が分かる。
             if (c == fxChannel)
@@ -10647,6 +10794,8 @@ public:
                                height * 0.5f - 9.0f + row2 * 7.0f, 3.5f, 3.5f);
         g.setColour (juce::Colours::white);
         g.drawText (juce::String (row + 1) + ". " + slot->displayName()
+                        + " [" + destinationMaskName (
+                              slotDestinationMask (slot->id)) + "]"
                         + (slot->momentary.load() ? juce::String::fromUTF8 (" [押してる間]") : juce::String())
                         + "   " + juce::String (ms, 2) + "ms",
                     34, 0, width - 190, height, juce::Justification::centredLeft);
@@ -10704,7 +10853,7 @@ public:
             auto& slot = fxChain()[(size_t) row];
             if (! slot->momentary.load()) // アンラッチは押している間だけ有効（mouseDown/Up側）
             {
-                slot->setBypassed (! slot->bypassed.load());
+                setLinkedBypassed (slot->id, ! slot->bypassed.load());
                 chainList.repaint();
             }
         }
@@ -10715,6 +10864,7 @@ public:
     }
 
     void listBoxItemDoubleClicked (int, const juce::MouseEvent&) override { openEditor(); }
+    void selectedRowsChanged (int) override { refreshFxDestToggles(); }
 
     void mouseDown (const juce::MouseEvent& e) override
     {
@@ -10757,7 +10907,7 @@ public:
                 && fxChain()[(size_t) row]->momentary.load())
             {
                 momentarySlotId = fxChain()[(size_t) row]->id;
-                fxChain()[(size_t) row]->setBypassed (false);
+                setLinkedBypassed (momentarySlotId, false);
                 chainList.repaint();
             }
         }
@@ -10788,7 +10938,7 @@ public:
         if (pressedQuickIndex >= 0) quickMouseUp();
         if (auto* slot = slotById (momentarySlotId);
             slot != nullptr && slot->momentary.load())
-        { slot->setBypassed (true); chainList.repaint(); }
+        { setLinkedBypassed (momentarySlotId, true); chainList.repaint(); }
         momentarySlotId = -1;
     }
     void mouseUp (const juce::MouseEvent&) override
@@ -10797,7 +10947,7 @@ public:
         if (auto* slot = slotById (momentarySlotId);
             slot != nullptr && slot->momentary.load())
         {
-            slot->setBypassed (true);
+            setLinkedBypassed (momentarySlotId, true);
             chainList.repaint();
         }
         momentarySlotId = -1;
@@ -10895,6 +11045,9 @@ private:
     std::unique_ptr<juce::XmlElement> createStateXml (bool forProfile = false,
                                                       bool includeVstState = true)
     {
+        // 保存直前に連携コピーを揃える(v0.64.8監査)。同期待ちのまま
+        // 保存・終了すると、再起動後も食い違いが残るため。
+        syncLinkedFx (includeVstState);
         auto root = std::make_unique<juce::XmlElement> ("LatencyProbeState");
         root->setAttribute ("version", 1);
         root->setAttribute ("profile", currentProfileName);
@@ -11002,7 +11155,13 @@ private:
             cel->setAttribute ("streamGain", (double) ch.streamGain.load());
             cel->setAttribute ("talkbackGain", (double) ch.talkbackGain.load());
             cel->setAttribute ("pan", (double) ch.panValue.load());
-            cel->setAttribute ("muted", ch.muted.load());
+            // レイヤー別M(v0.64.6)。旧"muted"はどれか1バスでもMなら
+            // trueで残す(旧版で読んだ時に、止めていたバスが急に
+            // 鳴り出さないため。部分Mは旧版では全体Mとして読まれる)。
+            cel->setAttribute ("muted", ch.anyBusMuted());
+            for (int b = 0; b < 3; ++b)
+                cel->setAttribute ("busMuted" + juce::String (b),
+                                   ch.busMutedAt (b));
             cel->setAttribute ("solo", ch.solo.load());
             cel->setAttribute ("deviceType", ch.desiredType);
             cel->setAttribute ("deviceName", ch.desiredName);
@@ -11019,6 +11178,8 @@ private:
             {
                 auto* fel = cel->createNewChildElement (target == 0 ? "fx" : "busFx");
                 if (target > 0) fel->setAttribute ("bus", target);
+                if (slot->linkId > 0) // 行き先パターン連携(v0.64.8)
+                    fel->setAttribute ("linkId", slot->linkId);
                 fel->setAttribute ("kind", (int) slot->kind);
                 fel->setAttribute ("name", slot->displayName());
                 // BEEPとモーメンタリFXはONのまま保存しない(v0.28.1/v0.29.1)。
@@ -11187,7 +11348,8 @@ private:
                 setQuickTargets (quickButtons[(size_t) idx], false, true);
         remotePressedIndices.clear();
         remotePressedAtMs.clear();
-        pressedQuickIndex = -1; dragQuickIndex = -1; momentarySlotId = -1;
+        pressedQuickIndex = -1; dragQuickIndex = -1; dragHoverQuickIndex = -1; momentarySlotId = -1;
+        mergeBaseIndex = -1; mergeSelectedIndices.clear();
         // ホットキーの一時状態も持ち越さない(v0.36.1。押下中・割り当て
         // 待ちのまま切替すると新しい定義へ解除/割り当てがかかる)
         for (int idx : pressedHotkeyIndices)
@@ -11455,6 +11617,7 @@ private:
         }
         quickButtons.clear();
         bool seenChannel[maxChannels] = {};
+        std::map<std::pair<int, int>, int> linkRemap; // 旧linkId→新(v0.64.8)
         for (auto* cel : root.getChildIterator())
         {
             if (! cel->hasTagName ("channel")) continue;
@@ -11475,9 +11638,17 @@ private:
             setSlider (ch.streamSlider, ch.streamGain, cel->getDoubleAttribute ("streamGain", 1.0));
             setSlider (ch.talkbackSlider, ch.talkbackGain, cel->getDoubleAttribute ("talkbackGain", 0.0));
             setSlider (ch.panSlider, ch.panValue, cel->getDoubleAttribute ("pan", 0.0));
-            ch.muted.store (cel->getBoolAttribute ("muted", false));
-            ch.muteButton.setToggleState (ch.muted.load(), juce::dontSendNotification);
-            ch.muteButton.setColour (juce::TextButton::buttonOnColourId, ui::red);
+            {   // レイヤー別M(v0.64.6)。新属性があればそれを、無ければ
+                // 旧"muted"を全バスへ移行する(旧設定・旧プロファイル
+                // がそのまま読める)。新属性が一部欠けた場合は旧値を
+                // そのバスの既定にする。
+                const bool legacyMuted = cel->getBoolAttribute ("muted", false);
+                for (int b = 0; b < 3; ++b)
+                    ch.busMuted[(size_t) b].store (
+                        cel->getBoolAttribute ("busMuted" + juce::String (b),
+                                               legacyMuted));
+            }
+            // Mボタン表示は読込末尾のrefreshFaderLayerで合わせ直す。
             ch.solo.store (cel->getBoolAttribute ("solo", false));
             ch.soloButton.setToggleState (ch.solo.load(), juce::dontSendNotification);
             ch.soloButton.setColour (juce::TextButton::buttonOnColourId, ui::amber);
@@ -11534,9 +11705,20 @@ private:
                     {   // 見つからないVSTは飛ばして数える。保存データ自体は保持し、
                         // 自動保存で消えないようにする(v0.28.1)
                         ++failures;
+                        auto keptXml = std::make_unique<juce::XmlElement> (*fel);
+                        {
+                            const int oldLink = fel->getIntAttribute ("linkId", 0);
+                            if (oldLink > 0 && bus > 0)
+                            {
+                                const auto key = std::make_pair (c, oldLink);
+                                if (linkRemap.count (key) == 0)
+                                    linkRemap[key] = nextLinkId++;
+                                keptXml->setAttribute ("linkId", linkRemap[key]);
+                            }
+                        }
                         preservedFailedFx.push_back (
                             { c, bus, (int) loadedIdByPos[c][bus].size(),
-                              std::make_unique<juce::XmlElement> (*fel) });
+                              std::move (keptXml) });
                         loadedIdByPos[c][bus].push_back (-1);
                         continue;
                     }
@@ -11550,6 +11732,16 @@ private:
                         slot->params[(size_t) i].store (vals[i].getFloatValue());
                 }
                 slot->id = nextSlotId++;
+                {
+                    const int oldLink = fel->getIntAttribute ("linkId", 0);
+                    if (oldLink > 0 && bus > 0)
+                    {
+                        const auto key = std::make_pair (c, oldLink);
+                        if (linkRemap.count (key) == 0)
+                            linkRemap[key] = nextLinkId++;
+                        slot->linkId = linkRemap[key];
+                    }
+                }
                 loadedIdByPos[c][bus].push_back (slot->id);
                 if (slot->kind == SlotKind::eq) // EQプリセット復元(v0.64.2)
                 {
@@ -11614,6 +11806,7 @@ private:
             for (int b = 0; b < 3; ++b)
                 ch.busChains[(size_t) b] = std::move (newChains[b + 1]);
         }
+        sanitizeLinkedFx(); // 連携の整合と同期基準(v0.64.8)
         for (auto* qel : root.getChildIterator())
         {
             if (! qel->hasTagName ("quick")) continue;
@@ -11680,8 +11873,7 @@ private:
             if (! seenChannel[c])
             {
                 resetChannelDefaults (c);
-                channels[(size_t) c].muted.store (true); // IN1二重を避ける
-                channels[(size_t) c].muteButton.setToggleState (true, juce::dontSendNotification);
+                channels[(size_t) c].setAllBusMuted (true); // IN1二重を避ける(全バスM v0.64.6)
             }
         // 使わないストリップは初期状態に戻して隠す
         for (int c = channelCount(); c < maxChannels; ++c)
@@ -12171,6 +12363,19 @@ private:
             const juce::ScopedLock lock (chainLock);
             if (replaceExisting)
             {
+                // 連携FXの片側だけ消える場合、残ったコピーを単独化し
+                // EQプリセット参照を残った側へ移す(v0.64.8監査)
+                for (auto& old : fxChain())
+                    if (old->linkId > 0)
+                        for (int id : linkedSlotIds (old->id))
+                            if (id != old->id)
+                                if (auto* other = slotById (id))
+                                {
+                                    other->linkId = 0;
+                                    for (auto& def : quickButtons)
+                                        if (def.eqPresetSlotId == old->id)
+                                            def.eqPresetSlotId = id;
+                                }
                 // 消えるFXを指すクイックボタン対象を外す（ボタン自体は残す）
                 for (auto& old : fxChain())
                     for (auto& def : quickButtons)
@@ -12327,7 +12532,11 @@ private:
         const int c = juce::jlimit (0, channelCount() - 1, fxChannel);
         auto& ch = channels[(size_t) c];
         if (juce::KeyPress::createFromDescription (muteHotkey) == key)
-        { ch.muteButton.setToggleState (! ch.muted.load(), juce::sendNotification); return true; }
+        {   // Mキーは選択中レイヤーだけ(v0.64.6)。ボタン経由でonClickが保存する
+            ch.muteButton.setToggleState (! ch.busMutedAt (faderLayer.load()),
+                                          juce::sendNotification);
+            return true;
+        }
         if (juce::KeyPress::createFromDescription (soloHotkey) == key)
         { ch.soloButton.setToggleState (! ch.solo.load(), juce::sendNotification); return true; }
         if (juce::KeyPress::createFromDescription (directHotkey) == key)
@@ -12394,6 +12603,7 @@ private:
         if (quickIsMomentary (def))
         {
             setQuickTargets (def, true, true);
+            toggleQuickLatchTargets (def); // 混在合成でもラッチ分を操作できる(v0.64.7)
             if (std::find (pressedHotkeyIndices.begin(), pressedHotkeyIndices.end(), index)
                     == pressedHotkeyIndices.end())
                 pressedHotkeyIndices.push_back (index);
@@ -12434,7 +12644,9 @@ private:
         const int c = juce::jlimit (0, channelCount() - 1, fxChannel);
         auto& ch = channels[(size_t) c];
         if (desc == muteHotkey && desc.isNotEmpty())
-            ch.muteButton.setToggleState (! ch.muted.load(), juce::sendNotification);
+            // 全体ホットキーのMも選択中レイヤーだけ(v0.64.6)
+            ch.muteButton.setToggleState (! ch.busMutedAt (faderLayer.load()),
+                                          juce::sendNotification);
         else if (desc == soloHotkey && desc.isNotEmpty())
             ch.soloButton.setToggleState (! ch.solo.load(), juce::sendNotification);
         else if (desc == directHotkey && desc.isNotEmpty())
@@ -14176,7 +14388,10 @@ private:
     // 合わない接続は全部拒否する。外部公開・ポート開放はしない。
     // URLはQRコード表示+コピーボタンで渡す(v0.38)。 =====
     struct RemoteButton { int index; juce::String name; bool on; bool momentary; };
-    struct RemoteChannel { juce::String name; float ear, stream, vc; bool muted; };
+    // mutedはレイヤー別[耳/配/VC](v0.64.6)。スマホPADのフェーダー
+    // タブはPAD側で選んだレイヤー(PC側レイヤーとは独立)のM状態を
+    // 表示する。PADにM操作ボタンは無い(表示のみ、従来通り)。
+    struct RemoteChannel { juce::String name; float ear, stream, vc; bool muted[3]; };
     struct RemotePlayer
     {
         juce::String title; bool playing = false;
@@ -14200,9 +14415,11 @@ private:
         for (int c = 0; c < channelCount(); ++c)
         {
             auto& ch = channels[(size_t) c];
-            chans.push_back ({ ch.nameEditor.getText(), ch.talkbackGain.load(),
+            RemoteChannel rc { ch.nameEditor.getText(), ch.talkbackGain.load(),
                                ch.streamGain.load(), ch.vcGain.load(),
-                               ch.muted.load() });
+                               { ch.busMutedAt (0), ch.busMutedAt (1),
+                                 ch.busMutedAt (2) } };
+            chans.push_back (rc);
         }
         RemotePlayer pl;
         pl.title = playerLoadedName;
@@ -14238,15 +14455,19 @@ private:
         juce::String j = "{\"buttons\":[";
         for (size_t i = 0; i < snap.size(); ++i)
             j += (i ? "," : "") + juce::String ("{\"i\":") + juce::String (snap[i].index)
-               + ",\"on\":" + (snap[i].on ? "1" : "0") + "}";
+               + ",\"on\":" + (snap[i].on ? "1" : "0")
+               + ",\"m\":" + (snap[i].momentary ? "1" : "0")
+               + ",\"name\":\"" + jsonEscape (snap[i].name) + "\"}";
         j += "],\"channels\":[";
         for (size_t i = 0; i < chans.size(); ++i)
             j += (i ? "," : "") + juce::String ("{\"name\":\"")
                + jsonEscape (chans[i].name) + "\",\"ear\":"
                + juce::String (chans[i].ear, 3) + ",\"stream\":"
                + juce::String (chans[i].stream, 3) + ",\"vc\":"
-               + juce::String (chans[i].vc, 3) + ",\"muted\":"
-               + (chans[i].muted ? "1" : "0") + "}";
+               + juce::String (chans[i].vc, 3) + ",\"muted\":["
+               + (chans[i].muted[0] ? "1" : "0") + ","
+               + (chans[i].muted[1] ? "1" : "0") + ","
+               + (chans[i].muted[2] ? "1" : "0") + "]}";
         j += "],\"player\":{\"title\":\"" + jsonEscape (pl.title)
            + "\",\"playing\":" + (pl.playing ? "1" : "0")
            + ",\"pos\":" + juce::String (pl.pos, 2)
@@ -14450,7 +14671,8 @@ private:
             "if(!f.dataset.drag&&!(Number(f.dataset.hold||0)>Date.now()))"
             "f.value=ch[layerKey[layer]];"
             "document.getElementById('fv'+i).textContent=" +
-            juce::String::fromUTF8 ("(ch.muted?'(M中)':'');") +
+            // PADで選んだレイヤーのM状態だけ出す(v0.64.6)
+            juce::String::fromUTF8 ("(ch.muted[layer]?'(M中)':'');") +
             "const nb=document.getElementById('fnum'+i);"
             "if(nb&&document.activeElement!==nb)nb.value=Number(f.value).toFixed(2);});}"
             "const showLayer=n=>{layer=n;"
@@ -14525,6 +14747,11 @@ private:
             "if(!r.ok)return;const st=await r.json();lastState=st;"
             // ch増減で名前と操作先がずれるため作り直す(v0.39.1。タブ/レイヤーは保持) +
             "if(st.channels.length!==faders.length){location.reload();return;}"
+            // 合成/入れ替え/削除で名前・並びが変わったら作り直す(v0.64.7)
+            "const sig=st.buttons.map(x=>x.i+':'+x.m+':'+x.name).join('|');"
+            "const dom=[...document.querySelectorAll('.padbtn')]"
+            ".map(b=>b.dataset.i+':'+b.dataset.m+':'+b.textContent).join('|');"
+            "if(sig!==dom){location.reload();return;}"
             "st.buttons.forEach(x=>{const b=document.querySelector('.padbtn[data-i=\"'+x.i+'\"]');"
             "if(b&&b.dataset.m!=='1')b.classList.toggle('on',!!x.on);});"
             "showFaders();"
@@ -14569,8 +14796,12 @@ private:
         }
         else if (action == "down" && quickIsMomentary (def))
         {
+            const bool firstDown = std::find (remotePressedIndices.begin(),
+                                              remotePressedIndices.end(), index)
+                                   == remotePressedIndices.end();
             remotePressedAtMs[index] = juce::Time::getMillisecondCounter();
             setQuickTargets (def, true, true);
+            if (firstDown) toggleQuickLatchTargets (def); // 生存信号の再送では反転させない
             if (std::find (remotePressedIndices.begin(), remotePressedIndices.end(), index)
                     == remotePressedIndices.end())
                 remotePressedIndices.push_back (index);
@@ -15083,6 +15314,21 @@ private:
             slot.params[(size_t) i].store (slot.eqPresets[(size_t) index].values[(size_t) i]);
         slot.eqPresetIndex = index;
         slot.setBypassed (false);
+        // 連携コピーへ即時反映(v0.64.8。タイマー同期でも追随する)
+        for (int id : linkedSlotIds (slot.id))
+            if (id != slot.id)
+                if (auto* other = slotById (id))
+                {
+                    for (int i = 0; i < 33; ++i)
+                        other->params[(size_t) i].store (
+                            slot.params[(size_t) i].load());
+                    other->eqPresets = slot.eqPresets;
+                    other->eqPresetIndex = index;
+                    other->setBypassed (false);
+                    if (other->eqEditorSync) other->eqEditorSync();
+                }
+        for (int id : linkedSlotIds (slot.id))
+            if (auto* s2 = slotById (id)) captureLinkSnapshot (*s2);
         chainList.repaint();
         if (slot.eqEditorSync) slot.eqEditorSync(); // 開いているEQ窓を追随
         return true;
@@ -15102,8 +15348,11 @@ private:
         for (auto& preset : slot.eqPresets)
             if (preset.name == presetName) exists = true;
         if (! exists) return;
+        const auto groupIds = linkedSlotIds (slot.id);
         for (auto& def : quickButtons)
-            if (! def.empty && def.eqPresetSlotId == slot.id
+            if (! def.empty
+                && std::find (groupIds.begin(), groupIds.end(),
+                              def.eqPresetSlotId) != groupIds.end()
                 && def.eqPresetName == presetName)
             {
                 soloStatusLabel.setText (juce::String::fromUTF8 ("EQプリセット「")
@@ -15129,6 +15378,16 @@ private:
     {
         auto* slot = selectedSlot();
         if (slot == nullptr) return;
+        // 連携コピーのエディタを同時に開くと、同期で値が変わっても
+        // 片方の表示が古いままになるため、他コピーの窓は閉じる(v0.64.8)
+        for (int id : linkedSlotIds (slot->id))
+            if (id != slot->id)
+                if (auto* other = slotById (id))
+                {
+                    if (other->editor != nullptr) other->editor->setVisible (false);
+                    if (other->builtinEditor != nullptr)
+                        other->builtinEditor->setVisible (false);
+                }
         // 既に窓がある時は作り直さず前に出す(v0.64.5監査)。作り直すと
         // 旧窓の破棄と新エディタ生成が重なり、プラグイン側エディタの
         // 二重所有で落ちることがある。閉じる操作は非表示化なので、
@@ -15141,6 +15400,8 @@ private:
         }
         if (slot->builtinEditor != nullptr)
         {
+            if (slot->builtinEditorSync) slot->builtinEditorSync();
+            if (slot->eqEditorSync) slot->eqEditorSync();
             slot->builtinEditor->setVisible (true);
             slot->builtinEditor->toFront (true);
             return;
@@ -15626,6 +15887,7 @@ private:
                 };
                 addAndMakeVisible (padButton);
                 addAndMakeVisible (padStatusLabel);
+                slot.builtinEditorSync = [this] { syncSliders(); repaint(); };
                 auto add = [this] (int idx, const char* name, double lo, double hi, const char* suffix, double interval = 0.1)
                 {
                     auto lb = std::make_unique<juce::Label>();
@@ -15805,6 +16067,15 @@ private:
                     sliders[i]->setValue (slot.params[(size_t) sliderParams[i]].load(), juce::dontSendNotification);
                 if (slot.kind == SlotKind::reverb) typeBox.setSelectedId ((int) slot.params[6].load() + 1, juce::dontSendNotification);
                 if (slot.kind == SlotKind::delay) typeBox.setSelectedId ((int) slot.params[8].load() + 1, juce::dontSendNotification);
+                if (slot.kind == SlotKind::beep || slot.kind == SlotKind::pitch
+                    || slot.kind == SlotKind::telephone || slot.kind == SlotKind::robot)
+                    typeBox.setSelectedId (slot.momentary.load() ? 2 : 1,
+                                           juce::dontSendNotification);
+                if (slot.kind == SlotKind::beep)
+                    beepTargetBox.setSelectedId (
+                        juce::jlimit (0, 1 + numCh,
+                                      (int) std::round (slot.params[2].load())) + 1,
+                        juce::dontSendNotification);
             }
             void applyDivision()
             {
@@ -15867,7 +16138,7 @@ private:
     {
         if (auto* slot = selectedSlot(); slot != nullptr && ! slot->momentary.load())
         {
-            slot->setBypassed (! slot->bypassed.load());
+            setLinkedBypassed (slot->id, ! slot->bypassed.load());
             chainList.repaint();
         }
     }
@@ -15891,15 +16162,43 @@ private:
         const int row = chainList.getSelectedRow();
         if (row < 0 || row >= (int) fxChain().size())
             return;
-        const int removedId = fxChain()[(size_t) row]->id;
+        // 行き先パターン連携FXは全部のコピーを消す(v0.64.8)。
+        // 1つの行き先だけ外したい時は「かける先」チェックを外す。
+        const auto removedIds = linkedSlotIds (fxChain()[(size_t) row]->id);
+        const juce::String removedName = fxChain()[(size_t) row]->displayName();
+        std::vector<std::unique_ptr<PluginSlot>> removed;
         {
             const juce::ScopedLock lock (chainLock);
-            fxChain().erase (fxChain().begin() + row);
+            auto& ch = channels[(size_t) fxChannel];
+            for (int target = 0; target < 4; ++target)
+            {
+                auto& chain = chainOf (ch, target);
+                for (int i = (int) chain.size() - 1; i >= 0; --i)
+                    if (std::find (removedIds.begin(), removedIds.end(),
+                                   chain[(size_t) i]->id) != removedIds.end())
+                    {
+                        removed.push_back (std::move (chain[(size_t) i]));
+                        chain.erase (chain.begin() + i);
+                    }
+            }
         }
         for (auto& def : quickButtons) // 消えたFXはクイックボタンの対象から外す
-            def.targetIds.erase (std::remove (def.targetIds.begin(), def.targetIds.end(), removedId),
-                                 def.targetIds.end());
+        {
+            for (int removedId : removedIds)
+                def.targetIds.erase (std::remove (def.targetIds.begin(),
+                                                  def.targetIds.end(), removedId),
+                                     def.targetIds.end());
+            if (std::find (removedIds.begin(), removedIds.end(),
+                           def.eqPresetSlotId) != removedIds.end())
+            { def.eqPresetSlotId = 0; def.eqPresetName.clear(); }
+        }
+        if (removedIds.size() > 1)
+            statusLabel.setText (removedName + juce::String::fromUTF8 (
+                " を全ての行き先から削除しました"),
+                juce::dontSendNotification);
         chainList.updateContent();
+        chainList.deselectAllRows();
+        refreshFxDestToggles();
         refreshQuick();
     }
 
@@ -15919,7 +16218,8 @@ private:
                         &scanButton, &categoryBox, &pluginBox, &addButton,
                         &editorButton, &bypassButton, &upButton, &downButton,
                         &removeButton, &statusLabel, &quickAddButton,
-                        &templateButton, &fxBusLabel, &fxBusBox,
+                        &templateButton, &fxBusLabel, &fxBusBox, &fxDestLabel,
+                        &fxDestToggles[0], &fxDestToggles[1], &fxDestToggles[2],
                         &chainList, &spectrum })
                     content->addAndMakeVisible (comp);
                 content->resized();
@@ -15940,11 +16240,13 @@ private:
                         &owner.editorButton, &owner.bypassButton, &owner.upButton, &owner.downButton,
                         &owner.removeButton, &owner.statusLabel, &owner.quickAddButton,
                         &owner.templateButton, &owner.fxBusLabel, &owner.fxBusBox,
+                        &owner.fxDestLabel, &owner.fxDestToggles[0],
+                        &owner.fxDestToggles[1], &owner.fxDestToggles[2],
                         &owner.chainList, &owner.spectrum })
                     addAndMakeVisible (c);
                 setWantsKeyboardFocus (true); // FX+窓でもホットキー(v0.36.1)
                 addKeyListener (&owner);
-                setSize (780, 640);
+                setSize (880, 640); // かける先チェック分の幅(v0.64.8)
             }
             void resized() override
             {
@@ -15961,10 +16263,14 @@ private:
                 owner.removeButton.setBounds (row);
                 {
                     auto srow = area.removeFromTop (32);
-                    owner.quickAddButton.setBounds (srow.removeFromRight (150));
-                    owner.templateButton.setBounds (srow.removeFromRight (170)); // v0.36
-                    owner.fxBusLabel.setBounds (srow.removeFromLeft (84));
-                    owner.fxBusBox.setBounds (srow.removeFromLeft (150));
+                    owner.quickAddButton.setBounds (srow.removeFromRight (130));
+                    owner.templateButton.setBounds (srow.removeFromRight (150)); // v0.36
+                    owner.fxBusLabel.setBounds (srow.removeFromLeft (64));
+                    owner.fxBusBox.setBounds (srow.removeFromLeft (120));
+                    owner.fxDestLabel.setBounds (srow.removeFromLeft (52));
+                    owner.fxDestToggles[0].setBounds (srow.removeFromLeft (48));
+                    owner.fxDestToggles[1].setBounds (srow.removeFromLeft (56));
+                    owner.fxDestToggles[2].setBounds (srow.removeFromLeft (48));
                     owner.statusLabel.setBounds (srow);
                 }
                 owner.spectrum.setBounds (area.removeFromTop (200));
@@ -16020,13 +16326,610 @@ private:
                     if (slot->id == id) { channel = c; target = t; return true; }
         return false;
     }
-    // クイックボタン名の行き先サフィックス。共通は従来通り無し、
-    // バス専用は「（耳だけ）」等を付けて同名FXと区別する(v0.64.5)。
-    juce::String slotTargetSuffix (int id)
+
+    // ===== 行き先パターン(v0.64.8 たみ指定) =====
+    // FXごとに耳/配信/VCのどれに掛けるか(複数可)を選べる。
+    // mask: bit0=耳 bit1=配信 bit2=VC。7=共通(全バス、従来の共通
+    // チェーンで1実体)。部分集合はバスごとの連携コピー(linkIdで束ね、
+    // 設定・ON/OFFを同期)として置く。1実体を複数バスで使い回すと
+    // ディレイ/リバーブ/VSTの状態がバス数分進んでしまうため。
+    // PADは連携コピー全部を対象にした1ボタンになるので、配信だけと
+    // VCだけを並べて合成しなくても「配信+VC」が1FX・1PADで済む。
+    static juce::String destinationMaskName (int mask)
+    {
+        switch (mask & 7)
+        {
+            case 7: return juce::String::fromUTF8 ("全バス");
+            case 1: return juce::String::fromUTF8 ("耳だけ");
+            case 2: return juce::String::fromUTF8 ("配信だけ");
+            case 4: return juce::String::fromUTF8 ("VCだけ");
+            case 3: return juce::String::fromUTF8 ("耳+配信");
+            case 5: return juce::String::fromUTF8 ("耳+VC");
+            case 6: return juce::String::fromUTF8 ("配信+VC");
+            default: return juce::String::fromUTF8 ("なし");
+        }
+    }
+    // 同じFXの全コピーID(共通/単独は自分だけ)。順序は共通→耳→配信→VC。
+    std::vector<int> linkedSlotIds (int slotId)
+    {
+        auto* self = slotById (slotId);
+        if (self == nullptr) return {};
+        if (self->linkId <= 0) return { slotId };
+        std::vector<int> ids;
+        for (auto& ch : channels)
+            for (int target = 0; target < 4; ++target)
+                for (auto& slot : chainOf (ch, target))
+                    if (slot->linkId == self->linkId) ids.push_back (slot->id);
+        return ids.empty() ? std::vector<int> { slotId } : ids;
+    }
+    int slotDestinationMask (int slotId)
     {
         int c = 0, target = 0;
-        if (slotLocation (id, c, target) && target > 0)
-            return juce::String::fromUTF8 ("（") + fxTargetName (target)
+        if (! slotLocation (slotId, c, target)) return 0;
+        if (target == 0) return 7;
+        int mask = 0;
+        for (int id : linkedSlotIds (slotId))
+        {
+            int cc = 0, tt = 0;
+            if (slotLocation (id, cc, tt) && tt > 0) mask |= 1 << (tt - 1);
+        }
+        return mask != 0 ? mask : (1 << (target - 1));
+    }
+    void captureLinkSnapshot (PluginSlot& slot)
+    {
+        for (int i = 0; i < 40; ++i)
+            slot.linkParams[(size_t) i] = slot.params[(size_t) i].load();
+        slot.linkBypassed = slot.bypassed.load();
+        slot.linkMomentary = slot.momentary.load();
+        slot.linkEqPresetIndex = slot.eqPresetIndex;
+        slot.linkEqPresets = slot.eqPresets;
+        if (slot.kind == SlotKind::vst && slot.plugin != nullptr)
+            slot.plugin->getStateInformation (slot.linkVstState);
+        else
+            slot.linkVstState.reset();
+        slot.linkPendingVstState.reset();
+        slot.linkPendingVstCount = 0;
+        slot.linkSnapshotValid = true;
+    }
+    static bool eqPresetsEqual (const std::vector<PluginSlot::EqPreset>& a,
+                                const std::vector<PluginSlot::EqPreset>& b)
+    {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+        {
+            if (a[i].name != b[i].name) return false;
+            for (int k = 0; k < 33; ++k)
+                if (! (a[i].values[(size_t) k] == b[i].values[(size_t) k])
+                    && ! (std::isnan (a[i].values[(size_t) k])
+                          && std::isnan (b[i].values[(size_t) k])))
+                    return false;
+        }
+        return true;
+    }
+    // 連携コピー同士の設定同期(UIタイマーから)。分野ごとに「前回値と
+    // 違うコピー」を発生元として他へ写す。VST状態は取得が重い場合が
+    // あるため約0.5秒に1回だけ比べる(エディタでの変更は少し遅れて
+    // 他バスへ反映される)。ON/OFFだけの変更ではVST状態を写さない
+    // (写すと残響等がリセットされるプラグインがあるため)。
+    void syncLinkedFx (bool force = false)
+    {
+        const bool checkVst = force || (++linkSyncTick % 8) == 0;
+        std::map<int, std::vector<PluginSlot*>> groups;
+        for (auto& ch : channels)
+            for (int target = 1; target < 4; ++target)
+                for (auto& slot : chainOf (ch, target))
+                    if (slot->linkId > 0) groups[slot->linkId].push_back (slot.get());
+        for (auto& [linkId, copies] : groups)
+        {
+            juce::ignoreUnused (linkId);
+            if (copies.size() < 2) continue;
+            for (auto* slot : copies)
+                if (! slot->linkSnapshotValid) captureLinkSnapshot (*slot);
+            // パラメータ/EQプリセット(標準FX)
+            PluginSlot* src = nullptr;
+            for (auto* slot : copies)
+            {
+                if (slot->kind == SlotKind::vst) continue;
+                bool diff = slot->eqPresetIndex != slot->linkEqPresetIndex
+                            || ! eqPresetsEqual (slot->eqPresets, slot->linkEqPresets);
+                for (int i = 0; i < 40 && ! diff; ++i)
+                {
+                    const float v = slot->params[(size_t) i].load();
+                    const float old = slot->linkParams[(size_t) i];
+                    if (! (v == old) && ! (std::isnan (v) && std::isnan (old)))
+                        diff = true;
+                }
+                if (diff) { src = slot; break; }
+            }
+            if (src != nullptr) chainList.repaint();
+            if (src != nullptr)
+                for (auto* slot : copies)
+                {
+                    if (slot != src)
+                    {
+                        for (int i = 0; i < 40; ++i)
+                            slot->params[(size_t) i].store (
+                                src->params[(size_t) i].load());
+                        slot->eqPresets = src->eqPresets;
+                        slot->eqPresetIndex = src->eqPresetIndex;
+                        if (slot->eqEditorSync) slot->eqEditorSync();
+                    }
+                    for (int i = 0; i < 40; ++i)
+                        slot->linkParams[(size_t) i] =
+                            src->params[(size_t) i].load();
+                    slot->linkEqPresets = src->eqPresets;
+                    slot->linkEqPresetIndex = src->eqPresetIndex;
+                }
+            // ON/OFF・アンラッチ
+            src = nullptr;
+            for (auto* slot : copies)
+                if (slot->bypassed.load() != slot->linkBypassed
+                    || slot->momentary.load() != slot->linkMomentary)
+                { src = slot; break; }
+            if (src != nullptr) chainList.repaint();
+            if (src != nullptr)
+                for (auto* slot : copies)
+                {
+                    if (slot != src)
+                    {
+                        slot->momentary.store (src->momentary.load());
+                        slot->setBypassed (src->bypassed.load());
+                    }
+                    slot->linkBypassed = src->bypassed.load();
+                    slot->linkMomentary = src->momentary.load();
+                }
+            // VST状態(間引き)
+            if (! checkVst) continue;
+            src = nullptr;
+            juce::MemoryBlock srcState;
+            for (auto* slot : copies)
+            {
+                if (slot->kind != SlotKind::vst || slot->plugin == nullptr)
+                    continue;
+                juce::MemoryBlock state;
+                slot->plugin->getStateInformation (state);
+                auto differsFrom = [] (const juce::MemoryBlock& a,
+                                       const juce::MemoryBlock& b)
+                {
+                    return a.getSize() != b.getSize()
+                           || (a.getSize() > 0
+                               && std::memcmp (a.getData(), b.getData(),
+                                               a.getSize()) != 0);
+                };
+                if (! differsFrom (state, slot->linkVstState))
+                {
+                    slot->linkPendingVstState.reset();
+                    slot->linkPendingVstCount = 0;
+                    continue;
+                }
+                // 状態が勝手に変わり続けるプラグイン(LFO位相等を状態に
+                // 含む)を毎回写すと他バスが途切れるため、同じ状態が
+                // 2回続いて安定した時だけ写す(v0.64.8監査)。
+                if (differsFrom (state, slot->linkPendingVstState))
+                {
+                    slot->linkPendingVstState = state;
+                    slot->linkPendingVstCount = 1;
+                    continue;
+                }
+                if ((force || ++slot->linkPendingVstCount >= 2)
+                    && src == nullptr)
+                { src = slot; srcState = state; }
+            }
+            if (src != nullptr)
+            {
+                // 音声側が処理中のプラグインへ状態を入れないよう
+                // チェーンロックで囲む(取れないブロックはバス専用FX
+                // なしの素の音で繋がる既存の仕組みに任せる)。
+                const juce::ScopedLock lock (chainLock);
+                for (auto* slot : copies)
+                {
+                    if (slot != src && slot->plugin != nullptr
+                        && srcState.getSize() > 0)
+                    {
+                        slot->plugin->setStateInformation (
+                            srcState.getData(), (int) srcState.getSize());
+                        // 正規化して状態を返すプラグインで往復しないよう、
+                        // 相手側の基準は読み戻した実状態にする(v0.64.8監査)
+                        slot->plugin->getStateInformation (slot->linkVstState);
+                    }
+                    else
+                        slot->linkVstState = srcState;
+                    slot->linkPendingVstState.reset();
+                    slot->linkPendingVstCount = 0;
+                }
+            }
+        }
+    }
+    void setLinkedBypassed (int slotId, bool bypassed)
+    {
+        for (int id : linkedSlotIds (slotId))
+            if (auto* slot = slotById (id))
+            {
+                slot->setBypassed (bypassed);
+                slot->linkBypassed = bypassed;
+            }
+    }
+    std::unique_ptr<PluginSlot> cloneSlotForLink (PluginSlot& src,
+                                                  juce::String& error)
+    {
+        std::unique_ptr<PluginSlot> clone;
+        if (src.kind == SlotKind::vst)
+        {
+            if (src.plugin == nullptr) { error = "VST"; return nullptr; }
+            juce::MemoryBlock state;
+            src.plugin->getStateInformation (state);
+            clone = makeVstSlot (src.plugin->getPluginDescription(),
+                                 state.getSize() > 0 ? &state : nullptr, error);
+            if (clone == nullptr) return nullptr;
+        }
+        else
+        {
+            clone = makeBuiltinSlot (src.kind, src.builtinName);
+            for (int i = 0; i < 40; ++i)
+                clone->params[(size_t) i].store (src.params[(size_t) i].load());
+            clone->eqPresets = src.eqPresets;
+            clone->eqPresetIndex = src.eqPresetIndex;
+        }
+        clone->id = nextSlotId++;
+        clone->momentary.store (src.momentary.load());
+        clone->smoothedGain = src.smoothedGain;
+        if (clone->kind == SlotKind::beep && src.bypassed.load())
+            clone->smoothedGain = 0.0f; // 止まっているBEEPのコピーを鳴らさない
+        clone->setBypassed (src.bypassed.load());
+        return clone;
+    }
+    void refreshFxDestToggles()
+    {
+        auto* slot = selectedSlot();
+        const int mask = slot != nullptr ? slotDestinationMask (slot->id) : 0;
+        for (int b = 0; b < 3; ++b)
+        {
+            fxDestToggles[(size_t) b].setEnabled (slot != nullptr);
+            fxDestToggles[(size_t) b].setToggleState (
+                (mask & (1 << b)) != 0, juce::dontSendNotification);
+        }
+        fxDestLabel.setEnabled (slot != nullptr);
+    }
+    void applyFxDestinationToggle (int bus)
+    {
+        auto* slot = selectedSlot();
+        if (slot == nullptr) { refreshFxDestToggles(); return; }
+        const int oldMask = slotDestinationMask (slot->id);
+        const int bit = 1 << juce::jlimit (0, 2, bus);
+        const int newMask = fxDestToggles[(size_t) bus].getToggleState()
+                                ? (oldMask | bit) : (oldMask & ~bit);
+        if (newMask == 0)
+        {
+            statusLabel.setText (juce::String::fromUTF8 (
+                "かける先は最低1つ必要です（FX自体を消す時は削除ボタン）"),
+                juce::dontSendNotification);
+            refreshFxDestToggles();
+            return;
+        }
+        setSlotDestinationMask (slot->id, newMask);
+    }
+    // 行き先パターンの適用。コピー作成に失敗したら何も変えない。
+    bool setSlotDestinationMask (int slotId, int mask)
+    {
+        mask &= 7;
+        int channel = 0, selfTarget = 0;
+        if (mask == 0 || ! slotLocation (slotId, channel, selfTarget))
+            return false;
+        syncLinkedFx (true); // 未同期の調整を捨てない(v0.64.8監査)
+        quickEditWindow.reset(); // 旧コピーIDを保持した編集窓を閉じる
+        auto* self = slotById (slotId);
+        const int oldMask = slotDestinationMask (slotId);
+        const juce::String oldSuffix = slotTargetSuffix (slotId);
+        if (mask == oldMask) { refreshFxDestToggles(); return true; }
+        const auto oldIds = linkedSlotIds (slotId);
+        const juce::String fxName = self->displayName();
+        // 既存コピーの置き場所(target→slot)
+        std::map<int, PluginSlot*> existing;
+        for (int id : oldIds)
+        {
+            int c = 0, t = 0;
+            if (slotLocation (id, c, t)) existing[t] = slotById (id);
+        }
+        // 残す実体: 移動先に既にあるコピーを優先(エディタ窓・状態を保つ)
+        PluginSlot* kept = self;
+        if (mask != 7 && existing.count (selfTarget) > 0
+            && selfTarget > 0 && (mask & (1 << (selfTarget - 1))) == 0)
+            for (int b = 0; b < 3; ++b)
+                if ((mask & (1 << b)) != 0 && existing.count (b + 1) > 0)
+                { kept = existing[b + 1]; break; }
+        // 不足バス分のコピーを先に作る(失敗したら無変更で戻る)。
+        // keptが共通/外れるバスにいる場合は、不足バスの1つへkeptを移す。
+        const int keptTarget = [&] {
+            for (auto& [t, s] : existing) if (s == kept) return t;
+            return selfTarget;
+        }();
+        int reuseBus = -1;
+        if (mask != 7 && (keptTarget == 0
+                          || (mask & (1 << (keptTarget - 1))) == 0))
+            for (int b = 0; b < 3; ++b)
+                if ((mask & (1 << b)) != 0 && existing.count (b + 1) == 0)
+                { reuseBus = b; break; }
+        std::map<int, std::unique_ptr<PluginSlot>> clones;
+        if (mask != 7)
+            for (int b = 0; b < 3; ++b)
+            {
+                if ((mask & (1 << b)) == 0 || existing.count (b + 1) > 0
+                    || b == reuseBus)
+                    continue;
+                juce::String error;
+                auto clone = cloneSlotForLink (*kept, error);
+                if (clone == nullptr)
+                {
+                    statusLabel.setText (juce::String::fromUTF8 (
+                        "かける先を変更できませんでした（コピー作成失敗: ")
+                        + error + juce::String::fromUTF8 ("）"),
+                        juce::dontSendNotification);
+                    refreshFxDestToggles();
+                    return false;
+                }
+                clones[b] = std::move (clone);
+            }
+        bool editorWasOpen = false;
+        for (int id : oldIds)
+            if (auto* s2 = slotById (id))
+                if ((s2->editor != nullptr && s2->editor->isVisible())
+                    || (s2->builtinEditor != nullptr
+                        && s2->builtinEditor->isVisible()))
+                    editorWasOpen = true;
+        // BEEP窓の「バス専用」表示は作成時固定のため作り直させる
+        if (kept->kind == SlotKind::beep) kept->builtinEditor.reset();
+        const int newLinkId = (mask != 7
+                               && (mask & (mask - 1)) != 0)
+            ? (kept->linkId > 0 && (oldMask & (oldMask - 1)) != 0
+                   ? kept->linkId : nextLinkId++)
+            : 0;
+        std::vector<int> newIds;
+        std::vector<std::unique_ptr<PluginSlot>> leftovers;
+        {
+            const juce::ScopedLock lock (chainLock);
+            // 旧コピーを全部抜き取る
+            std::map<int, std::unique_ptr<PluginSlot>> extracted;
+            auto& ch = channels[(size_t) channel];
+            for (int target = 0; target < 4; ++target)
+            {
+                auto& chain = chainOf (ch, target);
+                for (int i = (int) chain.size() - 1; i >= 0; --i)
+                    if (std::find (oldIds.begin(), oldIds.end(),
+                                   chain[(size_t) i]->id) != oldIds.end())
+                    {
+                        extracted[chain[(size_t) i]->id] =
+                            std::move (chain[(size_t) i]);
+                        chain.erase (chain.begin() + i);
+                    }
+            }
+            auto takeByPtr = [&] (PluginSlot* ptr)
+                -> std::unique_ptr<PluginSlot>
+            {
+                for (auto& [id, owned] : extracted)
+                    if (owned.get() == ptr)
+                    {
+                        auto out = std::move (owned);
+                        extracted.erase (id);
+                        return out;
+                    }
+                return nullptr;
+            };
+            std::vector<std::pair<int, std::unique_ptr<PluginSlot>>> finals;
+            if (mask == 7)
+                finals.push_back ({ 0, takeByPtr (kept) });
+            else
+                for (int b = 0; b < 3; ++b)
+                {
+                    if ((mask & (1 << b)) == 0) continue;
+                    std::unique_ptr<PluginSlot> owned;
+                    if (existing.count (b + 1) > 0)
+                        owned = takeByPtr (existing[b + 1]);
+                    else if (b == reuseBus)
+                        owned = takeByPtr (kept);
+                    else
+                        owned = std::move (clones[b]);
+                    finals.push_back ({ b + 1, std::move (owned) });
+                }
+            for (auto& [target, owned] : finals)
+            {
+                if (owned == nullptr) continue;
+                owned->linkId = newLinkId;
+                // 押している間だけONのFXは、行き先変更でONが残らない
+                // よう一旦OFFに戻す(押し直してください)
+                if (owned->momentary.load() && ! owned->bypassed.load())
+                    owned->setBypassed (true);
+                newIds.push_back (owned->id);
+                chainOf (ch, target).push_back (std::move (owned));
+            }
+            for (auto& [id, owned] : extracted)
+            {
+                juce::ignoreUnused (id);
+                if (owned != nullptr) leftovers.push_back (std::move (owned));
+            }
+        }
+        // leftovers(外れたバスのコピー)はここで破棄される
+        for (int id : newIds)
+            if (auto* slot = slotById (id)) captureLinkSnapshot (*slot);
+        // PAD/クイックボタンの追随: FX全体を対象にしていたボタンは
+        // 新しいコピー全部を対象にし直す(1ボタン維持)。一部だけを
+        // 対象にしていたボタンは、残っている分をそのままにする。
+        for (auto& def : quickButtons)
+        {
+            std::vector<int> groupTargets;
+            for (int id : def.targetIds)
+                if (std::find (oldIds.begin(), oldIds.end(), id) != oldIds.end())
+                    groupTargets.push_back (id);
+            if (! groupTargets.empty())
+            {
+                const bool whole = groupTargets.size() == oldIds.size()
+                                   || oldIds.size() == 1;
+                std::vector<int> replaced;
+                bool inserted = false;
+                for (int id : def.targetIds)
+                {
+                    if (std::find (oldIds.begin(), oldIds.end(), id)
+                        == oldIds.end())
+                    { replaced.push_back (id); continue; }
+                    if (whole)
+                    {
+                        if (! inserted)
+                        {
+                            for (int nid : newIds) replaced.push_back (nid);
+                            inserted = true;
+                        }
+                    }
+                    else if (std::find (newIds.begin(), newIds.end(), id)
+                             != newIds.end())
+                        replaced.push_back (id);
+                    else if (! inserted && ! newIds.empty())
+                    {
+                        replaced.push_back (newIds[0]);
+                        inserted = true;
+                    }
+                }
+                std::vector<int> dedup;
+                for (int id : replaced)
+                    if (std::find (dedup.begin(), dedup.end(), id) == dedup.end())
+                        dedup.push_back (id);
+                def.targetIds = std::move (dedup);
+            }
+            if (! groupTargets.empty()
+                && groupTargets.size() == oldIds.size())
+            {
+                // ボタン名の行き先サフィックスも追随(v0.64.8監査)
+                const juce::String newSuffix = mask == 7 ? juce::String()
+                    : juce::String::fromUTF8 ("（")
+                          + destinationMaskName (mask)
+                          + juce::String::fromUTF8 ("）");
+                if (oldSuffix.isNotEmpty() && def.name.endsWith (oldSuffix))
+                    def.name = def.name.dropLastCharacters (oldSuffix.length())
+                               + newSuffix;
+                else if (oldSuffix.isEmpty() && newSuffix.isNotEmpty())
+                {
+                    juce::String base = fxName;
+                    const juce::String prefix = juce::String::fromUTF8 ("標準: ");
+                    if (base.startsWith (prefix))
+                        base = base.substring (prefix.length());
+                    if (def.name == base) def.name = base + newSuffix;
+                }
+            }
+            if (def.eqPresetSlotId > 0
+                && std::find (oldIds.begin(), oldIds.end(),
+                              def.eqPresetSlotId) != oldIds.end()
+                && std::find (newIds.begin(), newIds.end(),
+                              def.eqPresetSlotId) == newIds.end()
+                && ! newIds.empty())
+                def.eqPresetSlotId = newIds[0];
+        }
+        // 一覧表示を移動先へ合わせ、FXを選択したままにする
+        fxChannel = channel;
+        spectrumChannel.store (channel);
+        fxBusTarget = mask == 7 ? 0
+            : ((mask & 1) != 0 ? 1 : (mask & 2) != 0 ? 2 : 3);
+        fxBusBox.setSelectedId (fxBusTarget + 1, juce::dontSendNotification);
+        chainList.updateContent();
+        for (int i = 0; i < (int) fxChain().size(); ++i)
+            if (std::find (newIds.begin(), newIds.end(),
+                           fxChain()[(size_t) i]->id) != newIds.end())
+            { chainList.selectRow (i); break; }
+        statusLabel.setText (fxName + juce::String::fromUTF8 (" のかける先: ")
+                                 + destinationMaskName (mask)
+                                 + (mask == 7
+                                        ? juce::String::fromUTF8 ("（共通）")
+                                        : juce::String::fromUTF8 (
+                                              "（共通FXの後ろ。PADは1ボタンで全部ON/OFF）"))
+                                 + (editorWasOpen
+                                        ? juce::String::fromUTF8 (
+                                              " ※開いていたエディタは閉じました")
+                                        : juce::String()),
+                             juce::dontSendNotification);
+        refreshFxDestToggles();
+        refreshQuick();
+        saveAutosaveNow();
+        return true;
+    }
+
+    // 読込後の連携整合(v0.64.8): 手編集XMLや復元失敗で束が崩れたら
+    // 連携を解いて単独FXとして扱う(音が消えるより安全側)。
+    void sanitizeLinkedFx()
+    {
+        std::map<int, std::vector<std::tuple<int, int, PluginSlot*>>> groups;
+        for (int c = 0; c < maxChannels; ++c)
+            for (int target = 0; target < 4; ++target)
+                for (auto& slot : chainOf (channels[(size_t) c], target))
+                    if (slot->linkId > 0)
+                        groups[slot->linkId].push_back ({ c, target, slot.get() });
+        for (auto& [linkId, copies] : groups)
+        {
+            juce::ignoreUnused (linkId);
+            bool ok = copies.size() >= 2 && copies.size() <= 3;
+            std::set<int> targets;
+            for (auto& [c, target, slot] : copies)
+            {
+                if (c != std::get<0> (copies[0]) || target == 0
+                    || ! targets.insert (target).second
+                    || slot->kind != std::get<2> (copies[0])->kind)
+                    ok = false;
+            }
+            if (! ok && copies.size() == 1)
+            {
+                // 片方だけ復元失敗した連携は、保持分が戻った時に
+                // 再連携できるようlinkIdを残す(v0.64.8監査)
+                auto* slot = std::get<2> (copies[0]);
+                const int c = std::get<0> (copies[0]);
+                bool hasPreserved = false;
+                for (auto& kept : preservedFailedFx)
+                    if (kept.channel == c && kept.xml != nullptr
+                        && kept.xml->getIntAttribute ("linkId", 0) == slot->linkId)
+                        hasPreserved = true;
+                if (hasPreserved) { captureLinkSnapshot (*slot); continue; }
+            }
+            if (! ok)
+            {
+                for (auto& [c, target, slot] : copies)
+                {
+                    juce::ignoreUnused (c, target);
+                    slot->linkId = 0;
+                }
+                continue;
+            }
+            // 食い違ったまま保存されたコピーは先頭(耳→配信→VC順)を
+            // 正として揃える(v0.64.8監査)。揃えないと両方とも
+            // 「基準通り」で永久に食い違う。
+            {
+                auto* src = std::get<2> (copies[0]);
+                const juce::ScopedLock lock (chainLock);
+                juce::MemoryBlock srcState;
+                if (src->kind == SlotKind::vst && src->plugin != nullptr)
+                    src->plugin->getStateInformation (srcState);
+                for (auto& [c, target, slot] : copies)
+                {
+                    juce::ignoreUnused (c, target);
+                    if (slot != src)
+                    {
+                        for (int i = 0; i < 40; ++i)
+                            slot->params[(size_t) i].store (
+                                src->params[(size_t) i].load());
+                        slot->eqPresets = src->eqPresets;
+                        slot->eqPresetIndex = src->eqPresetIndex;
+                        slot->momentary.store (src->momentary.load());
+                        slot->setBypassed (src->bypassed.load());
+                        if (slot->plugin != nullptr && srcState.getSize() > 0)
+                            slot->plugin->setStateInformation (
+                                srcState.getData(), (int) srcState.getSize());
+                    }
+                    captureLinkSnapshot (*slot);
+                }
+            }
+        }
+    }
+    // クイックボタン名の行き先サフィックス。共通は従来通り無し、
+    // 部分集合は「（配信+VC）」等を付けて同名FXと区別する(v0.64.8)。
+    juce::String slotTargetSuffix (int id)
+    {
+        const int mask = slotDestinationMask (id);
+        if (mask != 0 && mask != 7)
+            return juce::String::fromUTF8 ("（") + destinationMaskName (mask)
                    + juce::String::fromUTF8 ("）");
         return {};
     }
@@ -16076,6 +16979,28 @@ private:
                 if (! momentaryOnly || slot->momentary.load())
                     slot->setBypassed (! on);
     }
+    // 合成でラッチ+アンラッチが混ざった場合(v0.64.7監査): 押下で
+    // ラッチ分はトグル、アンラッチ分は押している間だけONにする。
+    bool quickHasLatch (const QuickButtonDef& def)
+    {
+        for (int id : def.targetIds)
+            if (auto* slot = slotById (id);
+                slot != nullptr && ! slot->momentary.load()) return true;
+        return false;
+    }
+    void toggleQuickLatchTargets (const QuickButtonDef& def)
+    {
+        int total = 0, onCount = 0;
+        for (int id : def.targetIds)
+            if (auto* slot = slotById (id); slot != nullptr && ! slot->momentary.load())
+            { ++total; if (! slot->bypassed.load()) ++onCount; }
+        if (total == 0) return;
+        const bool turnOn = onCount != total; // 全部ONならOFF、それ以外は全部ON
+        for (int id : def.targetIds)
+            if (auto* slot = slotById (id);
+                slot != nullptr && ! slot->momentary.load())
+                slot->setBypassed (! turnOn);
+    }
     // アンラッチの同時押し(v0.38.1): 本体マウス/キー/スマホのうち
     // 誰かがまだ押している間は、別の誰かが離してもOFFにしない。
     // except: 0=マウス 1=キー 2=スマホ（今離した側を除いて判定）
@@ -16106,11 +17031,20 @@ private:
     }
     juce::Rectangle<int> quickGridBounds (juce::Rectangle<int> bounds, bool pad) const
     { return pad ? bounds : bounds.withTrimmedTop (30); } // 表は見出し分を除く
+    int quickVisibleCount() const
+    {
+        int n = 0;
+        for (auto& d : quickButtons) if (! d.empty) ++n;
+        return n;
+    }
+    // indexはPADではマス位置、表では空きを詰めた表示順(v0.64.7監査:
+    // PADの穴で表が圧迫されないようにする)
     juce::Rectangle<int> quickButtonRect (juce::Rectangle<int> bounds, int index, bool pad) const
     {
         const auto grid = quickGridBounds (bounds, pad);
         const int cols = quickColumns (pad);
-        const int n = juce::jmax (1, (int) quickButtons.size());
+        const int n = juce::jmax (1, pad ? (int) quickButtons.size()
+                                         : quickVisibleCount());
         const int rows = pad ? padEffectiveRows() : (n + cols - 1) / cols;
         const int gap = 8;
         const int cw = juce::jmax (4, (grid.getWidth() - gap * (cols + 1)) / cols);
@@ -16122,9 +17056,13 @@ private:
     }
     int quickIndexAt (juce::Point<int> pos, juce::Rectangle<int> bounds, bool pad) const
     {
+        int visual = 0;
         for (int i = 0; i < (int) quickButtons.size(); ++i)
-            if (! quickButtons[(size_t) i].empty
-                && quickButtonRect (bounds, i, pad).contains (pos)) return i;
+        {
+            if (quickButtons[(size_t) i].empty) continue;
+            const int at = pad ? i : visual++;
+            if (quickButtonRect (bounds, at, pad).contains (pos)) return i;
+        }
         return -1;
     }
     // PADのマス目位置（空きマス含む）。上下移動で空きマスへ引いても拾えるようにする
@@ -16152,8 +17090,13 @@ private:
                 const auto r = quickButtonRect (bounds, i, true);
                 g.setColour (ui::panelSoft.withAlpha (0.7f));
                 g.fillRoundedRectangle (r.toFloat(), 10.0f);
-                g.setColour (ui::borderSoft.withAlpha (0.8f));
-                g.drawRoundedRectangle (r.toFloat().reduced (1.0f), 10.0f, 1.0f);
+                const bool dropHover = padEditMode && dragQuickIndex >= 0
+                                       && i == dragHoverQuickIndex
+                                       && i != dragQuickIndex;
+                g.setColour (dropHover ? ui::accent
+                                       : ui::borderSoft.withAlpha (0.8f));
+                g.drawRoundedRectangle (r.toFloat().reduced (1.0f), 10.0f,
+                                        dropHover ? 3.0f : 1.0f);
                 if (r.getHeight() >= 36)
                 {
                     g.setColour (ui::muted);
@@ -16173,11 +17116,12 @@ private:
                         grid.reduced (8), juce::Justification::centred);
             return;
         }
+        int visual = 0;
         for (int i = 0; i < (int) quickButtons.size(); ++i)
         {
             const auto& def = quickButtons[(size_t) i];
             if (def.empty) continue;
-            const auto r = quickButtonRect (bounds, i, pad);
+            const auto r = quickButtonRect (bounds, pad ? i : visual++, pad);
             int total = 0, onCount = 0;
             quickCounts (def, total, onCount);
             // 点灯色はボタンごとの色（0=初期の青）。消灯は同じ色を暗くして見分けを付ける
@@ -16214,26 +17158,47 @@ private:
             g.fillRoundedRectangle (rf.withHeight (rf.getHeight() * 0.42f)
                                         .reduced (2.0f, 1.5f), 8.0f);
             const bool dragging = pad && padEditMode && i == dragQuickIndex;
+            const bool dropHover = pad && padEditMode && dragQuickIndex >= 0
+                                   && i == dragHoverQuickIndex && ! dragging;
+            const bool mergeChecked = pad && mergeBaseIndex >= 0
+                && std::find (mergeSelectedIndices.begin(),
+                              mergeSelectedIndices.end(), i)
+                       != mergeSelectedIndices.end();
             const bool pressed = i == pressedQuickIndex
                 || std::find (remotePressedIndices.begin(),
                               remotePressedIndices.end(), i)
                        != remotePressedIndices.end(); // スマホ押下も表示(v0.38)
-            g.setColour (dragging ? juce::Colours::white
+            g.setColour (mergeChecked ? ui::green
+                         : dropHover ? ui::accent
+                         : dragging ? juce::Colours::white
                          : pressed ? ui::yellow
                          : isOn ? lit.brighter (0.5f).withAlpha (0.95f)
                                 : lit.withAlpha (0.55f));
             g.drawRoundedRectangle (rf.reduced (1.0f), 10.0f,
-                                    (dragging || pressed) ? 3.0f : isOn ? 1.8f : 1.0f);
+                                    (dragging || dropHover || mergeChecked || pressed) ? 3.0f
+                                                                       : isOn ? 1.8f : 1.0f);
             const float nameSize = pad ? juce::jlimit (16.0f, 28.0f, r.getHeight() / 3.0f)
                                        : 17.0f; // 表は本文太字段(v0.38)
             g.setColour (juce::Colours::white);
             g.setFont (juce::FontOptions (nameSize, juce::Font::bold));
             g.drawText (def.name, r.withTrimmedBottom (18), juce::Justification::centred);
             juce::String sub;
-            if (total == 0) sub = juce::String::fromUTF8 ("対象なし（右クリックで編集）");
+            if (mergeChecked)
+                sub = juce::String::fromUTF8 (i == mergeBaseIndex ? "合成元" : "合成相手");
+            else if (dropHover)
+                sub = juce::String::fromUTF8 (
+                    (def.eqPresetSlotId > 0
+                     || (dragQuickIndex >= 0
+                         && dragQuickIndex < (int) quickButtons.size()
+                         && quickButtons[(size_t) dragQuickIndex].eqPresetSlotId > 0))
+                        ? "離すと入れ替え（合成不可）" : "離すと合成／入れ替え");
+            else if (dragging) sub = juce::String::fromUTF8 ("ドラッグ中");
+            else if (total == 0) sub = juce::String::fromUTF8 ("対象なし（右クリックで編集）");
             else if (def.eqPresetSlotId > 0)
                 sub = juce::String::fromUTF8 (isOn ? "EQプリセット（適用中）" : "EQプリセット切替");
-            else if (quickIsMomentary (def)) sub = juce::String::fromUTF8 ("押している間だけON");
+            else if (quickIsMomentary (def))
+                sub = juce::String::fromUTF8 (quickHasLatch (def)
+                    ? "切替＋押している間ON" : "押している間だけON");
             else if (total > 1) sub = juce::String::fromUTF8 ("グループ ×") + juce::String (total)
                                     + (onCount > 0 && onCount < total
                                            ? juce::String::fromUTF8 ("（一部ON）") : juce::String());
@@ -16242,12 +17207,44 @@ private:
             g.setFont (ui::fontCaptionBold()); // v0.38
             g.setColour (juce::Colours::white.withAlpha (isOn ? 0.95f : 0.75f));
             g.drawText (sub, r.withTrimmedTop (r.getHeight() - 20), juce::Justification::centred);
+            if (mergeChecked) // 右上✅バッジ(v0.64.7)
+            {
+                const auto badge = juce::Rectangle<float> (
+                    rf.getRight() - 30.0f, rf.getY() + 4.0f, 26.0f, 26.0f);
+                g.setColour (ui::green);
+                g.fillEllipse (badge);
+                g.setColour (juce::Colours::white);
+                g.setFont (juce::FontOptions (17.0f, juce::Font::bold));
+                g.drawText (juce::String::fromUTF8 ("✓"), badge.toNearestInt(),
+                            juce::Justification::centred);
+            }
         }
     }
     void quickMouseDown (juce::Point<int> pos, juce::Rectangle<int> bounds, bool pad,
                          bool popup, juce::Point<int> screenPos)
     {
         const int index = quickIndexAt (pos, bounds, pad);
+        if (pad && mergeBaseIndex >= 0) // 合成相手選択中(v0.64.7)
+        {
+            if (popup) { cancelMergeSelect(); return; } // 右クリックで中止
+            if (index < 0 || index == mergeBaseIndex) return; // 合成元は外せない
+            if (quickButtons[(size_t) index].eqPresetSlotId > 0)
+            {
+                statusLabel.setText (juce::String::fromUTF8 (
+                    "EQプリセット切替ボタンは合成できません。別の相手を選んでください"),
+                    juce::dontSendNotification);
+                return;
+            }
+            auto it = std::find (mergeSelectedIndices.begin(),
+                                 mergeSelectedIndices.end(), index);
+            if (it == mergeSelectedIndices.end())
+                mergeSelectedIndices.push_back (index);
+            else
+                mergeSelectedIndices.erase (it);
+            refreshQuick();
+            if (syncPadUi) syncPadUi(); // 合成ボタンの有効/無効を追随
+            return;
+        }
         if (index < 0)
         {   // PADの空きマスを右クリック→アサイン先FXを選ぶ
             if (pad && popup)
@@ -16258,7 +17255,11 @@ private:
             return;
         }
         if (popup) { showQuickMenu (index, screenPos, pad); return; }
-        if (pad && padEditMode) { dragQuickIndex = index; return; } // 配置編集: ドラッグで並び替え
+        if (pad && padEditMode)
+        {   // 配置編集(v0.64.7): 空きへ離すと移動、ボタンへ重ねて
+            // 離すと合成／入れ替えを選ぶ。即入れ替えはしない。
+            dragQuickIndex = index; dragHoverQuickIndex = index; return;
+        }
         const auto& def = quickButtons[(size_t) index];
         int total = 0, onCount = 0;
         quickCounts (def, total, onCount);
@@ -16271,8 +17272,9 @@ private:
             return;
         }
         if (quickIsMomentary (def))
-        {   // アンラッチ対象だけ押している間ON。通常FXは元の状態のまま
-            setQuickTargets (def, true, true);
+        {
+            setQuickTargets (def, true, true); // アンラッチ分は押している間ON
+            toggleQuickLatchTargets (def);     // ラッチ分は押下でトグル(v0.64.7)
             pressedQuickIndex = index;
         }
         else
@@ -16281,26 +17283,229 @@ private:
     }
     void quickMouseDrag (juce::Point<int> pos, juce::Rectangle<int> bounds, bool pad)
     {
+        if (! pad || ! padEditMode) return;
         if (dragQuickIndex < 0 || dragQuickIndex >= (int) quickButtons.size()) return;
-        if (pad)
+        const int target = quickCellAt (pos, bounds);
+        if (target == dragHoverQuickIndex) return;
+        dragHoverQuickIndex = target; // 重ね先だけ示し、離すまで動かさない
+        refreshQuick();
+    }
+    // 合成／入れ替えでボタン定義が動く前に、対象2つのアンラッチ押下を
+    // 安全に解除する。押下中indexが別ボタンへずれて解除漏れになるのを防ぐ。
+    void releaseQuickPairForRearrange (int a, int b)
+    {
+        // 第三のボタンで押している最中の同じFXはOFFにしない(v0.64.7監査)
+        std::vector<int> heldIds;
+        auto collectHeld = [this, a, b, &heldIds] (int idx)
         {
-            // マス目単位で入れ替える。ボタン数より先の空きマス(下の行)へも
-            // 穴を補って移動できる(旧: 末尾で止まって下へ行けなかった)。
-            const int target = quickCellAt (pos, bounds);
-            if (target < 0 || target == dragQuickIndex) return;
-            while ((int) quickButtons.size() <= target)
-            { QuickButtonDef hole; hole.empty = true; quickButtons.push_back (hole); }
-            std::swap (quickButtons[(size_t) dragQuickIndex], quickButtons[(size_t) target]);
-            dragQuickIndex = target;
+            if (idx == a || idx == b || idx < 0
+                || idx >= (int) quickButtons.size()) return;
+            for (int id : quickButtons[(size_t) idx].targetIds)
+                heldIds.push_back (id);
+        };
+        collectHeld (pressedQuickIndex);
+        for (int idx : pressedHotkeyIndices) collectHeld (idx);
+        for (int idx : remotePressedIndices) collectHeld (idx);
+        for (int idx : { a, b })
+            if (idx >= 0 && idx < (int) quickButtons.size()
+                && ! quickButtons[(size_t) idx].empty)
+                for (int id : quickButtons[(size_t) idx].targetIds)
+                    if (std::find (heldIds.begin(), heldIds.end(), id) == heldIds.end())
+                        if (auto* slot = slotById (id);
+                            slot != nullptr && slot->momentary.load())
+                            slot->setBypassed (true);
+        if (hotkeyCaptureTarget == 3
+            && (hotkeyCaptureQuickIndex == a || hotkeyCaptureQuickIndex == b))
+        { hotkeyCaptureTarget = -1; hotkeyCaptureQuickIndex = -1; }
+        if (pressedQuickIndex == a || pressedQuickIndex == b)
+            pressedQuickIndex = -1;
+        auto eraseIdx = [a, b] (std::vector<int>& v)
+        { v.erase (std::remove_if (v.begin(), v.end(),
+                                   [a, b] (int i) { return i == a || i == b; }),
+                   v.end()); };
+        eraseIdx (pressedHotkeyIndices);
+        eraseIdx (remotePressedIndices);
+        // スマホ側の押下時刻も同じindexなので一緒に外す
+        for (auto it = remotePressedAtMs.begin(); it != remotePressedAtMs.end();)
+            if (it->first == a || it->first == b) it = remotePressedAtMs.erase (it);
+            else ++it;
+    }
+    // PAD合成(v0.64.7): sourcesをtargetへ吸収し、1ボタンで対象FX全部を
+    // 同時にON/OFFする。名前・色・ホットキーは合成元(target)を土台にし、
+    // ホットキーが無い時だけ相手側の最初のものを引き継ぐ。相手のマスは空き。
+    void mergeQuickButtonsMulti (int target, std::vector<int> sources)
+    {
+        if (target < 0 || target >= (int) quickButtons.size()) return;
+        sources.erase (std::remove_if (sources.begin(), sources.end(),
+                                       [this, target] (int i)
+                                       { return i < 0 || i == target
+                                                || i >= (int) quickButtons.size()
+                                                || quickButtons[(size_t) i].empty
+                                                || quickButtons[(size_t) i].eqPresetSlotId > 0; }),
+                       sources.end());
+        std::sort (sources.begin(), sources.end());
+        sources.erase (std::unique (sources.begin(), sources.end()), sources.end());
+        auto& dst = quickButtons[(size_t) target];
+        if (sources.empty() || dst.empty || dst.eqPresetSlotId > 0)
+        {
+            statusLabel.setText (juce::String::fromUTF8 ("合成できる相手がありませんでした"),
+                                 juce::dontSendNotification);
             refreshQuick();
             return;
         }
-        const int target = quickIndexAt (pos, bounds, pad);
-        if (target < 0 || target == dragQuickIndex) return;
-        auto item = std::move (quickButtons[(size_t) dragQuickIndex]);
-        quickButtons.erase (quickButtons.begin() + dragQuickIndex);
-        quickButtons.insert (quickButtons.begin() + target, std::move (item));
-        dragQuickIndex = target;
+        for (int srcIdx : sources) releaseQuickPairForRearrange (target, srcIdx);
+        quickEditWindow.reset(); // indexが指す中身が変わるため閉じる
+        juce::String mergedName = dst.name;
+        int droppedHotkeys = 0;
+        for (int srcIdx : sources)
+        {
+            auto& src = quickButtons[(size_t) srcIdx];
+            for (int id : src.targetIds)
+                if (std::find (dst.targetIds.begin(), dst.targetIds.end(), id)
+                        == dst.targetIds.end())
+                    dst.targetIds.push_back (id);
+            mergedName += juce::String::fromUTF8 ("＋") + src.name;
+            if (dst.hotkey.isEmpty()) dst.hotkey = src.hotkey;
+            else if (src.hotkey.isNotEmpty() && src.hotkey != dst.hotkey)
+                ++droppedHotkeys;
+        }
+        const bool nameTruncated = mergedName.length() > 48;
+        if (nameTruncated) mergedName = mergedName.substring (0, 48);
+        dst.name = mergedName;
+        const auto msg = juce::String::fromUTF8 ("PAD合成しました:「") + dst.name
+            + juce::String::fromUTF8 ("」（押すと対象FX ")
+            + juce::String ((int) dst.targetIds.size())
+            + juce::String::fromUTF8 ("個が同時にON/OFF。分ける時は右クリック→編集で対象を外す）")
+            + (droppedHotkeys > 0
+                   ? juce::String::fromUTF8 (" ※相手側ホットキーは合成元のものを優先しました")
+                   : juce::String())
+            + (nameTruncated ? juce::String::fromUTF8 (" ※名前は短縮しました")
+                             : juce::String());
+        for (int srcIdx : sources)
+        { QuickButtonDef hole; hole.empty = true; quickButtons[(size_t) srcIdx] = hole; }
+        trimTrailingEmptyQuick();
+        statusLabel.setText (msg, juce::dontSendNotification);
+        refreshQuick();
+        saveAutosaveNow();
+    }
+    void mergeQuickButtons (int target, int dragged)
+    { mergeQuickButtonsMulti (target, { dragged }); }
+    // 右クリック合成(v0.64.7): 合成元を決めてPADで相手を✅選択する。
+    void beginMergeSelect (int index)
+    {
+        if (index < 0 || index >= (int) quickButtons.size()
+            || quickButtons[(size_t) index].empty
+            || quickButtons[(size_t) index].eqPresetSlotId > 0) return;
+        padEditMode = false;
+        dragQuickIndex = -1; dragHoverQuickIndex = -1;
+        quickEditWindow.reset(); // 選択中に定義を変えられないようにする
+        mergeBaseIndex = index;
+        mergeSelectedIndices = { index };
+        statusLabel.setText (juce::String::fromUTF8 ("どれと併せますか？ PADで相手をタップして✅を付け、上部の「合成する」を押してください（右クリックで中止）"),
+                             juce::dontSendNotification);
+        refreshQuick();
+        if (syncPadUi) syncPadUi();
+    }
+    void cancelMergeSelect()
+    {
+        if (mergeBaseIndex < 0) { if (syncPadUi) syncPadUi(); return; }
+        mergeBaseIndex = -1;
+        mergeSelectedIndices.clear();
+        statusLabel.setText (juce::String::fromUTF8 ("PAD合成を中止しました"),
+                             juce::dontSendNotification);
+        refreshQuick();
+        if (syncPadUi) syncPadUi();
+    }
+    void confirmMergeSelect()
+    {
+        if (mergeBaseIndex < 0) return;
+        const int base = mergeBaseIndex;
+        std::vector<int> sources;
+        for (int i : mergeSelectedIndices) if (i != base) sources.push_back (i);
+        mergeBaseIndex = -1;
+        mergeSelectedIndices.clear();
+        if (syncPadUi) syncPadUi();
+        mergeQuickButtonsMulti (base, sources);
+    }
+    void swapQuickButtons (int a, int b)
+    {
+        if (a < 0 || b < 0 || a == b
+            || a >= (int) quickButtons.size()
+            || b >= (int) quickButtons.size()) return;
+        releaseQuickPairForRearrange (a, b);
+        quickEditWindow.reset();
+        std::swap (quickButtons[(size_t) a], quickButtons[(size_t) b]);
+        trimTrailingEmptyQuick();
+        statusLabel.setText (juce::String::fromUTF8 ("PADの位置を入れ替えました"),
+                             juce::dontSendNotification);
+        refreshQuick();
+        saveAutosaveNow();
+    }
+    // ボタンへ重ねて離した時の選択(v0.64.7)。キャンセル／メニュー外
+    // クリックでは何も変えない。
+    void showQuickDropMenu (int target, int dragged, juce::Point<int> screenPos)
+    {
+        if (target < 0 || dragged < 0 || target == dragged
+            || target >= (int) quickButtons.size()
+            || dragged >= (int) quickButtons.size()) return;
+        const auto& dst = quickButtons[(size_t) target];
+        const auto& src = quickButtons[(size_t) dragged];
+        const bool canMerge = ! dst.empty && ! src.empty
+                              && dst.eqPresetSlotId == 0 && src.eqPresetSlotId == 0;
+        juce::PopupMenu menu;
+        menu.addSectionHeader (juce::String::fromUTF8 ("「") + src.name
+                               + juce::String::fromUTF8 ("」を「") + dst.name
+                               + juce::String::fromUTF8 ("」へ重ねました"));
+        menu.addItem (1, canMerge
+            ? juce::String::fromUTF8 ("合成する（1ボタンで両方のFXを同時ON/OFF）")
+            : juce::String::fromUTF8 ("合成できない（EQプリセット切替ボタンを含む）"),
+            canMerge);
+        menu.addItem (2, juce::String::fromUTF8 ("入れ替え（位置だけ交換）"));
+        menu.addItem (3, juce::String::fromUTF8 ("キャンセル"));
+        menu.showMenuAsync (juce::PopupMenu::Options()
+                                .withTargetScreenArea ({ screenPos.x, screenPos.y, 1, 1 }),
+                            [this, target, dragged,
+                             dstName = dst.name, srcName = src.name] (int result)
+                            {
+                                // 表示中に定義が入れ替わっていたら誤操作防止で中止
+                                if (target >= (int) quickButtons.size()
+                                    || dragged >= (int) quickButtons.size()
+                                    || quickButtons[(size_t) target].name != dstName
+                                    || quickButtons[(size_t) dragged].name != srcName)
+                                    return;
+                                if (result == 1) mergeQuickButtons (target, dragged);
+                                else if (result == 2) swapQuickButtons (target, dragged);
+                            });
+    }
+    void quickMouseUp (juce::Point<int> pos, juce::Rectangle<int> bounds, bool pad,
+                       juce::Point<int> screenPos)
+    {
+        const int idx = pressedQuickIndex;
+        pressedQuickIndex = -1;
+        if (idx >= 0) releaseQuickMomentary (idx, 0);
+        const int dragged = dragQuickIndex;
+        dragQuickIndex = -1;
+        dragHoverQuickIndex = -1;
+        if (pad && padEditMode && dragged >= 0
+            && dragged < (int) quickButtons.size()
+            && ! quickButtons[(size_t) dragged].empty)
+        {
+            const int target = quickCellAt (pos, bounds);
+            if (target >= 0 && target != dragged)
+            {
+                while ((int) quickButtons.size() <= target)
+                { QuickButtonDef hole; hole.empty = true; quickButtons.push_back (hole); }
+                if (quickButtons[(size_t) target].empty)
+                    swapQuickButtons (dragged, target); // 空きマスへ移動
+                else
+                {
+                    refreshQuick(); // ドラッグ表示を消してから選択を出す
+                    showQuickDropMenu (target, dragged, screenPos);
+                    return;
+                }
+            }
+        }
+        trimTrailingEmptyQuick();
         refreshQuick();
     }
     void quickMouseUp()
@@ -16310,11 +17515,14 @@ private:
         // スマホ/キーで押している間はOFFにしない(v0.38.1)
         if (idx >= 0) releaseQuickMomentary (idx, 0);
         dragQuickIndex = -1;
+        dragHoverQuickIndex = -1;
         trimTrailingEmptyQuick();
         refreshQuick();
     }
     void showQuickMenu (int index, juce::Point<int> screenPos, bool pad = false)
     {
+        dragQuickIndex = -1; dragHoverQuickIndex = -1; // 掴んだまま右クリックの残留防止
+        if (mergeBaseIndex >= 0) cancelMergeSelect(); // 表側操作で選択中定義を変えない
         juce::PopupMenu menu;
         menu.addItem (1, juce::String::fromUTF8 ("編集（名前・対象・色）"));
         menu.addItem (2, juce::String::fromUTF8 ("削除"));
@@ -16327,13 +17535,21 @@ private:
                 menu.addItem (5, juce::String::fromUTF8 ("ホットキーを解除"));
         }
         if (pad)
-            menu.addItem (3, juce::String::fromUTF8 ("位置変更（ドラッグで並び替え）"), true, padEditMode);
+        {
+            const bool canMerge = quickButtons[(size_t) index].eqPresetSlotId == 0;
+            menu.addItem (6, canMerge
+                ? juce::String::fromUTF8 ("合成する（相手をPADで選ぶ）")
+                : juce::String::fromUTF8 ("合成できない（EQプリセット切替ボタン）"),
+                canMerge);
+            menu.addItem (3, juce::String::fromUTF8 ("位置変更（ドラッグで移動・重ねて合成）"), true, padEditMode);
+        }
         menu.showMenuAsync (juce::PopupMenu::Options()
                                 .withTargetScreenArea ({ screenPos.x, screenPos.y, 1, 1 }),
                             [this, index] (int result)
                             {
                                 if (index < 0 || index >= (int) quickButtons.size()) return;
-                                if (result == 1) openQuickEdit (index);
+                                if (result == 6) beginMergeSelect (index);
+                                else if (result == 1) openQuickEdit (index);
                                 else if (result == 4)
                                 { hotkeyCaptureQuickIndex = index; beginHotkeyCapture (3); }
                                 else if (result == 5)
@@ -16341,14 +17557,29 @@ private:
                                 else if (result == 3)
                                 {
                                     padEditMode = ! padEditMode; // 再度クリックでロック
-                                    dragQuickIndex = -1;
+                                    dragQuickIndex = -1; dragHoverQuickIndex = -1;
                                     refreshQuick();
                                 }
                                 else if (result == 2)
                                 {
+                                    mergeBaseIndex = -1; mergeSelectedIndices.clear();
+                                    releaseQuickPairForRearrange (index, index);
+                                    quickEditWindow.reset();
+                                    dragQuickIndex = -1; dragHoverQuickIndex = -1;
                                     quickButtons.erase (quickButtons.begin() + index);
+                                    auto shiftDown = [index] (int& v)
+                                    { if (v > index) --v; };
+                                    shiftDown (pressedQuickIndex);
+                                    for (int& v : pressedHotkeyIndices) shiftDown (v);
+                                    for (int& v : remotePressedIndices) shiftDown (v);
+                                    std::map<int, juce::int64> shiftedAt;
+                                    for (auto& kv : remotePressedAtMs)
+                                        shiftedAt[kv.first > index ? kv.first - 1
+                                                                   : kv.first] = kv.second;
+                                    remotePressedAtMs = std::move (shiftedAt);
                                     trimTrailingEmptyQuick();
                                     refreshQuick();
+                                    if (syncPadUi) syncPadUi();
                                 }
                             });
     }
@@ -16362,26 +17593,33 @@ private:
     {
         auto* slot = slotById (slotId);
         if (slot == nullptr || cell < 0) return;
+        const auto groupIds = linkedSlotIds (slotId); // 連携全部で1ボタン(v0.64.8)
         int existing = -1;
         for (int i = 0; i < (int) quickButtons.size(); ++i)
             if (! quickButtons[(size_t) i].empty
                 && quickButtons[(size_t) i].eqPresetSlotId == 0
-                && quickButtons[(size_t) i].targetIds.size() == 1
-                && quickButtons[(size_t) i].targetIds[0] == slotId)
+                && quickButtons[(size_t) i].targetIds.size() == groupIds.size()
+                && std::all_of (groupIds.begin(), groupIds.end(),
+                                [&] (int id) {
+                                    return std::find (
+                                        quickButtons[(size_t) i].targetIds.begin(),
+                                        quickButtons[(size_t) i].targetIds.end(),
+                                        id) != quickButtons[(size_t) i].targetIds.end();
+                                }))
                 existing = i;
         if (existing == cell) return;
         while ((int) quickButtons.size() <= cell)
         { QuickButtonDef hole; hole.empty = true; quickButtons.push_back (hole); }
         if (! quickButtons[(size_t) cell].empty) return; // 念のため: 埋まっていたら何もしない
         if (existing >= 0)
-            std::swap (quickButtons[(size_t) existing], quickButtons[(size_t) cell]);
+            swapQuickButtons (existing, cell); // 押下中index等の後始末込み
         else
         {
             juce::String name = slot->displayName();
             const juce::String prefix = juce::String::fromUTF8 ("標準: ");
             if (name.startsWith (prefix)) name = name.substring (prefix.length());
             name += slotTargetSuffix (slotId);
-            quickButtons[(size_t) cell] = { name, { slotId } };
+            quickButtons[(size_t) cell] = { name, groupIds };
         }
         trimTrailingEmptyQuick();
         statusLabel.setText (juce::String::fromUTF8 ("クイックボタン「")
@@ -16398,17 +17636,30 @@ private:
         {
             juce::PopupMenu sub;
             bool anyFx = false;
+            std::set<int> seenLinks; // 連携コピーは1行だけ出す(v0.64.8)
             for (int target = 0; target < 4; ++target)
             for (auto& slot : chainOf (channels[(size_t) c], target))
             {
+                if (slot->linkId > 0 && ! seenLinks.insert (slot->linkId).second)
+                    continue;
                 anyFx = true;
+                const auto groupIds = linkedSlotIds (slot->id);
                 bool already = false;
                 for (auto& d : quickButtons)
                     if (! d.empty && d.eqPresetSlotId == 0
-                        && d.targetIds.size() == 1 && d.targetIds[0] == slot->id)
+                        && d.targetIds.size() == groupIds.size()
+                        && std::all_of (groupIds.begin(), groupIds.end(),
+                                        [&] (int id) {
+                                            return std::find (d.targetIds.begin(),
+                                                              d.targetIds.end(), id)
+                                                   != d.targetIds.end();
+                                        }))
                         already = true;
                 sub.addItem (slot->id,
-                             "[" + fxTargetName (target) + "] " + slot->displayName()
+                             "[" + (target == 0 ? fxTargetName (0)
+                                                : destinationMaskName (
+                                                      slotDestinationMask (slot->id)))
+                                 + "] " + slot->displayName()
                                  + (already ? juce::String::fromUTF8 ("（ボタン済み→ここへ移動）")
                                             : juce::String()));
             }
@@ -16428,9 +17679,36 @@ private:
         auto* slot = slotById (slotId);
         if (slot == nullptr)
             return juce::String::fromUTF8 ("対象のFXが見つかりません");
+        const auto groupIds = linkedSlotIds (slotId); // 連携全部で1ボタン(v0.64.8)
         for (auto& d : quickButtons)
             if (! d.empty && d.eqPresetSlotId == 0
-                && d.targetIds.size() == 1 && d.targetIds[0] == slotId)
+                && ! d.targetIds.empty()
+                && d.targetIds.size() < groupIds.size()
+                && std::all_of (d.targetIds.begin(), d.targetIds.end(),
+                                [&] (int id) {
+                                    return std::find (groupIds.begin(),
+                                                      groupIds.end(), id)
+                                           != groupIds.end();
+                                }))
+            {
+                // 一部だけ対象の既存ボタンを全体対象へ広げる(v0.64.8監査)
+                d.targetIds = groupIds;
+                const auto msg = juce::String::fromUTF8 ("「") + d.name
+                    + juce::String::fromUTF8 ("」を全ての行き先対象にしました");
+                statusLabel.setText (msg, juce::dontSendNotification);
+                refreshQuick();
+                saveAutosaveNow();
+                return msg;
+            }
+        for (auto& d : quickButtons)
+            if (! d.empty && d.eqPresetSlotId == 0
+                && d.targetIds.size() == groupIds.size()
+                && std::all_of (groupIds.begin(), groupIds.end(),
+                                [&] (int id) {
+                                    return std::find (d.targetIds.begin(),
+                                                      d.targetIds.end(), id)
+                                           != d.targetIds.end();
+                                }))
             {
                 const auto msg = juce::String::fromUTF8 ("「") + d.name
                     + juce::String::fromUTF8 ("」は既に表/PADに出ています");
@@ -16441,7 +17719,7 @@ private:
         const juce::String prefix = juce::String::fromUTF8 ("標準: ");
         if (name.startsWith (prefix)) name = name.substring (prefix.length());
         name += slotTargetSuffix (slotId);
-        quickButtons.push_back ({ name, { slotId } });
+        quickButtons.push_back ({ name, groupIds });
         const auto msg = juce::String::fromUTF8 ("クイックボタン「") + name
             + juce::String::fromUTF8 ("」を表/PADへ出しました（右クリックで編集・削除）");
         statusLabel.setText (msg, juce::dontSendNotification);
@@ -16475,7 +17753,7 @@ private:
             juce::TextEditor nameEditor;
             juce::ComboBox colourBox;
             std::vector<std::unique_ptr<juce::ToggleButton>> toggles;
-            std::vector<int> ids;
+            std::vector<std::vector<int>> idGroups; // 連携コピーは1行(v0.64.8)
             juce::TextButton saveButton { juce::String::fromUTF8 ("保存") };
             juce::TextButton cancelButton { juce::String::fromUTF8 ("キャンセル") };
             Content (MainComponent& o, int idx) : owner (o), index (idx)
@@ -16503,21 +17781,33 @@ private:
                                        : juce::String::fromUTF8 ("対象FX（複数選ぶとグループON/OFF）"),
                                    juce::dontSendNotification);
                 addAndMakeVisible (hintLabel);
+                std::set<int> seenLinks;
                 for (int c = 0; c < owner.channelCount(); ++c)
                 for (int target = 0; target < 4; ++target)
                 for (auto& slot : owner.chainOf (owner.channels[(size_t) c], target))
                 {
+                    if (slot->linkId > 0
+                        && ! seenLinks.insert (slot->linkId).second)
+                        continue; // 連携コピーは代表1行だけ(v0.64.8)
                     auto t = std::make_unique<juce::ToggleButton> (
                         "[" + owner.channels[(size_t) c].nameEditor.getText()
-                        + " / " + owner.fxTargetName (target) + "] "
-                        + slot->displayName());
+                        + " / " + (target == 0 ? owner.fxTargetName (0)
+                                               : owner.destinationMaskName (
+                                                     owner.slotDestinationMask (slot->id)))
+                        + "] " + slot->displayName());
                     const auto& targets = owner.quickButtons[(size_t) index].targetIds;
-                    t->setToggleState (std::find (targets.begin(), targets.end(), slot->id)
-                                           != targets.end(),
-                                       juce::dontSendNotification);
+                    const auto groupIds = owner.linkedSlotIds (slot->id);
+                    t->setToggleState (
+                        std::any_of (groupIds.begin(), groupIds.end(),
+                                     [&] (int id) {
+                                         return std::find (targets.begin(),
+                                                           targets.end(), id)
+                                                != targets.end();
+                                     }),
+                        juce::dontSendNotification);
                     addAndMakeVisible (*t);
                     toggles.push_back (std::move (t));
-                    ids.push_back (slot->id);
+                    idGroups.push_back (groupIds);
                 }
                 saveButton.onClick = [this]
                 {
@@ -16525,7 +17815,8 @@ private:
                     { owner.closeQuickEdit(); return; }
                     std::vector<int> chosen;
                     for (size_t i = 0; i < toggles.size(); ++i)
-                        if (toggles[i]->getToggleState()) chosen.push_back (ids[i]);
+                        if (toggles[i]->getToggleState())
+                            for (int id : idGroups[i]) chosen.push_back (id);
                     // 保持中VSTへの仮IDは編集で落とさない(v0.29.1)
                     for (int id : owner.quickButtons[(size_t) index].targetIds)
                         if (id < 0) chosen.push_back (id);
@@ -16615,6 +17906,8 @@ private:
     void openPadWindow()
     {
         padEditMode = false; // 開いた時はロック状態（押下でON/OFFできる）
+        mergeBaseIndex = -1; mergeSelectedIndices.clear(); // 合成選択も持ち越さない
+        dragQuickIndex = -1; dragHoverQuickIndex = -1; // ドラッグ残留防止(v0.64.7監査)
         if (padWindow != nullptr) // 開いているPAD窓は作り直さず前に出す（位置・大きさを保持）
         {
             if (syncPadUi) syncPadUi(); // プロファイル切替後の表示ずれ防止(v0.29.1)
@@ -16626,6 +17919,8 @@ private:
             juce::Label colLabel, rowLabel;
             juce::ComboBox colBox, rowBox;
             juce::ToggleButton topToggle { juce::String::fromUTF8 ("常に手前") };
+            juce::TextButton mergeButton { juce::String::fromUTF8 ("合成する") };
+            juce::TextButton mergeCancelButton { juce::String::fromUTF8 ("中止") };
             juce::Label editLabel;
             juce::Rectangle<int> grid;
             explicit PadContent (MainComponent& o) : owner (o)
@@ -16653,13 +17948,28 @@ private:
                 topToggle.setToggleState (owner.padAlwaysOnTop, juce::dontSendNotification);
                 topToggle.onClick = [this] { owner.setPadAlwaysOnTop (topToggle.getToggleState()); };
                 addAndMakeVisible (topToggle);
-                editLabel.setText (juce::String::fromUTF8 ("右クリック→位置変更で並び替え"), juce::dontSendNotification);
+                editLabel.setText (juce::String::fromUTF8 ("右クリック→位置変更で移動・合成"), juce::dontSendNotification);
                 addAndMakeVisible (editLabel);
+                mergeButton.onClick = [this] { owner.confirmMergeSelect(); };
+                addChildComponent (mergeButton); // 合成選択中だけ出す(v0.64.7)
+                mergeCancelButton.onClick = [this] { owner.cancelMergeSelect(); };
+                addChildComponent (mergeCancelButton);
                 owner.syncPadUi = [this]
                 {
                     colBox.setSelectedId (owner.padColumns, juce::dontSendNotification);
                     rowBox.setSelectedId (owner.padRows, juce::dontSendNotification);
                     topToggle.setToggleState (owner.padAlwaysOnTop, juce::dontSendNotification);
+                    const bool merging = owner.mergeBaseIndex >= 0;
+                    // 狭い窓でも合成ボタンと案内が入るよう、選択中は
+                    // マス数・常に手前の操作を隠す(v0.64.7)
+                    colLabel.setVisible (! merging); colBox.setVisible (! merging);
+                    rowLabel.setVisible (! merging); rowBox.setVisible (! merging);
+                    topToggle.setVisible (! merging);
+                    mergeButton.setVisible (merging);
+                    mergeCancelButton.setVisible (merging);
+                    mergeButton.setEnabled (merging
+                        && owner.mergeSelectedIndices.size() > 1);
+                    resized();
                     repaint();
                 };
                 setInterceptsMouseClicks (true, true);
@@ -16671,11 +17981,19 @@ private:
             {
                 auto area = getLocalBounds().reduced (8);
                 auto header = area.removeFromTop (36);
-                colLabel.setBounds (header.removeFromLeft (28));
-                colBox.setBounds (header.removeFromLeft (76));
-                rowLabel.setBounds (header.removeFromLeft (28));
-                rowBox.setBounds (header.removeFromLeft (76));
-                topToggle.setBounds (header.removeFromLeft (100));
+                if (! mergeButton.isVisible())
+                {
+                    colLabel.setBounds (header.removeFromLeft (28));
+                    colBox.setBounds (header.removeFromLeft (76));
+                    rowLabel.setBounds (header.removeFromLeft (28));
+                    rowBox.setBounds (header.removeFromLeft (76));
+                    topToggle.setBounds (header.removeFromLeft (100));
+                }
+                if (mergeButton.isVisible())
+                {
+                    mergeCancelButton.setBounds (header.removeFromRight (64).reduced (2, 4));
+                    mergeButton.setBounds (header.removeFromRight (96).reduced (2, 4));
+                }
                 editLabel.setBounds (header);
                 grid = area;
             }
@@ -16683,13 +18001,15 @@ private:
             {
                 { juce::ColourGradient padGrad (ui::bg, 0.0f, 0.0f, ui::bgDeep, 0.0f, (float) getHeight(), false); g.setGradientFill (padGrad); g.fillAll(); }
                 const bool overflow = owner.padEffectiveRows() > juce::jlimit (1, 8, owner.padRows);
-                editLabel.setText (overflow
+                editLabel.setText (owner.mergeBaseIndex >= 0
+                    ? juce::String::fromUTF8 ("どれと併せますか？ 相手をタップで✅")
+                    : overflow
                     ? juce::String::fromUTF8 ("ボタンが多いので縦を自動で")
                           + juce::String (owner.padEffectiveRows())
                           + juce::String::fromUTF8 ("マスに拡張中")
                     : owner.padEditMode
-                        ? juce::String::fromUTF8 ("位置変更中（右クリック→位置変更でロック）")
-                        : juce::String::fromUTF8 ("ロック中（右クリック→位置変更で並び替え）"),
+                        ? juce::String::fromUTF8 ("位置変更中（ボタンに重ねて離すと合成／入れ替え）")
+                        : juce::String::fromUTF8 ("ロック中（右クリック→位置変更で移動・合成）"),
                     juce::dontSendNotification);
                 owner.paintQuickButtons (g, grid, true);
             }
@@ -16700,7 +18020,8 @@ private:
             }
             void mouseDrag (const juce::MouseEvent& e) override
             { owner.quickMouseDrag (e.getPosition(), grid, true); }
-            void mouseUp (const juce::MouseEvent&) override { owner.quickMouseUp(); }
+            void mouseUp (const juce::MouseEvent& e) override
+            { owner.quickMouseUp (e.getPosition(), grid, true, e.getScreenPosition()); }
         };
         struct PadWindow : public juce::DocumentWindow
         {
@@ -16811,6 +18132,8 @@ private:
     }
     void timerCallback() override
     {
+        syncLinkedFx(); // 行き先パターン連携コピーの設定同期(v0.64.8)
+        refreshFxDestToggles(); // 選択FXにチェックを追随(v0.64.8)
         {   // VCバス→APO送信の状態表示(v0.61)
             const char* apoTexts[] = {
                 "APO送信: OFF",
@@ -16842,14 +18165,16 @@ private:
         servicePlayerKeys(); // スペース/矢印(v0.41)
         // マウスを離したのにmouseUpが届かなかった場合(Alt+Tab等)の
         // アンラッチ残り防止(v0.38.1)。PAD窓経由の押下も拾う。
-        if ((pressedQuickIndex >= 0 || momentarySlotId >= 0)
+        if ((pressedQuickIndex >= 0 || momentarySlotId >= 0 || dragQuickIndex >= 0)
             && ! juce::ModifierKeys::getCurrentModifiersRealtime()
                     .isLeftButtonDown())
         {
+            if (dragQuickIndex >= 0 && pressedQuickIndex < 0)
+            { dragQuickIndex = -1; dragHoverQuickIndex = -1; refreshQuick(); }
             if (pressedQuickIndex >= 0) quickMouseUp();
             if (auto* slot = slotById (momentarySlotId);
                 slot != nullptr && slot->momentary.load())
-            { slot->setBypassed (true); chainList.repaint(); }
+            { setLinkedBypassed (momentarySlotId, true); chainList.repaint(); }
             momentarySlotId = -1;
         }
         if (playerEnded.exchange (false)) playerHandleEnded(); // 曲終了→次へ(v0.39)
@@ -17026,7 +18351,8 @@ private:
         // 合計遅延の警告(v0.28): チャンネルごとに 入力+出力+FX。
         // 別デバイス入力のchはメイン入力遅延を二重に数えず、溜まり分だけを
         // 入力分として数える(v0.28.1。別デバイス自体の入力遅延は申告が取れない分
-        // 含まれない)。10ms超で黄色、20ms超で赤。M中のchは色判定から外す。
+        // 含まれない)。10ms超で黄色、20ms超で赤。全バスM中のchは色判定から
+        // 外す(v0.64.6。どれか1バスでも出ていれば警告対象)。
         double totalMs[maxChannels] = {};
         {
             for (int c = 0; c < nCh; ++c)
@@ -17060,11 +18386,12 @@ private:
             }
             // メニューバー右端表示(v0.59 たみ指定): 全体遅延と
             // ズレている分の遅延だけ。全体=最大、ズレ=最大-最小。
-            // M中でないchで計算し、全M中なら全chで計算する。
-            // 色は従来通り10ms超で黄色、20ms超で赤(全M中は警告色にしない)。
+            // 全バスMでないchで計算し、全ch全バスMなら全chで計算する
+            // (v0.64.6)。
+            // 色は従来通り10ms超で黄色、20ms超で赤(全バスM中は警告色にしない)。
             double worst = -1.0, best = 1e9;
             for (int c = 0; c < nCh; ++c)
-                if (! channels[(size_t) c].muted.load())
+                if (! channels[(size_t) c].allBusMuted())
                 {
                     worst = juce::jmax (worst, totalMs[c]);
                     best = juce::jmin (best, totalMs[c]);
@@ -17148,7 +18475,7 @@ private:
             // 遅延が大きい場合の案内(v0.32): どの経路が遅いかと推奨対処
             for (int c = 0; c < nCh; ++c)
             {
-                if (channels[(size_t) c].muted.load() || totalMs[c] <= 10.0) continue;
+                if (channels[(size_t) c].allBusMuted() || totalMs[c] <= 10.0) continue;
                 const int f = feedForChannel[c].load();
                 const bool external = f >= 0 && f < maxChannels;
                 const double feedMs = external ? smoothedFeedMs[c] : 0.0;
@@ -17174,7 +18501,7 @@ private:
             {
                 double lo = 1e9, hi = -1.0;
                 for (int c = 0; c < nCh; ++c)
-                    if (! channels[(size_t) c].muted.load())
+                    if (! channels[(size_t) c].allBusMuted())
                     { lo = juce::jmin (lo, totalMs[c]); hi = juce::jmax (hi, totalMs[c]); }
                 if (hi - lo > 5.0)
                     detail += juce::String::fromUTF8 ("チャンネル間の遅延差が約")
@@ -17576,7 +18903,10 @@ private:
     std::vector<PreservedFailedFx> preservedFailedFx;
     IconButton quickAddButton { IconButton::Kind::gridPlus }; // 選択を表へ
     juce::Label fxBusLabel;   // バス別FX切替(v0.64.5)
-    juce::ComboBox fxBusBox;  // 共通/耳だけ/配信だけ/VCだけ
+    juce::ComboBox fxBusBox;  // 共通/耳だけ/配信だけ/VCだけ(一覧の表示先)
+    juce::Label fxDestLabel;  // 選択FXの行き先パターン(v0.64.8)
+    std::array<juce::ToggleButton, 3> fxDestToggles; // 耳/配信/VC(複数可)
+    int linkSyncTick = 0;     // 連携VST状態の同期を間引く用(v0.64.8)
     juce::TextButton templateButton { juce::String::fromUTF8 ("声用テンプレート") }; // v0.36
     // 非同期スキャン(v0.36)
     std::thread scanThread;
@@ -17740,6 +19070,7 @@ private:
     std::unique_ptr<juce::DocumentWindow> quickEditWindow;
     std::vector<QuickButtonDef> quickButtons;
     int nextSlotId = 1;
+    int nextLinkId = 1; // 行き先パターン連携コピーの束ID(v0.64.8)
     juce::Rectangle<int> mainQuickBounds;
     int padColumns = 3;
     int padRows = 2;
@@ -17747,6 +19078,9 @@ private:
     bool padEditMode = false;
     int pressedQuickIndex = -1; // アンラッチで押しているクイックボタン
     int dragQuickIndex = -1;    // PAD配置編集中に掴んでいるボタン
+    int dragHoverQuickIndex = -1; // ドラッグ中に重ねているマス(v0.64.7)
+    int mergeBaseIndex = -1;      // 右クリック合成の合成元(v0.64.7、-1=選択中でない)
+    std::vector<int> mergeSelectedIndices; // ✅選択中（合成元含む）
     juce::Slider gateSlider, compSlider, ratioSlider, limiterSlider, lcSlider, hcSlider;
     juce::Label gateLabel, compLabel, ratioLabel, limiterLabel, lcLabel, hcLabel;
     std::array<juce::Slider, 8> eqSliders;
