@@ -22,7 +22,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.8";
+static constexpr const char* kAppVersion = "0.64.9";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -4371,6 +4371,30 @@ public:
                 addAndMakeVisible (t);
             }
         }
+        // 耳返し状態(v0.64.9): 共通/耳FXが耳に来ない原因(DIRECT・
+        // トークバック取り出しFX前・耳M・耳フェーダー0)をFX窓で見える
+        // ようにし、DIRECT/取り出し位置は1クリックでFX後へ戻せる。
+        earFxStatusLabel.setJustificationType (juce::Justification::centredLeft);
+        earFxStatusLabel.setFont (ui::fontSmall());
+        addAndMakeVisible (earFxStatusLabel);
+        earFxFixButton.setTooltip (juce::String::fromUTF8 (
+            "DIRECTを切り、トークバック取り出しを「FX後」にして、"
+            "共通FXが耳にも聞こえるようにします"));
+        earFxFixButton.onClick = [this]
+        {
+            auto& ch = channels[(size_t) juce::jlimit (0, channelCount() - 1, fxChannel)];
+            ch.direct.store (false);
+            ch.directButton.setToggleState (false, juce::dontSendNotification);
+            ch.talkbackTap.store (1); // FX後
+            ch.talkbackTapBox.setSelectedId (2, juce::dontSendNotification);
+            statusLabel.setText (juce::String::fromUTF8 (
+                "耳返しをFX後にしました（DIRECT OFF）"),
+                juce::dontSendNotification);
+            refreshFxDestToggles();
+            repaint();
+        };
+        addAndMakeVisible (earFxFixButton);
+        earFxFixButton.setVisible (false); // refreshEarFxStatusで出す(v0.64.9監査)
         editorButton.setTooltip (juce::String::fromUTF8 ("選択したFXの窓を開く"));
         editorButton.onClick = [this] { openEditor(); };
         addAndMakeVisible (editorButton);
@@ -6640,7 +6664,8 @@ public:
                 &editorButton, &bypassButton, &upButton, &downButton,
                 &removeButton, &statusLabel, &quickAddButton,
                 &templateButton, &fxBusLabel, &fxBusBox, &fxDestLabel,
-                &fxDestToggles[0], &fxDestToggles[1], &fxDestToggles[2], &chainList })
+                &fxDestToggles[0], &fxDestToggles[1], &fxDestToggles[2],
+                &earFxStatusLabel, &earFxFixButton, &chainList })
             addAndMakeVisible (comp);
         if (fxWindow != nullptr) fxWindow->setVisible (false);
     }
@@ -10076,7 +10101,8 @@ public:
                     &editorButton, &bypassButton, &upButton, &downButton,
                     &removeButton, &statusLabel, &quickAddButton,
                     &templateButton, &fxBusLabel, &fxBusBox, &fxDestLabel,
-                    &fxDestToggles[0], &fxDestToggles[1], &fxDestToggles[2], &chainList })
+                    &fxDestToggles[0], &fxDestToggles[1], &fxDestToggles[2],
+                &earFxStatusLabel, &earFxFixButton, &chainList })
                 if (c->getParentComponent() == this) c->setBounds ({});
         };
         // v0.59: 一番上のデバイス・遅延詳細は格納(設定「遅延」タブ)。
@@ -10099,7 +10125,7 @@ public:
         // モニター画面(v0.52): チャンネル列の上/下へ移動できるドック。
         // 最小化=タブだけ、×=完全に消す(表示メニューで再表示)。
         const int monitorH = ! monitorVisible ? 0
-                           : monitorMinimised ? 40 : 224; // タブ40+中身184
+                           : monitorMinimised ? 40 : (monitorMode == 1 ? 254 : 224); // FXタブは耳返し行の分+30(v0.64.9監査)
         juce::Rectangle<int> monitorArea;
         if (monitorH > 0)
         {
@@ -10161,15 +10187,21 @@ public:
                     addButton.setBounds (row.removeFromRight (60));
                     pluginBox.setBounds (row);
                     auto srow = content.removeFromTop (32);
-                    quickAddButton.setBounds (srow.removeFromRight (130));
-                    templateButton.setBounds (srow.removeFromRight (150));
-                    fxBusLabel.setBounds (srow.removeFromLeft (64));
-                    fxBusBox.setBounds (srow.removeFromLeft (120));
+                    quickAddButton.setBounds (srow.removeFromRight (116));
+                    templateButton.setBounds (srow.removeFromRight (132));
+                    fxBusLabel.setBounds (srow.removeFromLeft (56));
+                    fxBusBox.setBounds (srow.removeFromLeft (108));
                     fxDestLabel.setBounds (srow.removeFromLeft (52));
-                    fxDestToggles[0].setBounds (srow.removeFromLeft (48));
-                    fxDestToggles[1].setBounds (srow.removeFromLeft (56));
-                    fxDestToggles[2].setBounds (srow.removeFromLeft (48));
+                    fxDestToggles[0].setBounds (srow.removeFromLeft (56));
+                    fxDestToggles[1].setBounds (srow.removeFromLeft (64));
+                    fxDestToggles[2].setBounds (srow.removeFromLeft (56));
                     statusLabel.setBounds (srow);
+                    auto erow = content.removeFromTop (30);
+                    if (earFxFixButton.isVisible())
+                        earFxFixButton.setBounds (erow.removeFromRight (140));
+                    else
+                        earFxFixButton.setBounds ({});
+                    earFxStatusLabel.setBounds (erow);
                     chainList.setBounds (content);
                 }
                 // FX+窓へ移っている時はpaintで案内を出す
@@ -16220,6 +16252,7 @@ private:
                         &removeButton, &statusLabel, &quickAddButton,
                         &templateButton, &fxBusLabel, &fxBusBox, &fxDestLabel,
                         &fxDestToggles[0], &fxDestToggles[1], &fxDestToggles[2],
+                        &earFxStatusLabel, &earFxFixButton,
                         &chainList, &spectrum })
                     content->addAndMakeVisible (comp);
                 content->resized();
@@ -16242,6 +16275,7 @@ private:
                         &owner.templateButton, &owner.fxBusLabel, &owner.fxBusBox,
                         &owner.fxDestLabel, &owner.fxDestToggles[0],
                         &owner.fxDestToggles[1], &owner.fxDestToggles[2],
+                        &owner.earFxStatusLabel, &owner.earFxFixButton,
                         &owner.chainList, &owner.spectrum })
                     addAndMakeVisible (c);
                 setWantsKeyboardFocus (true); // FX+窓でもホットキー(v0.36.1)
@@ -16268,10 +16302,18 @@ private:
                     owner.fxBusLabel.setBounds (srow.removeFromLeft (64));
                     owner.fxBusBox.setBounds (srow.removeFromLeft (120));
                     owner.fxDestLabel.setBounds (srow.removeFromLeft (52));
-                    owner.fxDestToggles[0].setBounds (srow.removeFromLeft (48));
-                    owner.fxDestToggles[1].setBounds (srow.removeFromLeft (56));
-                    owner.fxDestToggles[2].setBounds (srow.removeFromLeft (48));
+                    owner.fxDestToggles[0].setBounds (srow.removeFromLeft (56));
+                    owner.fxDestToggles[1].setBounds (srow.removeFromLeft (64));
+                    owner.fxDestToggles[2].setBounds (srow.removeFromLeft (56));
                     owner.statusLabel.setBounds (srow);
+                }
+                {
+                    auto erow = area.removeFromTop (30);
+                    if (owner.earFxFixButton.isVisible())
+                        owner.earFxFixButton.setBounds (erow.removeFromRight (140));
+                    else
+                        owner.earFxFixButton.setBounds ({});
+                    owner.earFxStatusLabel.setBounds (erow);
                 }
                 owner.spectrum.setBounds (area.removeFromTop (200));
                 owner.chainList.setBounds (area);
@@ -16589,6 +16631,50 @@ private:
                 (mask & (1 << b)) != 0, juce::dontSendNotification);
         }
         fxDestLabel.setEnabled (slot != nullptr);
+        refreshEarFxStatus();
+    }
+    // 耳返しの実状態をFX窓へ出す(v0.64.9)。「かける先 耳」チェックが
+    // 入っていても、DIRECT中/取り出しFX前では耳は素の声になるため、
+    // チェックだけ見て「耳に来ない」と迷わないようにする。
+    void refreshEarFxStatus()
+    {
+        auto& ch = channels[(size_t) juce::jlimit (0, channelCount() - 1, fxChannel)];
+        const int tap = juce::jlimit (0, 2, ch.talkbackTap.load());
+        juce::String text;
+        bool warn = false;
+        if (ch.direct.load())
+        {
+            text = juce::String::fromUTF8 (
+                "⚠ 耳返し: DIRECT中（素の声）— 共通FXは耳に来ません（耳だけFXは素の声に掛かります）");
+            warn = true;
+        }
+        else if (tap == 0)
+        {
+            text = juce::String::fromUTF8 (
+                "⚠ 耳返し: FX前（素の音）— 共通FXは耳に来ません（耳だけFXは素の声に掛かります）");
+            warn = true;
+        }
+        else if (tap == 2)
+            text = juce::String::fromUTF8 (
+                "耳返し: 空間系のみ（標準ディレイ/リバーブ/コーラスは聞こえます）");
+        else
+            text = juce::String::fromUTF8 (
+                "耳返し: FX後（共通/耳FXが耳に聞こえます）");
+        if (ch.busMutedAt (0))
+        { text += juce::String::fromUTF8 (" ／ ⚠ 耳M中"); warn = true; }
+        if (ch.talkbackGain.load() <= 0.001f && ! mixMonitor.load())
+        { text += juce::String::fromUTF8 (" ／ ⚠ 耳フェーダー0"); warn = true; }
+        if (earFxStatusLabel.getText() != text)
+            earFxStatusLabel.setText (text, juce::dontSendNotification);
+        earFxStatusLabel.setColour (juce::Label::textColourId,
+                                    warn ? ui::amber : ui::accent);
+        const bool showFix = ch.direct.load() || tap != 1;
+        if (earFxFixButton.isVisible() != showFix)
+        {
+            earFxFixButton.setVisible (showFix);
+            if (auto* parent = earFxStatusLabel.getParentComponent())
+                parent->resized(); // ボタン有無で状態文の幅を変える
+        }
     }
     void applyFxDestinationToggle (int bus)
     {
@@ -18906,6 +18992,8 @@ private:
     juce::ComboBox fxBusBox;  // 共通/耳だけ/配信だけ/VCだけ(一覧の表示先)
     juce::Label fxDestLabel;  // 選択FXの行き先パターン(v0.64.8)
     std::array<juce::ToggleButton, 3> fxDestToggles; // 耳/配信/VC(複数可)
+    juce::Label earFxStatusLabel; // 耳返しがFX後かどうか(v0.64.9)
+    juce::TextButton earFxFixButton { juce::String::fromUTF8 ("耳でFXを聞く") };
     int linkSyncTick = 0;     // 連携VST状態の同期を間引く用(v0.64.8)
     juce::TextButton templateButton { juce::String::fromUTF8 ("声用テンプレート") }; // v0.36
     // 非同期スキャン(v0.36)
