@@ -22,7 +22,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.12";
+static constexpr const char* kAppVersion = "0.64.13";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -1794,6 +1794,9 @@ static const SlotKind builtinFxKinds[19] = {
 // ため、Kaiser窓(beta=8.6)+1024位相テーブル(位相間は線形補間、
 // DC利得正規化)へ替えた。実測THD+Nは5〜16kHzで-90〜-101dB、
 // 20kHzで-72dB。遅延は出力換算16サンプル(約0.33ms)。
+// v0.64.13: level0カットオフ1.0→0.92。Nyquist直下(21〜24kHz)の
+// 利得変動・リンギングを抑え、Lagrangeが落としていた近Nyquist
+// 成分が素通しでジリジリ目立つ問題を和らげる(16〜18kHzはほぼ素通し)。
 // SR不一致のダウンサンプル(例: MOTU 96k/192kHz→メイン48kHz)では
 // タップ数を比率に応じて32→64→128→256へ増やしカットオフを
 // 1/2、1/4、1/8へ寄せる(タップ固定だと192k→48kで10kHz THD+N
@@ -1811,14 +1814,18 @@ struct FeedSincInterpolator
     void reset() noexcept
     {
         for (auto& v : history) v = 0.0f;
-        index = 0; subSamplePos = 1.0;
+        index = 0; subSamplePos = 1.0; latchedLevel = -1;
     }
     // juce::GenericInterpolatorと同じ契約: ratio=入力/出力サンプル比、
     // 使った入力サンプル数を返す。不足分はゼロを詰める。
     int process (double ratio, const float* input, float* output,
                  int numOutput, int numInputAvailable) noexcept
     {
-        const int level = levelForRatio (ratio);
+        // レベルはreset後最初のratioで固定する(v0.64.13監査)。
+        // 途中でタップ数が変わると遅延が跳んでクリックになるため。
+        // SR変更時はデバイス再開→flush→resetが入るので追随できる。
+        if (latchedLevel < 0) latchedLevel = levelForRatio (ratio);
+        const int level = latchedLevel;
         int used = 0;
         for (int i = 0; i < numOutput; ++i)
         {
@@ -1853,7 +1860,7 @@ private:
         static constexpr int tapsArr[numLevels] =
             { 32, 48, 64, 64, 64, 96, 128, 128, 192, 256 };
         static constexpr double cutoffs[numLevels] =
-            { 1.0, 0.88, 0.72, 0.64, 0.5, 0.44, 0.32, 0.25, 0.16, 0.125 };
+            { 0.92, 0.88, 0.72, 0.64, 0.5, 0.44, 0.32, 0.25, 0.16, 0.125 };
         std::vector<float> data[numLevels];
         Tables()
         {
@@ -1928,6 +1935,7 @@ private:
     float history[maxTaps] {};
     int index = 0;
     double subSamplePos = 1.0;
+    int latchedLevel = -1; // resetで決め直す(v0.64.13)
 };
 
 // 2チャンネル化(v0.24): チャンネルごとのFXチェーンとストリップ部品。
@@ -2149,12 +2157,19 @@ struct InputFeed : public juce::AudioIODeviceCallback
             interp[0].reset(); interp[1].reset();
             fade = 0.0f; smoothedReady = keep; ready = keep;
         }
-        smoothedReady = smoothedReady * 0.92 + ready * 0.08;
-        // 補正は弱く長く効かせる(強くするとピッチが揺れる)。不足側は
-        // 速めに戻す(v0.64.12監査: 対称だと枯渇後の余裕回復に約9秒)。
-        const double driftGain = smoothedReady < target ? 60.0 : 500.0;
-        const double drift = juce::jlimit (-0.002, 0.002,
-                                           (smoothedReady - target) / (target * driftGain));
+        // ドリフト補正(v0.64.13で見直し): v0.64.12の不足側だけ強い
+        // 非対称ゲイン(60/500)+短い平滑(0.08/ブロック)は、書き塊の
+        // 到着位相でreadyがノコギリ波になるたび読み速度を最大
+        // -2000ppmまで周期変調し、ギター高音のジリジリが悪化した
+        // (シミュレーション: ratio変動std 200〜800ppm→下記で約20ppm)。
+        // 補正は対称・弱く・長く: 平滑時定数0.7秒(ブロック長で換算)、
+        // ゲイン分母500、上限±500ppm(実クロック差は通常200ppm未満で
+        // 足り、余裕は跨ぎ耐性目標が持つ)。枯渇後の回復は適応底上げ+
+        // 再プライミングが担うので、ドリフトで急いで戻す必要はない。
+        const double smoothAlpha = 1.0 - std::exp (-(num / outSR) / 0.7);
+        smoothedReady += (ready - smoothedReady) * smoothAlpha;
+        const double drift = juce::jlimit (-0.0005, 0.0005,
+                                           (smoothedReady - target) / (target * 500.0));
         const double ratio = (inSR / outSR) * (1.0 + drift); // 入力サンプル/出力サンプル
         const int needNow = (int) std::ceil (num * ratio);
         const bool underrun = ready < needNow;
@@ -2222,11 +2237,17 @@ struct InputFeed : public juce::AudioIODeviceCallback
             const int shortfall = needNow - ready;
             adaptiveBoost = juce::jmin (boostCap, adaptiveBoost + shortfall
                 + juce::jmax (64, juce::jmin (writerChunk, need) / 4));
-            // 不足量によらず溜め直す(v0.64.12監査: 小不足で再開すると
-            // 余裕ゼロから即再枯渇し数秒パチパチが続く。1回の短い
-            // 途切れに変える)。interp履歴の古い断片も消す。
-            primed = false;
-            interp[0].reset(); interp[1].reset();
+            // 大きい不足だけ溜め直す(v0.64.13)。v0.64.12の不足量に
+            // よらない再プライミングは、到着ジッタで小さい枯渇が
+            // 繰り返す環境では数ブロック無音+フェードを繰り返して
+            // ジリジリ化する。小さい不足(消費の1/8以下)は末尾フェード
+            // で隠して継続し、適応底上げで次回から余裕を増やす。
+            // interp履歴も消さない(消すと再開時に履歴ゼロから立ち上がる)。
+            if (shortfall > juce::jmax (64, need / 8))
+            {
+                primed = false;
+                interp[0].reset(); interp[1].reset();
+            }
         }
         else
             fade = 1.0f;
@@ -2364,10 +2385,12 @@ struct OutputFeed : public juce::AudioIODeviceCallback
             interp[0].reset(); interp[1].reset();
             fade = 0.0f; smoothedReady = target; ready = target;
         }
-        smoothedReady = smoothedReady * 0.92 + ready * 0.08;
-        const double driftGain = smoothedReady < target ? 60.0 : 500.0;
-        const double drift = juce::jlimit (-0.002, 0.002,
-                                           (smoothedReady - target) / (target * driftGain));
+        // ドリフト補正は入力側と同じく対称・弱く・長く(v0.64.13)。
+        // 非対称ゲイン+短い平滑は読み速度の周期変調(ジリジリ)になる。
+        const double smoothAlpha = 1.0 - std::exp (-(numSamples / outSR) / 0.7);
+        smoothedReady += (ready - smoothedReady) * smoothAlpha;
+        const double drift = juce::jlimit (-0.0005, 0.0005,
+                                           (smoothedReady - target) / (target * 500.0));
         const double ratio = ratio0 * (1.0 + drift);
         const int needNow = (int) std::ceil (numSamples * ratio);
         const bool underrun = ready < needNow;
@@ -2449,8 +2472,12 @@ struct OutputFeed : public juce::AudioIODeviceCallback
             const int shortfall = needNow - ready;
             adaptiveBoost = juce::jmin (boostCap, adaptiveBoost + shortfall
                 + juce::jmax (64, juce::jmin (writer, outInSrc) / 4));
-            primed = false; // 小不足でも溜め直す(入力側と同じ)
-            interp[0].reset(); interp[1].reset();
+            // 大きい不足だけ溜め直す(v0.64.13、入力側と同じ)。
+            if (shortfall > juce::jmax (64, outInSrc / 8))
+            {
+                primed = false;
+                interp[0].reset(); interp[1].reset();
+            }
         }
         else
             fade = 1.0f;
@@ -3712,10 +3739,12 @@ public:
         // APOはエンジン周期(目安10ms=480フレーム)の塊で書く。
         // 実測した塊の大きさで後から追随させる(溜まり目標の計算用)。
         feed.blockSize.store (480);
-        // 溜まり下限768(16ms, v0.64.11): APOの塊(目安480)+受信
-        // ワーカー起床の揺れで谷が0を割ると周期的に枯渇して
-        // パチパチする。平均16msまで溜めて谷に余裕を持たせる。
-        feed.minTargetFrames.store (768);
+        // 溜まり下限1152(24ms, v0.64.13で768から引き上げ): APOの塊
+        // (目安480)+受信ワーカー起床の揺れで谷が割れると偶発パチパチ
+        // する。768では消費後の余裕が約5msしかなく、5〜8ms級の
+        // ストールで枯渇した(監査シミュレーション)。平均24msまで
+        // 溜めて余裕を約9msへ増やす(遅延+約3msとの交換)。
+        feed.minTargetFrames.store (1152);
         feed.running.store (true);
         quit.store (false);
         status.store (statusWaiting);
@@ -4073,6 +4102,10 @@ struct ChannelStrip
     juce::Label deviceLabel;
     juce::ComboBox typeBox;   // audio type（WASAPI/ASIO等）。デバイス一覧と分ける(v0.27)
     juce::Label typeLabel;
+    // 別デバイスのバッファ/SR(v0.64.13 たみ指定): デバイスごとに保持し、
+    // 128固定だった別ASIO入力(MOTU M4等)を変更できるようにする。
+    juce::ComboBox bufferBox, sampleRateBox;
+    juce::Label bufferLabel, sampleRateLabel;
     IconButton gearButton { IconButton::Kind::gear }; // 設定の歯車(v0.58)
     juce::String desiredType, desiredName; // 選択意図（保存復元・再列挙で使う。desiredName空=メインと同じ）
     IconButton deviceRefreshButton { IconButton::Kind::refresh };
@@ -4819,6 +4852,29 @@ public:
                       (float) outputBuses[(size_t) b].gainSlider.getValue()); };
                 bus.statusLabel.setFont (ui::fontSmall());
                 bus.statusLabel.setJustificationType (juce::Justification::centredLeft);
+                bus.bufferSrLabel.setText (juce::String::fromUTF8 ("バッファ / SR"),
+                                           juce::dontSendNotification);
+                bus.bufferSrLabel.setFont (ui::fontSmall());
+                bus.bufferBox.setComponentID ("device");
+                bus.sampleRateBox.setComponentID ("device");
+                bus.bufferBox.setTooltip (juce::String::fromUTF8 (
+                    "このデバイスのバッファ。大きいほど安定、小さいほど低遅延。"
+                    "変更すると開き直すため一瞬途切れます。"));
+                bus.sampleRateBox.setTooltip (juce::String::fromUTF8 (
+                    "このデバイスのサンプリングレート。自動はメインと同じ。"
+                    "変更すると開き直すため一瞬途切れます。"));
+                bus.bufferBox.onChange = [this, b]
+                {
+                    auto& bb = outputBuses[(size_t) b];
+                    onDeviceBufferChanged (bb.desiredType, bb.desiredName,
+                                           bb.bufferBox.getSelectedId());
+                };
+                bus.sampleRateBox.onChange = [this, b]
+                {
+                    auto& bb = outputBuses[(size_t) b];
+                    onDeviceSampleRateChanged (bb.desiredType, bb.desiredName,
+                                               bb.sampleRateBox.getSelectedId());
+                };
             }
             outputBuses[0].mode.store (1); // 耳=メイン
             busStatusText[0] = juce::String::fromUTF8 ("メイン出力へ");
@@ -5280,6 +5336,7 @@ public:
                     cc.desiredName = renderApoChoiceName();
                 populateInputDevices (false);
                 applyInputSelection (c);
+                refreshChannelDeviceOptionBoxes (c);
                 selectChannel (c);
             };
             addAndMakeVisible (ch.typeBox);
@@ -5295,10 +5352,40 @@ public:
                     cc.desiredName = inputChoices[(size_t) (id - 2)].name;
                 }
                 applyInputSelection (c);
+                refreshChannelDeviceOptionBoxes (c);
                 refreshMainPairRouting();
                 selectChannel (c);
             };
             addAndMakeVisible (ch.deviceBox);
+            ch.bufferLabel.setText (juce::String::fromUTF8 ("バッファ"),
+                                    juce::dontSendNotification);
+            ch.sampleRateLabel.setText (
+                juce::String::fromUTF8 ("サンプリングレート"),
+                juce::dontSendNotification);
+            ch.bufferBox.setComponentID ("device");
+            ch.sampleRateBox.setComponentID ("device");
+            ch.bufferBox.setTooltip (juce::String::fromUTF8 (
+                "このデバイスのバッファ。大きいほど安定、小さいほど低遅延。"
+                "バチバチする時は1段大きく。変更すると開き直すため一瞬途切れます。"));
+            ch.sampleRateBox.setTooltip (juce::String::fromUTF8 (
+                "このデバイスのサンプリングレート。自動はメインと同じ。"
+                "変更すると開き直すため一瞬途切れます。"));
+            ch.bufferBox.onChange = [this, c]
+            {
+                auto& cc = channels[(size_t) c];
+                onDeviceBufferChanged (cc.desiredType, cc.desiredName,
+                                       cc.bufferBox.getSelectedId());
+            };
+            ch.sampleRateBox.onChange = [this, c]
+            {
+                auto& cc = channels[(size_t) c];
+                onDeviceSampleRateChanged (cc.desiredType, cc.desiredName,
+                                           cc.sampleRateBox.getSelectedId());
+            };
+            addAndMakeVisible (ch.bufferLabel);
+            addAndMakeVisible (ch.bufferBox);
+            addAndMakeVisible (ch.sampleRateLabel);
+            addAndMakeVisible (ch.sampleRateBox);
             ch.deviceRefreshButton.setTooltip (juce::String::fromUTF8 ("デバイス一覧を更新"));
             ch.deviceRefreshButton.onClick = [this]
             { populateInputDevices (true); populateInitialDeviceBoxes(); };
@@ -5693,6 +5780,189 @@ public:
                 return false;
         return true;
     }
+    // ===== デバイスごとのバッファ/SR(v0.64.13 たみ指定) =====
+    // 別ASIO入力は128固定・SRはメイン固定だったため、MOTU M4等を
+    // デバイスごとに変更できるようにする。メイン機器自体は設定
+    // 「デバイス」下段のselectorで変更する(ここでは触らない)。
+    struct DeviceAudioSettings { double sampleRate = 0.0; int bufferSize = 0; };
+    static juce::String deviceSettingsKey (const juce::String& type,
+                                           const juce::String& name)
+    { return type + "\n" + name; }
+    DeviceAudioSettings getDeviceAudioSettings (const juce::String& type,
+                                                const juce::String& name) const
+    {
+        auto it = deviceAudioSettings.find (deviceSettingsKey (type, name));
+        return it != deviceAudioSettings.end() ? it->second
+                                              : DeviceAudioSettings {};
+    }
+    bool isSeparateDeviceChoice (const juce::String& type,
+                                 const juce::String& name) const
+    {
+        if (name.isEmpty()) return false;
+        if (type == appAudioTypeName() || type == fileAudioTypeName()
+            || type == renderApoTypeName()) return false;
+        if (auto* main = deviceManager.getCurrentAudioDevice();
+            main != nullptr && main->getTypeName() == type
+            && main->getName() == name) return false; // メインはselectorで
+        return true;
+    }
+    // バッファ/SRドロップダウンの中身を実デバイスの候補で作り直す。
+    // 開いているデバイスがあればそれを使い、無ければ一時的に作って
+    // 候補だけ聞く(開かない)。指定値が候補に無くても項目として残し、
+    // 勝手に自動へ戻さない(開く時に使えなければ自動へ寄せて表示)。
+    void refreshDeviceOptionBoxes (juce::ComboBox& bufferBox,
+                                   juce::ComboBox& sampleRateBox,
+                                   const juce::String& type,
+                                   const juce::String& name, bool isInput,
+                                   juce::AudioIODevice* openDev)
+    {
+        bufferBox.clear (juce::dontSendNotification);
+        sampleRateBox.clear (juce::dontSendNotification);
+        const auto setting = getDeviceAudioSettings (type, name);
+        if (! isSeparateDeviceChoice (type, name))
+        {
+            const bool isMain = name.isNotEmpty()
+                && type != appAudioTypeName() && type != fileAudioTypeName()
+                && type != renderApoTypeName();
+            bufferBox.addItem (juce::String::fromUTF8 (
+                isMain ? "メイン設定で変更" : "自動"), 1);
+            sampleRateBox.addItem (juce::String::fromUTF8 (
+                isMain ? "メイン設定で変更" : "自動"), 1);
+            bufferBox.setSelectedId (1, juce::dontSendNotification);
+            sampleRateBox.setSelectedId (1, juce::dontSendNotification);
+            bufferBox.setEnabled (false);
+            sampleRateBox.setEnabled (false);
+            return;
+        }
+        juce::Array<double> rates;
+        juce::Array<int> buffers;
+        if (openDev != nullptr && openDev->getTypeName() == type
+            && openDev->getName() == name)
+        {
+            rates = openDev->getAvailableSampleRates();
+            buffers = openDev->getAvailableBufferSizes();
+        }
+        else
+        {
+            for (auto* typeObj : deviceManager.getAvailableDeviceTypes())
+                if (typeObj->getTypeName() == type)
+                {
+                    typeObj->scanForDevices();
+                    std::unique_ptr<juce::AudioIODevice> dev (
+                        isInput ? typeObj->createDevice ("", name)
+                                : typeObj->createDevice (name, ""));
+                    if (dev != nullptr)
+                    {
+                        rates = dev->getAvailableSampleRates();
+                        buffers = dev->getAvailableBufferSizes();
+                    }
+                }
+        }
+        bufferBox.addItem (juce::String::fromUTF8 ("自動（128以上の最小）"), 1);
+        buffers.sort();
+        for (int b : buffers)
+            if (b > 1 && bufferBox.indexOfItemId (b) < 0)
+                bufferBox.addItem (juce::String (b), b);
+        if (setting.bufferSize > 1
+            && bufferBox.indexOfItemId (setting.bufferSize) < 0)
+            bufferBox.addItem (juce::String (setting.bufferSize)
+                               + juce::String::fromUTF8 ("（指定）"),
+                               setting.bufferSize);
+        bufferBox.setSelectedId (setting.bufferSize > 1
+                                     ? setting.bufferSize : 1,
+                                 juce::dontSendNotification);
+        sampleRateBox.addItem (juce::String::fromUTF8 ("自動（メインと同じ）"), 1);
+        rates.sort();
+        for (double r : rates)
+        {
+            const int id = (int) std::llround (r);
+            if (id > 1 && sampleRateBox.indexOfItemId (id) < 0)
+                sampleRateBox.addItem (juce::String (id) + " Hz", id);
+        }
+        const int wantSr = (int) std::llround (setting.sampleRate);
+        if (wantSr > 1 && sampleRateBox.indexOfItemId (wantSr) < 0)
+            sampleRateBox.addItem (juce::String (wantSr)
+                                   + juce::String::fromUTF8 (" Hz（指定）"),
+                                   wantSr);
+        sampleRateBox.setSelectedId (wantSr > 1 ? wantSr : 1,
+                                     juce::dontSendNotification);
+        bufferBox.setEnabled (true);
+        sampleRateBox.setEnabled (true);
+    }
+    void refreshChannelDeviceOptionBoxes (int c)
+    {
+        auto& ch = channels[(size_t) c];
+        juce::AudioIODevice* openDev = nullptr;
+        const int feed = feedForChannel[c].load();
+        if (feed >= 0 && feed < maxChannels)
+            openDev = externalDevices[(size_t) feed].get();
+        refreshDeviceOptionBoxes (ch.bufferBox, ch.sampleRateBox,
+                                  ch.desiredType, ch.desiredName,
+                                  true, openDev);
+    }
+    void refreshBusDeviceOptionBoxes (int b)
+    {
+        auto& bus = outputBuses[(size_t) b];
+        juce::AudioIODevice* openDev = bus.device.get();
+        if (openDev == nullptr)
+        {
+            const int feed = feedForBus[b].load();
+            if (feed >= 0 && feed < 3)
+                openDev = outputBuses[(size_t) feed].device.get();
+        }
+        refreshDeviceOptionBoxes (bus.bufferBox, bus.sampleRateBox,
+                                  bus.mode.load() == 2 ? bus.desiredType
+                                                       : juce::String(),
+                                  bus.mode.load() == 2 ? bus.desiredName
+                                                       : juce::String(),
+                                  false, openDev);
+    }
+    // バッファ/SR変更を同じデバイスを使う入力ch・出力バスへ反映する。
+    // 開き直しになるため一瞬途切れる(ドライバ設定変更と同じ)。
+    void reopenDeviceUsers (const juce::String& type,
+                            const juce::String& name)
+    {
+        for (int c = 0; c < channelCount(); ++c)
+            if (channels[(size_t) c].desiredType == type
+                && channels[(size_t) c].desiredName == name
+                && externalDevices[(size_t) c] != nullptr)
+            {
+                closeExternalInput (c); // 共用chはapply側の救済で戻る
+                applyInputSelection (c);
+                break; // 所有者は1つだけ。他chは共用で追随する
+            }
+        for (int b = 0; b < 3; ++b)
+            if (outputBuses[(size_t) b].mode.load() == 2
+                && outputBuses[(size_t) b].desiredType == type
+                && outputBuses[(size_t) b].desiredName == name
+                && outputBuses[(size_t) b].device != nullptr)
+                closeOutputBus (b); // 所有バスを閉じてから開き直す
+        for (int b = 0; b < 3; ++b)
+            if (outputBuses[(size_t) b].mode.load() == 2
+                && outputBuses[(size_t) b].desiredType == type
+                && outputBuses[(size_t) b].desiredName == name)
+                applyOutputBus (b); // 共用バスも順に開き直す
+        for (int c = 0; c < channelCount(); ++c)
+            refreshChannelDeviceOptionBoxes (c);
+        for (int b = 0; b < 3; ++b)
+            refreshBusDeviceOptionBoxes (b);
+    }
+    void onDeviceBufferChanged (const juce::String& type,
+                                const juce::String& name, int selectedId)
+    {
+        if (! isSeparateDeviceChoice (type, name)) return;
+        auto& setting = deviceAudioSettings[deviceSettingsKey (type, name)];
+        setting.bufferSize = selectedId > 1 ? selectedId : 0;
+        reopenDeviceUsers (type, name);
+    }
+    void onDeviceSampleRateChanged (const juce::String& type,
+                                    const juce::String& name, int selectedId)
+    {
+        if (! isSeparateDeviceChoice (type, name)) return;
+        auto& setting = deviceAudioSettings[deviceSettingsKey (type, name)];
+        setting.sampleRate = selectedId > 1 ? (double) selectedId : 0.0;
+        reopenDeviceUsers (type, name);
+    }
     void populateInputDevices (bool applySelections)
     {
         // audio typeとデバイスを分けて列挙する(v0.27)。typeを混ぜると
@@ -6021,18 +6291,26 @@ public:
             return;
         }
         const double mainSR = currentSampleRate > 0 ? currentSampleRate : 48000.0;
+        // デバイスごとの指定(v0.64.13)。指定が候補にあればそれを、
+        // 無ければ自動(SRはメインと同じ、バッファは128以上の最小)。
+        const auto devSetting = getDeviceAudioSettings (choice.type, choice.name);
         double sr = 0.0;
-        for (double r : dev->getAvailableSampleRates())
-            if (std::abs (r - mainSR) < 1.0) sr = r;
+        if (devSetting.sampleRate > 0.0)
+            for (double r : dev->getAvailableSampleRates())
+                if (std::abs (r - devSetting.sampleRate) < 1.0) sr = r;
+        if (sr <= 0.0)
+            for (double r : dev->getAvailableSampleRates())
+                if (std::abs (r - mainSR) < 1.0) sr = r;
         if (sr <= 0.0)
             for (double r : dev->getAvailableSampleRates())
                 if (std::abs (r - 48000.0) < 1.0) sr = r;
         if (sr <= 0.0 && ! dev->getAvailableSampleRates().isEmpty())
             sr = dev->getAvailableSampleRates().getFirst();
-        // 別デバイス入力のバッファは小さい方を選ぶ(v0.31)。メインと同じ
-        // 大きさに合わせると入力側の遅延まで大きくなってしまう。
-        // ただし小さすぎるとバチバチするので128未満は避ける。
         int buf = dev->getDefaultBufferSize();
+        if (devSetting.bufferSize > 0
+            && dev->getAvailableBufferSizes().contains (devSetting.bufferSize))
+            buf = devSetting.bufferSize;
+        else
         {
             int best = 0;
             for (int b : dev->getAvailableBufferSizes())
@@ -6095,7 +6373,8 @@ public:
         externalDevices[(size_t) c] = std::move (dev);
         feedForChannel[c].store (c);
         openedIdentity[c] = choiceIdentity (choice);
-        inputStatus[c] = choice.name + " " + juce::String (sr, 0) + "Hz buffer "
+        inputStatus[c] = choice.name + " "
+                       + juce::String (externalDevices[(size_t) c]->getCurrentSampleRate(), 0) + "Hz buffer "
                        + juce::String (externalDevices[(size_t) c]->getCurrentBufferSizeSamples());
     }
     void changeListenerCallback (juce::ChangeBroadcaster*) override
@@ -6276,6 +6555,7 @@ public:
             if (other != b && outputBuses[(size_t) other].mode.load() == 2
                 && feedForBus[other].load() < 0)
                 applyOutputBus (other); // 共用先が閉じたら自分の分を開き直す
+        refreshBusDeviceOptionBoxes (b); // バッファ/SR候補(v0.64.13)
         refreshMainPairRouting();
     }
 
@@ -7077,15 +7357,25 @@ public:
             return;
         }
         const double mainSR = currentSampleRate > 0 ? currentSampleRate : 48000.0;
+        const auto devSetting = getDeviceAudioSettings (bus.desiredType,
+                                                        bus.desiredName);
         double sr = 0.0;
-        for (double r : dev->getAvailableSampleRates())
-            if (std::abs (r - mainSR) < 1.0) sr = r;
+        if (devSetting.sampleRate > 0.0)
+            for (double r : dev->getAvailableSampleRates())
+                if (std::abs (r - devSetting.sampleRate) < 1.0) sr = r;
+        if (sr <= 0.0)
+            for (double r : dev->getAvailableSampleRates())
+                if (std::abs (r - mainSR) < 1.0) sr = r;
         if (sr <= 0.0)
             for (double r : dev->getAvailableSampleRates())
                 if (std::abs (r - 48000.0) < 1.0) sr = r;
         if (sr <= 0.0 && ! dev->getAvailableSampleRates().isEmpty())
             sr = dev->getAvailableSampleRates().getFirst();
         int buf = dev->getDefaultBufferSize();
+        if (devSetting.bufferSize > 0
+            && dev->getAvailableBufferSizes().contains (devSetting.bufferSize))
+            buf = devSetting.bufferSize;
+        else
         {
             int best = 0;
             for (int bs : dev->getAvailableBufferSizes())
@@ -7147,7 +7437,8 @@ public:
         dev->start (&bus.feed);
         bus.device = std::move (dev);
         feedForBus[b].store (b);
-        setStatus (bus.desiredName + " " + juce::String (sr, 0) + "Hz buffer "
+        setStatus (bus.desiredName + " "
+                   + juce::String (bus.device->getCurrentSampleRate(), 0) + "Hz buffer "
                    + juce::String (bus.device->getCurrentBufferSizeSamples())
                    + juce::String::fromUTF8 ("（溜まり分だけ遅延が増えます）"));
     }
@@ -7693,6 +7984,7 @@ public:
     void openChannelSettings (int c)
     {
         selectChannel (c);
+        refreshChannelDeviceOptionBoxes (c); // バッファ/SR候補を取り直す(v0.64.13)
         auto& win = settingsWindows[(size_t) c];
         if (win != nullptr)
         {
@@ -7736,6 +8028,8 @@ public:
                         ch.deviceBox.setBounds (r.reduced (0, 4));
                         area.removeFromTop (6);
                         row (ch.inputLabel, ch.inputBox); // 入力選択も設定の中(v0.41)
+                        row (ch.bufferLabel, ch.bufferBox); // デバイスごと(v0.64.13)
+                        row (ch.sampleRateLabel, ch.sampleRateBox);
                         row (ch.inGainLabel, ch.inGainSlider);
                     }
                     else if (mode == 1) // 耳・送り
@@ -7766,6 +8060,8 @@ public:
                 for (auto* comp : std::initializer_list<juce::Component*> {
                         &ch.typeLabel, &ch.typeBox, &ch.deviceLabel, &ch.deviceBox,
                         &ch.deviceRefreshButton, &ch.inputLabel, &ch.inputBox,
+                        &ch.bufferLabel, &ch.bufferBox,
+                        &ch.sampleRateLabel, &ch.sampleRateBox,
                         &ch.inGainLabel, &ch.inGainSlider })
                     inputPage->addAndMakeVisible (comp);
                 for (auto* comp : std::initializer_list<juce::Component*> {
@@ -7793,6 +8089,9 @@ public:
                     "・ゲーム音EQを耳へ返す時はAPO吸収を導入しないと元音と二重に聞こえる"
                     "（アプリ音声でも元音は消せない）。配信だけEQなら二重にならない\n"
                     "・音声ファイルを選ぶと曲をこのchへ流せる\n"
+                    "・バッファ／サンプリングレートはデバイスごとに変更できる"
+                    "（別ASIO入力など。バチバチしたらバッファを1段大きく。"
+                    "変更時は開き直すため一瞬途切れる）\n"
                     "・入力ゲイン=FX前の増幅、PAN=左右\n\n"
                     "【耳・送り】\n"
                     "・トークバック=耳への返し（0で無音）\n"
@@ -8365,6 +8664,8 @@ public:
         refreshApoInstallUi();   // APO導入状態を取り直す(v0.62)
         refreshRenderApoInstallUi(); // 再生APO導入状態も取り直す(v0.64.10)
         refreshObsInstallUi();   // OBS導入状態も取り直す(v0.63)
+        for (int b = 0; b < 3; ++b)
+            refreshBusDeviceOptionBoxes (b); // バッファ/SR候補(v0.64.13)
         if (mainSettingsWindow != nullptr)
         {
             mainSettingsWindow->setVisible (true);
@@ -8455,6 +8756,16 @@ public:
                             bus.box.setBounds (r.reduced (0, 4));
                             bus.statusLabel.setBounds (area.removeFromTop (30)
                                                            .withTrimmedLeft (220));
+                            {   // デバイスごとバッファ/SR(v0.64.13)
+                                auto br = area.removeFromTop (48)
+                                              .withTrimmedLeft (220);
+                                bus.bufferSrLabel.setBounds (
+                                    br.removeFromLeft (150));
+                                bus.bufferBox.setBounds (
+                                    br.removeFromLeft (220).reduced (0, 4));
+                                br.removeFromLeft (10);
+                                bus.sampleRateBox.setBounds (br.reduced (0, 4));
+                            }
                             area.removeFromTop (10);
                         }
                         {   // 配信バス→OBS直結(v0.63)
@@ -8575,6 +8886,9 @@ public:
                     busPage->addAndMakeVisible (bus.box);
                     busPage->addAndMakeVisible (bus.gainSlider);
                     busPage->addAndMakeVisible (bus.statusLabel);
+                    busPage->addAndMakeVisible (bus.bufferSrLabel);
+                    busPage->addAndMakeVisible (bus.bufferBox);
+                    busPage->addAndMakeVisible (bus.sampleRateBox);
                 }
                 busPage->addAndMakeVisible (owner.obsStreamToggle); // v0.63
                 busPage->addAndMakeVisible (owner.obsStatusLabel);
@@ -8656,7 +8970,7 @@ public:
                 // 高さは中身分を確保してViewportでスクロールさせる。
                 if (busPagePtr != nullptr)
                     busPagePtr->setSize (juce::jmax (0, busViewport.getWidth() - 16),
-                                         juce::jmax (1240, busViewport.getHeight()));
+                                         juce::jmax (1400, busViewport.getHeight()));
             }
         };
         struct Window : public juce::DocumentWindow
@@ -12087,6 +12401,18 @@ private:
             bel->setAttribute ("name", outputBuses[(size_t) b].desiredName);
             bel->setAttribute ("gain", (double) outputBuses[(size_t) b].gain.load());
         }
+        for (auto& [key, setting] : deviceAudioSettings) // v0.64.13
+        {
+            if (setting.sampleRate <= 0.0 && setting.bufferSize <= 0)
+                continue; // 自動だけのデバイスは保存しない
+            const auto sep = key.indexOfChar ('\n');
+            if (sep < 0) continue;
+            auto* del = root->createNewChildElement ("deviceAudioSettings");
+            del->setAttribute ("type", key.substring (0, sep));
+            del->setAttribute ("name", key.substring (sep + 1));
+            del->setAttribute ("sampleRate", setting.sampleRate);
+            del->setAttribute ("bufferSize", setting.bufferSize);
+        }
         {   // 音声ファイル再生(v0.39): 曲一覧と再生設定。再生位置は保存しない
             auto* pel = root->createNewChildElement ("filePlayer");
             pel->setAttribute ("index", playlistIndex);
@@ -12480,6 +12806,22 @@ private:
             bus.gain.store (juce::jlimit (0.0f, 1.5f,
                 (float) bel->getDoubleAttribute ("gain", 1.0)));
             bus.gainSlider.setValue (bus.gain.load(), juce::dontSendNotification);
+        }
+        deviceAudioSettings.clear(); // デバイスごとバッファ/SR(v0.64.13)
+        for (auto* del : root.getChildIterator())
+        {
+            if (! del->hasTagName ("deviceAudioSettings")) continue;
+            const auto type = del->getStringAttribute ("type");
+            const auto name = del->getStringAttribute ("name");
+            if (type.isEmpty() || name.isEmpty()) continue;
+            DeviceAudioSettings setting;
+            setting.sampleRate = del->getDoubleAttribute ("sampleRate", 0.0);
+            if (! std::isfinite (setting.sampleRate)
+                || setting.sampleRate < 0.0)
+                setting.sampleRate = 0.0;
+            setting.bufferSize = juce::jlimit (
+                0, 65536, del->getIntAttribute ("bufferSize", 0));
+            deviceAudioSettings[deviceSettingsKey (type, name)] = setting;
         }
         feedTargetFactor.store (juce::jlimit (0.5f, 2.0f,
             (float) root.getDoubleAttribute ("feedTargetFactor", 1.0)));
@@ -19760,6 +20102,10 @@ private:
         juce::ComboBox box;
         juce::Slider gainSlider;
         juce::Label statusLabel;
+        // 別デバイスのバッファ/SR(v0.64.13)。入力chと同じデバイス
+        // 設定を共有する(デバイスごと保持)。
+        juce::ComboBox bufferBox, sampleRateBox;
+        juce::Label bufferSrLabel;
         std::atomic<float> gain { 1.0f };
         std::atomic<int> mode { 0 }; // 0=未割当 1=メインと同じ 2=別デバイス
         std::atomic<bool> onMain { false }; // mode=2だがメインと同一でメインへ寄せ中(v0.34.1)
@@ -19830,6 +20176,10 @@ private:
     int lastTapForChannel[maxChannels] = { 1,1,1,1,1,1,1,1 }; // 音声スレッド専用
     std::array<InputFeed, maxChannels> feeds;
     std::array<std::unique_ptr<juce::AudioIODevice>, maxChannels> externalDevices;
+    // デバイスごとのバッファ/SR指定(v0.64.13 たみ指定)。
+    // key=type+"\n"+name。0=自動(バッファは128以上の最小、
+    // SRはメインと同じ)。入力ch・出力バスで同じデバイスなら共有。
+    std::map<juce::String, DeviceAudioSettings> deviceAudioSettings;
     std::array<AppAudioCapture, maxChannels> appCaptures; // アプリ音声(v0.30)
     RenderApoCapture renderCapture; // 再生APO吸収(v0.64.10)。吸収は1つだけ
     int renderOwnerChannel = -1;    // フィードを持つch(UIスレッド専用)
