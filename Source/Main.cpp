@@ -22,7 +22,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.13";
+static constexpr const char* kAppVersion = "0.64.15";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -4656,8 +4656,8 @@ public:
         quickCloseButton.onClick = [this]
         { quickVisible = false; resized(); repaint(); };
         addAndMakeVisible (quickCloseButton);
-        bufferAdviceLabel.setJustificationType (juce::Justification::centredLeft);
-        latencyDetailLabel.setJustificationType (juce::Justification::centredLeft);
+        bufferAdviceLabel.setJustificationType (juce::Justification::topLeft);
+        latencyDetailLabel.setJustificationType (juce::Justification::topLeft);
         latencyDetailLabel.setFont (ui::fontBody());
         minBufferButton.onClick = [this] { applyMinimumBuffer(); };
         // ミックスを耳で聞く(v0.31): 既定OFF。OFFでは耳への返しは
@@ -4847,6 +4847,7 @@ public:
                 bus.gainSlider.setRange (0.0, 1.5, 0.01);
                 bus.gainSlider.setValue (1.0, juce::dontSendNotification);
                 bus.gainSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 56, 28);
+                bus.gainSlider.setScrollWheelEnabled (false); // 設定窓スクロール優先(v0.64.14)
                 bus.gainSlider.onValueChange = [this, b]
                 { outputBuses[(size_t) b].gain.store (
                       (float) outputBuses[(size_t) b].gainSlider.getValue()); };
@@ -4858,10 +4859,16 @@ public:
                 bus.bufferBox.setComponentID ("device");
                 bus.sampleRateBox.setComponentID ("device");
                 bus.bufferBox.setTooltip (juce::String::fromUTF8 (
-                    "このデバイスのバッファ。大きいほど安定、小さいほど低遅延。"
-                    "変更すると開き直すため一瞬途切れます。"));
+                    "このデバイスのバッファ。自動はメインと同じが基本です"
+                    "（SRもメインと揃えるのが基本。ずれるとジリジリ／バチバチの原因）。"
+                    "大きいほど安定、小さいほど低遅延。"
+                    "複数機器は全機器でSR・バッファを統一し、ノイズが出たら"
+                    "統一したまま全機器を1段ずつ上げて確認。"
+                    "ここで変えられない値はWindows側のメーカーASIOドライバ設定アプリで変更し、"
+                    "開き直し／再起動して反映を確認。"
+                    "この欄の変更でも開き直すため一瞬途切れます。"));
                 bus.sampleRateBox.setTooltip (juce::String::fromUTF8 (
-                    "このデバイスのサンプリングレート。自動はメインと同じ。"
+                    "このデバイスのサンプリングレート（SR）。複数機器は全機器でSR・バッファを統一するのが基本（VC／APO吸収を使うなら48000Hzで統一）。自動はメインと同じが基本だが、候補に無い場合は近い値になるため、状態表示の実値同士が揃っているか確認。ここで変えられない値はWindows側のメーカーASIOドライバ設定アプリ、またはWindowsのサウンド設定で変更し、開き直し／再起動して反映を確認。"
                     "変更すると開き直すため一瞬途切れます。"));
                 bus.bufferBox.onChange = [this, b]
                 {
@@ -4951,6 +4958,7 @@ public:
         feedTargetSlider.setRange (0.5, 2.0, 0.1);
         feedTargetSlider.setValue (1.0, juce::dontSendNotification);
         feedTargetSlider.setTextValueSuffix (juce::String::fromUTF8 (" ブロック"));
+        feedTargetSlider.setScrollWheelEnabled (false); // 設定窓スクロール優先(v0.64.14)
         feedTargetSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 92, 28);
         feedTargetSlider.setTooltip (juce::String::fromUTF8 (
             "別デバイス/アプリ音声の溜まり量。1.0（既定）は入力の塊が"
@@ -4968,7 +4976,7 @@ public:
         gainSlider.setValue (0.5);
         gainSlider.setTextValueSuffix (" gain");
         addAndMakeVisible (gainSlider);
-        infoLabel.setJustificationType (juce::Justification::centredLeft);
+        infoLabel.setJustificationType (juce::Justification::topLeft);
         infoLabel.setFont (ui::fontSmall()); // 8ch分の入力表示が収まる段(v0.38)
         // v0.59: 一番上の詳細情報は格納し、設定「遅延」タブへ移す。
         // 表には出さない(メニューバー右端に全体/ズレだけ)。
@@ -5365,10 +5373,16 @@ public:
             ch.bufferBox.setComponentID ("device");
             ch.sampleRateBox.setComponentID ("device");
             ch.bufferBox.setTooltip (juce::String::fromUTF8 (
-                "このデバイスのバッファ。大きいほど安定、小さいほど低遅延。"
-                "バチバチする時は1段大きく。変更すると開き直すため一瞬途切れます。"));
+                "このデバイスのバッファ。自動はメインと同じが基本です"
+                "（SRもメインと揃えるのが基本。ずれるとジリジリ／バチバチの原因）。"
+                "大きいほど安定、小さいほど低遅延。"
+                "複数機器は全機器でSR・バッファを統一し、ノイズが出たら"
+                "統一したまま全機器を1段ずつ上げて確認（片方だけ上げるとずれて再発）。"
+                "ここで変えられない値はWindows側のメーカーASIOドライバ設定アプリで変更し、"
+                "開き直し／再起動して反映を確認。"
+                "変更すると開き直すため一瞬途切れます。"));
             ch.sampleRateBox.setTooltip (juce::String::fromUTF8 (
-                "このデバイスのサンプリングレート。自動はメインと同じ。"
+                "このデバイスのサンプリングレート（SR）。複数機器は全機器でSR・バッファを統一するのが基本（VC／APO吸収を使うなら48000Hzで統一）。自動はメインと同じが基本だが、候補に無い場合は近い値になるため、状態表示の実値同士が揃っているか確認。ここで変えられない値はWindows側のメーカーASIOドライバ設定アプリ、またはWindowsのサウンド設定で変更し、開き直し／再起動して反映を確認。"
                 "変更すると開き直すため一瞬途切れます。"));
             ch.bufferBox.onChange = [this, c]
             {
@@ -5795,6 +5809,40 @@ public:
         return it != deviceAudioSettings.end() ? it->second
                                               : DeviceAudioSettings {};
     }
+    // 別デバイスのバッファ選択(v0.64.14): 手動指定が候補にあれば
+    // そのまま。自動(指定なし/候補に無い)はメインと同じを基本にする。
+    // メイン512・別デバイス128のようなずれはジリジリの原因になる
+    // (2026-12-22実機で確認)。候補にメインと同じ値が無ければ
+    // メイン以上の最小、それも無ければ最大候補。メイン未確定
+    // (currentBlockSize<=0)または128未満の時だけ、従来通り
+    // 128以上で一番小さい候補へ戻す。入力ch・出力バス共通。
+    int chooseSeparateDeviceBufferSize (const juce::Array<int>& available,
+                                        int manualSize,
+                                        int defaultSize) const
+    {
+        if (manualSize > 0 && available.contains (manualSize))
+            return manualSize;
+        if (currentBlockSize >= 128)
+        {
+            if (available.contains (currentBlockSize))
+                return currentBlockSize;
+            int bestAbove = 0, largest = 0;
+            for (int b : available)
+            {
+                if (b <= 0) continue;
+                if (b >= currentBlockSize
+                    && (bestAbove == 0 || b < bestAbove)) bestAbove = b;
+                if (b > largest) largest = b;
+            }
+            if (bestAbove > 0) return bestAbove;
+            if (largest > 0) return largest;
+            return defaultSize;
+        }
+        int best = 0;
+        for (int b : available)
+            if (b >= 128 && (best == 0 || b < best)) best = b;
+        return best > 0 ? best : defaultSize;
+    }
     bool isSeparateDeviceChoice (const juce::String& type,
                                  const juce::String& name) const
     {
@@ -5858,7 +5906,7 @@ public:
                     }
                 }
         }
-        bufferBox.addItem (juce::String::fromUTF8 ("自動（128以上の最小）"), 1);
+        bufferBox.addItem (juce::String::fromUTF8 ("自動（メインと同じ）"), 1);
         buffers.sort();
         for (int b : buffers)
             if (b > 1 && bufferBox.indexOfItemId (b) < 0)
@@ -6291,8 +6339,9 @@ public:
             return;
         }
         const double mainSR = currentSampleRate > 0 ? currentSampleRate : 48000.0;
-        // デバイスごとの指定(v0.64.13)。指定が候補にあればそれを、
-        // 無ければ自動(SRはメインと同じ、バッファは128以上の最小)。
+        // デバイスごとの指定(v0.64.13、自動はv0.64.14でメイン合わせ)。
+        // 指定が候補にあればそれを、無ければ自動(SRもバッファも
+        // メインと同じが基本。ずれるとジリジリの原因になる)。
         const auto devSetting = getDeviceAudioSettings (choice.type, choice.name);
         double sr = 0.0;
         if (devSetting.sampleRate > 0.0)
@@ -6306,17 +6355,9 @@ public:
                 if (std::abs (r - 48000.0) < 1.0) sr = r;
         if (sr <= 0.0 && ! dev->getAvailableSampleRates().isEmpty())
             sr = dev->getAvailableSampleRates().getFirst();
-        int buf = dev->getDefaultBufferSize();
-        if (devSetting.bufferSize > 0
-            && dev->getAvailableBufferSizes().contains (devSetting.bufferSize))
-            buf = devSetting.bufferSize;
-        else
-        {
-            int best = 0;
-            for (int b : dev->getAvailableBufferSizes())
-                if (b >= 128 && (best == 0 || b < best)) best = b;
-            if (best > 0) buf = best;
-        }
+        const int buf = chooseSeparateDeviceBufferSize (
+            dev->getAvailableBufferSizes(), devSetting.bufferSize,
+            dev->getDefaultBufferSize());
         juce::BigInteger inChans;
         if (c == 0)
         {   // 入力側Active channels(v0.64.4): 選んだL/Rだけ開く
@@ -7371,17 +7412,9 @@ public:
                 if (std::abs (r - 48000.0) < 1.0) sr = r;
         if (sr <= 0.0 && ! dev->getAvailableSampleRates().isEmpty())
             sr = dev->getAvailableSampleRates().getFirst();
-        int buf = dev->getDefaultBufferSize();
-        if (devSetting.bufferSize > 0
-            && dev->getAvailableBufferSizes().contains (devSetting.bufferSize))
-            buf = devSetting.bufferSize;
-        else
-        {
-            int best = 0;
-            for (int bs : dev->getAvailableBufferSizes())
-                if (bs >= 128 && (best == 0 || bs < best)) best = bs;
-            if (best > 0) buf = best;
-        }
+        const int buf = chooseSeparateDeviceBufferSize (
+            dev->getAvailableBufferSizes(), devSetting.bufferSize,
+            dev->getDefaultBufferSize());
         juce::BigInteger outChans;
         if (b == 0)
         {
@@ -7931,7 +7964,11 @@ public:
                     "曲の追加はPC側、再生操作はスマホPADからも可。\n\n"
                     "触らないチャンネルはストリップを右クリックで最小化/非表示にできます\n"
                     "（音はそのまま。戻すのは右クリックかメニュー「表示」→「チャンネル表示」）。\n\n"
-                    "困ったら: バチバチ音はバッファを1段大きく。\n"
+                    "困ったら: 複数インターフェースは全機器でSR・バッファを統一する"
+                    "（自動が基本。例: 全部48000Hz・512）。\n"
+                    "TVVSMで変えられない値は、Windows側のメーカーASIOドライバ設定アプリで変更し、"
+                    "開き直し／再起動で反映を確認。\n"
+                    "揃えてもノイズが乗る時は、統一したまま全機器のバッファを1段ずつ上げて確認。\n"
                     "遅延が赤い時は設定の遅延内訳に対処が出ます。"),
                     false);
                 addAndMakeVisible (text);
@@ -8090,7 +8127,11 @@ public:
                     "（アプリ音声でも元音は消せない）。配信だけEQなら二重にならない\n"
                     "・音声ファイルを選ぶと曲をこのchへ流せる\n"
                     "・バッファ／サンプリングレートはデバイスごとに変更できる"
-                    "（別ASIO入力など。バチバチしたらバッファを1段大きく。"
+                    "（別ASIO入力など。複数インターフェースは全機器でSR・バッファを"
+                    "統一するのが基本で、ずれるとジリジリ／バチバチの原因になる。"
+                    "TVVSMで変えられない値はWindows側のメーカーASIOドライバ設定アプリで"
+                    "変更し、開き直し／再起動で反映を確認。揃えてもノイズが乗る時は、"
+                    "統一したまま全機器のバッファを1段ずつ上げて確認。"
                     "変更時は開き直すため一瞬途切れる）\n"
                     "・入力ゲイン=FX前の増幅、PAN=左右\n\n"
                     "【耳・送り】\n"
@@ -8678,8 +8719,26 @@ public:
             juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
             juce::TextEditor note; // 説明文が全文見えるようスクロール可能に(v0.34)
             juce::Label busTitle;
-            juce::Viewport busViewport; // 出力分けタブは縦スクロール(v0.64.10)
+            // 設定窓はスクロール式(v0.64.14 たみ指定): 窓を小さくしても
+            // 各タブの中身は縦スクロールで全部届く。説明タブはTextEditor
+            // 自体がスクロールするのでViewportは付けない。
+            struct ScrollViewport : public juce::Viewport
+            {
+                std::function<void()> onResized;
+                void resized() override
+                {
+                    juce::Viewport::resized();
+                    if (onResized) onResized();
+                }
+            };
+            ScrollViewport deviceViewport, latencyViewport, busViewport;
+            juce::Component* devicePagePtr = nullptr;
+            juce::Component* latencyPagePtr = nullptr;
             juce::Component* busPagePtr = nullptr;
+            // 各ページの中身の高さ(px)。レイアウトの積み上げと一致させる。
+            static constexpr int devicePageHeight = 634;
+            static constexpr int latencyPageHeight = 716; // info92+detail600(8ch助言まで)
+            static constexpr int busPageHeight = 1372;
             struct Page : public juce::Component
             {
                 MainComponent& owner; int mode;
@@ -8688,13 +8747,13 @@ public:
                     : owner (o), mode (m), notePtr (n), busTitlePtr (b) {}
                 void resized() override
                 {
-                    auto area = getLocalBounds().reduced (16);
+                    auto area = getLocalBounds().reduced (12, 10); // v0.64.14 空白を詰める
                     if (mode == 0) // デバイス
                     {
                         // 入力/出力別々ドロップダウン(v0.64.3)を一番上へ
-                        owner.initialDeviceTitleLabel.setBounds (area.removeFromTop (34));
+                        owner.initialDeviceTitleLabel.setBounds (area.removeFromTop (30));
                         {
-                            auto r = area.removeFromTop (48);
+                            auto r = area.removeFromTop (42);
                             owner.initialInputLabel.setBounds (r.removeFromLeft (190));
                             owner.initialInputTypeBox.setBounds (
                                 r.removeFromLeft (260).reduced (0, 4));
@@ -8702,7 +8761,7 @@ public:
                             owner.initialInputDeviceBox.setBounds (r.reduced (0, 4));
                         }
                         {
-                            auto r = area.removeFromTop (44);
+                            auto r = area.removeFromTop (38);
                             owner.initialInputChannelLabel.setBounds (r.removeFromLeft (190));
                             owner.initialInputChannelLBox.setBounds (
                                 r.removeFromLeft (260).reduced (0, 4));
@@ -8710,7 +8769,7 @@ public:
                             owner.initialInputChannelRBox.setBounds (r.reduced (0, 4));
                         }
                         {
-                            auto r = area.removeFromTop (48);
+                            auto r = area.removeFromTop (42);
                             owner.initialOutputLabel.setBounds (r.removeFromLeft (190));
                             owner.initialOutputTypeBox.setBounds (
                                 r.removeFromLeft (260).reduced (0, 4));
@@ -8718,28 +8777,28 @@ public:
                             owner.initialOutputDeviceBox.setBounds (r.reduced (0, 4));
                         }
                         {
-                            auto r = area.removeFromTop (44);
+                            auto r = area.removeFromTop (38);
                             owner.initialOutputChannelLabel.setBounds (r.removeFromLeft (190));
                             owner.initialOutputChannelLBox.setBounds (
                                 r.removeFromLeft (260).reduced (0, 4));
                             r.removeFromLeft (10);
                             owner.initialOutputChannelRBox.setBounds (r.reduced (0, 4));
                         }
-                        owner.initialDeviceStatusLabel.setBounds (area.removeFromTop (56));
-                        owner.selector.setBounds (area.removeFromTop (330));
-                        owner.bufferAdviceLabel.setBounds (area.removeFromTop (56));
-                        auto r = area.removeFromTop (52);
-                        owner.minBufferButton.setBounds (r.removeFromLeft (240).reduced (0, 4));
+                        owner.initialDeviceStatusLabel.setBounds (area.removeFromTop (56)); // 注記付き3行分
+                        owner.selector.setBounds (area.removeFromTop (220)); // 内部は約195px、310だと下に空白(v0.64.14監査)
+                        owner.bufferAdviceLabel.setBounds (area.removeFromTop (64)); // 折返し3行分
+                        auto r = area.removeFromTop (44);
+                        owner.minBufferButton.setBounds (r.removeFromLeft (240).reduced (0, 3));
                         r.removeFromLeft (10);
-                        owner.asioFastButton.setBounds (r.removeFromLeft (380).reduced (0, 4));
-                        auto r2 = area.removeFromTop (52);
+                        owner.asioFastButton.setBounds (r.removeFromLeft (380).reduced (0, 3));
+                        auto r2 = area.removeFromTop (40);
                         owner.feedTargetLabel.setBounds (r2.removeFromLeft (190));
                         owner.feedTargetSlider.setBounds (r2.removeFromLeft (420));
                     }
                     else if (mode == 1) // 遅延(v0.59: 表から格納した詳細もここ)
                     {
-                        owner.infoLabel.setBounds (area.removeFromTop (84));
-                        area.removeFromTop (8);
+                        owner.infoLabel.setBounds (area.removeFromTop (92)); // 8ch時は約5行
+                        area.removeFromTop (4);
                         owner.latencyDetailLabel.setBounds (area);
                     }
                     else if (mode == 2) // 出力分け
@@ -8850,6 +8909,8 @@ public:
                 auto* devicePage = new Page (o, 0, nullptr, nullptr);
                 auto* latencyPage = new Page (o, 1, nullptr, nullptr);
                 auto* busPage = new Page (o, 2, nullptr, &busTitle);
+                devicePagePtr = devicePage;
+                latencyPagePtr = latencyPage;
                 busPagePtr = busPage;
                 auto* notePage = new Page (o, 3, &note, nullptr);
                 devicePage->addAndMakeVisible (owner.initialDeviceTitleLabel);
@@ -8929,7 +8990,11 @@ public:
                     "【遅延を短くする】\n"
                     "・最速はメイン入出力をASIO同一デバイスで開く形\n"
                     "・「推奨: ASIO最速」ボタンで一括切替できる\n"
-                    "・バッファは小さいほど速い。バチバチしたら1段大きく\n\n"
+                    "・バッファは小さいほど速い。バチバチしたら1段大きく\n"
+                    "・複数インターフェースは全機器でSR・バッファを統一する（自動が基本。例: 全部48000Hz・512。ずれるとジリジリの原因）\n"
+                    "・TVVSMで変えられない値は、Windows側にインストールされたメーカーのASIOドライバ設定アプリ（スタートメニューやタスクトレイから開く）で変更し、TVVSMで開き直し／再起動して状態表示で反映を確認\n"
+                    "・揃えてもどちらかでノイズが乗る時は、統一したまま全機器のバッファを1段ずつ上げて、その都度確認（片方だけ上げるとずれて再発）\n"
+                    "・メインを変えたら別デバイスは開き直し／再起動で追随\n\n"
                     "【出力分け（耳／配信／VC）】\n"
                     "・配信バス=「配信バスをOBSへ送る」ON＋OBSソース「TVVSM 配信バス」（仮想ケーブル不要。プラグインは出力分けタブ下部で導入）\n"
                     "・または仮想ケーブル→OBSのマイク\n"
@@ -8952,25 +9017,53 @@ public:
                     false);
                 notePage->addAndMakeVisible (note);
                 tabs.setTabBarDepth (44); // v0.35 大きいタブ
-                tabs.addTab (juce::String::fromUTF8 ("デバイス"), ui::panel, devicePage, true);
-                tabs.addTab (juce::String::fromUTF8 ("遅延"), ui::panel, latencyPage, true);
+                for (auto* vp : { &deviceViewport, &latencyViewport, &busViewport })
+                {
+                    vp->setScrollBarsShown (true, false);
+                    vp->setScrollBarThickness (14);
+                }
+                deviceViewport.setViewedComponent (devicePage, true);
+                latencyViewport.setViewedComponent (latencyPage, true);
                 busViewport.setViewedComponent (busPage, true);
-                busViewport.setScrollBarsShown (true, false);
+                tabs.addTab (juce::String::fromUTF8 ("デバイス"), ui::panel, &deviceViewport, false);
+                tabs.addTab (juce::String::fromUTF8 ("遅延"), ui::panel, &latencyViewport, false);
                 tabs.addTab (juce::String::fromUTF8 ("出力分け"), ui::panel, &busViewport, false);
                 tabs.addTab (juce::String::fromUTF8 ("説明"), ui::panel, notePage, true);
                 addAndMakeVisible (tabs);
+                // タブ切替で表示されたViewportにもページ幅/高さを合わせ直す
+                // (別タブ表示中に窓を変えた場合の取り残し防止)。
+                deviceViewport.onResized = [this] { layoutPages(); };
+                latencyViewport.onResized = [this] { layoutPages(); };
+                busViewport.onResized = [this] { layoutPages(); };
                 setWantsKeyboardFocus (true); // 設定窓でもホットキー(v0.36.1)
                 addKeyListener (&owner);
-                setSize (880, 990); // v0.35 タブ化、v0.62 APO導入欄、v0.63 OBS欄の分だけ縦を伸ばした
+                // 既定の高さは「出力分け」でVCバスをAPOへ送るチェックの
+                // 下まで(v0.64.14 たみ指定)。タブ44+中身662=706。その下の
+                // 導入欄はスクロールで届く。窓は拡大縮小できる。
+                setSize (880, 706);
+            }
+            void layoutPages()
+            {
+                // 各ページは幅を表示幅に合わせ、高さは中身分を確保して
+                // Viewportでスクロールさせる(v0.64.14)。窓を中身より
+                // 高くした時はページも伸ばして下の空白を残さない。
+                auto fitPage = [] (juce::Viewport& vp, juce::Component* page,
+                                   int contentHeight)
+                {
+                    if (page == nullptr) return;
+                    const int h = juce::jmax (contentHeight, vp.getHeight());
+                    const int w = juce::jmax (0, vp.getWidth()
+                                                 - (h > vp.getHeight() ? 16 : 0));
+                    page->setSize (w, h);
+                };
+                fitPage (deviceViewport, devicePagePtr, devicePageHeight);
+                fitPage (latencyViewport, latencyPagePtr, latencyPageHeight);
+                fitPage (busViewport, busPagePtr, busPageHeight);
             }
             void resized() override
             {
                 tabs.setBounds (getLocalBounds());
-                // 出力分けの中身は窓より縦に長いので、幅は表示幅に合わせ
-                // 高さは中身分を確保してViewportでスクロールさせる。
-                if (busPagePtr != nullptr)
-                    busPagePtr->setSize (juce::jmax (0, busViewport.getWidth() - 16),
-                                         juce::jmax (1400, busViewport.getHeight()));
+                layoutPages();
             }
         };
         struct Window : public juce::DocumentWindow
@@ -8981,7 +9074,8 @@ public:
             {
                 setUsingNativeTitleBar (true);
                 setContentOwned (new Content (o), true);
-                setResizeLimits (760, 900, 10000, 10000);
+                setResizable (true, false); // v0.64.14 拡大縮小できる
+                setResizeLimits (800, 480, 10000, 10000); // 幅800未満はSR欄が読めない
                 centreWithSize (getWidth(), getHeight());
                 setVisible (true);
             }
@@ -9007,7 +9101,7 @@ public:
         if (minSize <= 0)
         {
             soloStatusLabel.setText (juce::String::fromUTF8 (
-                "⚠ このデバイスはバッファサイズを選べません（ドライバ側の設定で変えてください）"),
+                "⚠ このデバイスはバッファサイズを選べません（Windows側のメーカーASIOドライバ設定アプリで変更し、開き直し／再起動して反映を確認してください。複数機器は全機器でSR・バッファを統一。手順は説明書4章）"),
                 juce::dontSendNotification);
             return;
         }
@@ -9026,11 +9120,11 @@ public:
         const int actual = now != nullptr ? now->getCurrentBufferSizeSamples() : 0;
         soloStatusLabel.setText (actual == minSize
             ? juce::String::fromUTF8 ("バッファを最小（") + juce::String (minSize)
-                  + juce::String::fromUTF8 ("）にしました。バチバチしたら1段大きくしてください")
+                  + juce::String::fromUTF8 ("）にしました。複数機器では全機器のSR・バッファが揃っているか状態表示の実値で確認し、ノイズが出たら統一したまま全機器を1段ずつ上げてください。別デバイスの自動は開き直し／再起動で追随しますが、候補に無い場合は近い値になります")
             : juce::String::fromUTF8 ("⚠ 最小（") + juce::String (minSize)
                   + juce::String::fromUTF8 ("）を要求しましたが実際は ")
                   + juce::String (actual)
-                  + juce::String::fromUTF8 (" です（ドライバ側で固定されている可能性があります）"),
+                  + juce::String::fromUTF8 (" です（Windows側のメーカーASIOドライバ設定アプリで固定されている可能性があります。そちらで変更し、開き直し／再起動して反映を確認してください）"),
             juce::dontSendNotification);
     }
 
@@ -9165,8 +9259,8 @@ public:
             + now->getName() + " " + juce::String (now->getCurrentSampleRate(), 0)
             + "Hz buffer " + juce::String (now->getCurrentBufferSizeSamples())
             + (outputBuses[0].mode.load() == 1
-                   ? juce::String::fromUTF8 ("（耳の出力先もこの機器です。バチバチしたらバッファを1段大きく）")
-                   : juce::String::fromUTF8 ("（耳バスは別割当/未割当のままです。バチバチしたらバッファを1段大きく）")),
+                   ? juce::String::fromUTF8 ("（耳の出力先もこの機器です。バチバチしたらバッファを1段大きく。別デバイスはSR・バッファをメインと揃えるのが基本）")
+                   : juce::String::fromUTF8 ("（耳バスは別割当/未割当のままです。バチバチしたらバッファを1段大きく。別デバイスはSR・バッファをメインと揃えるのが基本）")),
             juce::dontSendNotification);
         // 同一デバイスになったchはメイン入力へ寄せ、溜まりを無くす
         populateInputDevices (true);
@@ -19915,11 +20009,11 @@ private:
                 else if (inPart >= fxMs && inPart >= outMs)
                     advice = external
                         ? juce::String::fromUTF8 ("入力の溜まりが主因 → 「別デバイス溜まり」を下げるか、メイン入出力と同じデバイスに寄せると速くなります")
-                        : juce::String::fromUTF8 ("入力が主因 → 「推奨: ASIO最速」かバッファ最小化を試してください");
+                        : juce::String::fromUTF8 ("入力が主因 → 「推奨: ASIO最速」かバッファ最小化を試してください（複数機器ではメインだけ下げるとSR・バッファの統一が崩れるため、全機器の実値が揃う範囲で）");
                 else if (fxMs >= outMs)
                     advice = juce::String::fromUTF8 ("FXが主因 → 重いプラグインをバイパスするか、トークバック取り出しを「FX前」にすると耳返しは速くなります");
                 else
-                    advice = juce::String::fromUTF8 ("出力が主因 → ASIO出力＋最小バッファが効きます");
+                    advice = juce::String::fromUTF8 ("出力が主因 → ASIO出力＋最小バッファが効きます（複数機器では全機器のSR・バッファが揃う範囲で）");
                 detail += (totalMs[c] > 20.0 ? juce::String::fromUTF8 ("⚠ ch")
                                              : juce::String::fromUTF8 ("注意 ch"))
                         + juce::String (c + 1) + juce::String::fromUTF8 (" は往復約")
@@ -19963,7 +20057,7 @@ private:
                 advice += juce::String::fromUTF8 (" / 最小 ") + juce::String (minSize)
                         + juce::String::fromUTF8 (" / 選択肢: ") + sizeList
                         + (curBuf > minSize
-                               ? juce::String::fromUTF8 ("\n→ 下のボタンで最小にできます（バチバチしたら戻してください）")
+                               ? juce::String::fromUTF8 ("\n→ 下のボタンで最小にできます（複数機器では全機器のSR・バッファが揃う範囲で。ノイズが出たら統一したまま全機器を1段ずつ上げて確認。変えられない値はWindows側のメーカーASIOドライバ設定アプリで変更）")
                                : juce::String::fromUTF8 ("\n→ 既に最小です"));
             if (bufferAdviceLabel.getText() != advice)
                 bufferAdviceLabel.setText (advice, juce::dontSendNotification);
@@ -20177,8 +20271,8 @@ private:
     std::array<InputFeed, maxChannels> feeds;
     std::array<std::unique_ptr<juce::AudioIODevice>, maxChannels> externalDevices;
     // デバイスごとのバッファ/SR指定(v0.64.13 たみ指定)。
-    // key=type+"\n"+name。0=自動(バッファは128以上の最小、
-    // SRはメインと同じ)。入力ch・出力バスで同じデバイスなら共有。
+    // key=type+"\n"+name。0=自動(バッファもSRもメインと同じが基本、
+    // v0.64.14)。入力ch・出力バスで同じデバイスなら共有。
     std::map<juce::String, DeviceAudioSettings> deviceAudioSettings;
     std::array<AppAudioCapture, maxChannels> appCaptures; // アプリ音声(v0.30)
     RenderApoCapture renderCapture; // 再生APO吸収(v0.64.10)。吸収は1つだけ
