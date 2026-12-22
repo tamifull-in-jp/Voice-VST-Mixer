@@ -22,7 +22,7 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.16";
+static constexpr const char* kAppVersion = "0.64.17";
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -3352,9 +3352,10 @@ private:
  #include <audiopolicy.h>
  #include <audioclientactivationparams.h>
  #include <ksmedia.h>
+ #include <tlhelp32.h>
 #endif
 
-struct AppAudioChoice { juce::String exeName; int pid = 0; };
+struct AppAudioChoice { juce::String exeName; int pid = 0; bool playing = false; juce::String title; };
 
 #if JUCE_WINDOWS
 inline std::vector<AppAudioChoice> enumerateAppAudioChoices()
@@ -3416,13 +3417,16 @@ inline std::vector<AppAudioChoice> enumerateAppAudioChoices()
                         && control2 != nullptr)
                     {
                         DWORD pid = 0;
+                        AudioSessionState state = AudioSessionStateInactive;
+                        control->GetState (&state);
                         const bool isSystem = control2->IsSystemSoundsSession() == S_OK;
-                        if (! isSystem && SUCCEEDED (control2->GetProcessId (&pid)) && pid != 0
+                        if (! isSystem && state != AudioSessionStateExpired && SUCCEEDED (control2->GetProcessId (&pid)) && pid != 0
                             && pid != (DWORD) GetCurrentProcessId())
                         {
                             bool dup = false;
                             for (auto& existing : result)
-                                if (existing.pid == (int) pid) dup = true;
+                                if (existing.pid == (int) pid)
+                                { dup = true; existing.playing = existing.playing || state == AudioSessionStateActive; }
                             if (! dup)
                             {
                                 juce::String exe = "PID " + juce::String ((int) pid);
@@ -3435,7 +3439,7 @@ inline std::vector<AppAudioChoice> enumerateAppAudioChoices()
                                         exe = juce::File (juce::String (path)).getFileName();
                                     CloseHandle (proc);
                                 }
-                                result.push_back ({ exe, (int) pid });
+                                result.push_back ({ exe, (int) pid, state == AudioSessionStateActive, {} });
                             }
                         }
                         control2->Release();
@@ -3449,6 +3453,78 @@ inline std::vector<AppAudioChoice> enumerateAppAudioChoices()
         }
         enumerator->Release();
     }
+    // OBS式(v0.64.17): まだ音を出していない起動中アプリも選べるよう、
+    // タイトル付き可視ウィンドウのプロセスを補う。Discord等は音が
+    // 鳴る前でも一覧に出て、プロセスツリーごと取り込める。
+    struct WinCtx { std::vector<AppAudioChoice>* out; };
+    WinCtx ctx { &result };
+    EnumWindows ([] (HWND hwnd, LPARAM lp) -> BOOL
+    {
+        auto* c = (WinCtx*) lp;
+        if (! IsWindowVisible (hwnd) || GetWindow (hwnd, GW_OWNER) != nullptr)
+            return TRUE;
+        wchar_t title[256] = {};
+        if (GetWindowTextW (hwnd, title, 256) <= 0) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId (hwnd, &pid);
+        if (pid == 0 || pid == (DWORD) GetCurrentProcessId()) return TRUE;
+        for (auto& e : *c->out)
+            if (e.pid == (int) pid)
+            { if (e.title.isEmpty()) e.title = juce::String (title); return TRUE; }
+        juce::String exe = "PID " + juce::String ((int) pid);
+        if (HANDLE proc = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid))
+        {
+            wchar_t path[MAX_PATH] = {}; DWORD len = MAX_PATH;
+            if (QueryFullProcessImageNameW (proc, 0, path, &len))
+                exe = juce::File (juce::String (path)).getFileName();
+            CloseHandle (proc);
+        }
+        c->out->push_back ({ exe, (int) pid, false, juce::String (title) });
+        return TRUE;
+    }, (LPARAM) &ctx);
+    // 親子統合(v0.64.17監査): 再生中セッションが子PID、ウィンドウが
+    // 親PIDのアプリ(Discord等)は親を代表にし再生中を引き継ぐ。
+    {
+        std::map<DWORD, DWORD> parentOf;
+        if (HANDLE snap = CreateToolhelp32Snapshot (TH32CS_SNAPPROCESS, 0);
+            snap != INVALID_HANDLE_VALUE)
+        {
+            PROCESSENTRY32W pe {}; pe.dwSize = sizeof (pe);
+            if (Process32FirstW (snap, &pe))
+                do { parentOf[pe.th32ProcessID] = pe.th32ParentProcessID; }
+                while (Process32NextW (snap, &pe));
+            CloseHandle (snap);
+        }
+        auto isAncestor = [&] (DWORD anc, DWORD pid)
+        {
+            for (int i = 0; i < 16 && pid != 0; ++i)
+            {
+                auto it = parentOf.find (pid);
+                if (it == parentOf.end()) return false;
+                pid = it->second;
+                if (pid == anc) return true;
+            }
+            return false;
+        };
+        std::vector<AppAudioChoice> merged;
+        for (auto& e : result)
+        {
+            bool absorbed = false;
+            if (e.playing && e.title.isEmpty())
+                for (auto& w : result)
+                    if (w.title.isNotEmpty() && w.exeName == e.exeName
+                        && isAncestor ((DWORD) w.pid, (DWORD) e.pid))
+                    { w.playing = true; absorbed = true; break; }
+            if (! absorbed) merged.push_back (e);
+        }
+        result = merged;
+    }
+    std::sort (result.begin(), result.end(), [] (const AppAudioChoice& a, const AppAudioChoice& b)
+    {
+        if (a.playing != b.playing) return a.playing;
+        const int cmp = a.exeName.compareIgnoreCase (b.exeName);
+        return cmp != 0 ? cmp < 0 : a.pid < b.pid;
+    });
     if (needUninit) CoUninitialize();
     return result;
 }
@@ -3568,7 +3644,7 @@ public:
         hr = audioClient->Initialize (AUDCLNT_SHAREMODE_SHARED,
                                       AUDCLNT_STREAMFLAGS_LOOPBACK
                                           | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                      0, 0, &fmt.Format, nullptr);
+                                      200000, 0, &fmt.Format, nullptr);
         if (SUCCEEDED (hr))
             hr = audioClient->GetService (__uuidof (IAudioCaptureClient),
                                           (void**) &captureClient);
@@ -3625,8 +3701,9 @@ private:
         bool failed = false;
         while (running.load() && ! failed)
         {
-            if (WaitForSingleObject (captureEvent, 100) != WAIT_OBJECT_0)
-                continue;
+            // イベントが来ない環境/無音時でも取りこぼさないよう
+            // 10msポーリングでも必ずパケットを確認する(v0.64.17)。
+            if (captureEvent != nullptr) WaitForSingleObject (captureEvent, 10); else Sleep (10);
             UINT32 packet = 0;
             HRESULT hr = captureClient != nullptr
                              ? captureClient->GetNextPacketSize (&packet) : E_FAIL;
@@ -6039,7 +6116,9 @@ public:
         typeNames.add (appAudioTypeName());
         for (auto& app : enumerateAppAudioChoices())
             inputChoices.push_back ({ appAudioTypeName(), app.exeName,
-                                      app.exeName + " (PID " + juce::String (app.pid) + ")",
+                                      app.exeName + " (PID " + juce::String (app.pid) + ")"
+                                          + juce::String::fromUTF8 (app.playing ? " [再生中]" : " [起動中]")
+                                          + (app.title.isNotEmpty() ? " " + app.title.substring (0, 40) : juce::String()),
                                       app.pid });
        #endif
         // 取り込み中のアプリがセッション一覧から消えても（一時停止等で
@@ -8121,7 +8200,9 @@ public:
                 note.setText (juce::String::fromUTF8 (
                     "【入力】\n"
                     "・audio typeで入力の種類を選ぶ\n"
-                    "・アプリ音声は再生中のアプリだけ出る（出なければ「更新」）\n"
+                    "・アプリ音声はOBS式に起動中アプリも出る（[再生中]が先。Discord等を先に選べる）\n"
+                    "・単一デバイスでゲームとVCを分ける時は、VC側出力を使っていないWindows標準出力へ向け、そのアプリをアプリ音声で取り込む（元音が耳に直接鳴らない側を取り込むと二重にならない）\n"
+                    "・Discord: 歯車→音声・ビデオ→出力デバイス=未使用のWindows標準出力、入力=普段のマイク。TVVSMでDiscord.exeを選ぶ。二重なら出力が普段に戻っていないか確認\n"
                     "・APO吸収（再生デバイス）=未使用デバイスへ向けたゲーム音の受け口\n"
                     "・ゲーム音EQを耳へ返す時はAPO吸収を導入しないと元音と二重に聞こえる"
                     "（アプリ音声でも元音は消せない）。配信だけEQなら二重にならない\n"
@@ -8736,7 +8817,7 @@ public:
             juce::Component* latencyPagePtr = nullptr;
             juce::Component* busPagePtr = nullptr;
             // 各ページの中身の高さ(px)。レイアウトの積み上げと一致させる。
-            // ローカル定義クラス内ではstaticデータメンバ不可(C2246)なのでenum定数にする(v0.64.16)
+            // ローカル定義クラス内ではstaticデータメンバ不可(C2246)なのでenum定数にする(v0.64.17)
             enum { devicePageHeight = 634,
                    latencyPageHeight = 716, // info92+detail600(8ch助言まで)
                    busPageHeight = 1372 };
