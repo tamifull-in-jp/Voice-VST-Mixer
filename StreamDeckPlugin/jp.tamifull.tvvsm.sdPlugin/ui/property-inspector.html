@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>TVVSM クイック/PADボタン</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 12px;
+    font-family: "Segoe UI", "Yu Gothic UI", sans-serif;
+    font-size: 12px; color: #d8d8d8; background: #2d2d2d;
+  }
+  .row { margin-bottom: 12px; }
+  label { display: block; margin-bottom: 4px; color: #bdbdbd; }
+  select, input[type="text"] {
+    width: 100%; padding: 6px 8px;
+    color: #f0f0f0; background: #3a3a3a;
+    border: 1px solid #555; border-radius: 4px;
+    font-size: 12px;
+  }
+  select:disabled, input:disabled { opacity: 0.55; }
+  #status {
+    padding: 8px 10px; border-radius: 4px; line-height: 1.5;
+    background: #3a3a3a; border: 1px solid #555;
+  }
+  #status.connected { border-color: #2f9e44; }
+  #status .dot { font-weight: bold; margin-right: 6px; }
+  #status.connected .dot { color: #51cf66; }
+  #status.disconnected .dot { color: #ff8787; }
+  .hint { color: #9a9a9a; line-height: 1.6; margin-top: 4px; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <div id="status" class="disconnected">
+      <span class="dot">○</span><span id="statusText">TVVSM未接続</span>
+      <div class="hint" id="statusHint">
+        TVVSMを起動し、本体側でStream Deck連携を有効にすると自動で接続します。
+      </div>
+    </div>
+  </div>
+
+  <div class="row">
+    <label for="buttonSelect">割り当てるクイック/PADボタン</label>
+    <select id="buttonSelect">
+      <option value="">（未接続のため一覧を取得できません）</option>
+    </select>
+    <div class="hint">
+      一覧はTVVSMから取得します。BEEPなどのアンラッチは、キーを押している間だけONになります。
+    </div>
+  </div>
+
+  <div class="row">
+    <label for="displayName">表示名（任意・空欄でTVVSMのボタン名）</label>
+    <input type="text" id="displayName" maxlength="40" placeholder="例: BEEP">
+  </div>
+
+<script>
+'use strict';
+/*
+ * Property Inspector. Stream Deck calls connectElgatoStreamDeckSocket()
+ * below. No external libraries (offline-safe): the PI webview has a
+ * native WebSocket. Settings are stored by the Stream Deck app via
+ * setSettings; the button list arrives from the plugin as
+ * sendToPropertyInspector payloads of the form
+ *   { type: "state", connected, version, buttons: [{id, name, momentary}] }
+ */
+var ws = null;
+var piUUID = null;
+var actionUUID = 'jp.tamifull.tvvsm.quick-button';
+var actionContext = null;
+var settings = { buttonId: '', displayName: '' };
+var lastState = { connected: false, version: null, buttons: [] };
+var saveTimer = null;
+
+var statusEl = document.getElementById('status');
+var statusTextEl = document.getElementById('statusText');
+var statusHintEl = document.getElementById('statusHint');
+var selectEl = document.getElementById('buttonSelect');
+var nameEl = document.getElementById('displayName');
+
+function send(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function saveSettings() {
+  settings = {
+    buttonId: selectEl.value || '',
+    displayName: nameEl.value.trim()
+  };
+  send({ event: 'setSettings', context: piUUID, payload: settings });
+}
+
+function renderStatus() {
+  if (lastState.connected) {
+    statusEl.className = 'connected';
+    statusTextEl.textContent = 'TVVSM接続中' +
+      (lastState.version ? '（TVVSM ' + lastState.version + '）' : '');
+    statusHintEl.textContent = 'ボタンのON/OFFはキー表示へ自動で同期します。';
+  } else {
+    statusEl.className = 'disconnected';
+    statusTextEl.textContent = 'TVVSM未接続';
+    statusHintEl.textContent =
+      'TVVSMを起動し、本体側でStream Deck連携を有効にすると自動で接続します。' +
+      '未接続の間、キーはグレー表示になり押しても動作しません。';
+  }
+  statusEl.querySelector('.dot').textContent = lastState.connected ? '●' : '○';
+}
+
+function renderButtons() {
+  var selectedId = settings.buttonId || selectEl.value || '';
+  var buttons = lastState.buttons || [];
+  var found = false;
+
+  selectEl.textContent = '';
+
+  var placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = lastState.connected
+    ? '（ボタンを選択してください）'
+    : '（未接続のため一覧を取得できません）';
+  selectEl.appendChild(placeholder);
+
+  buttons.forEach(function (button) {
+    var option = document.createElement('option');
+    option.value = String(button.id);
+    option.textContent = button.name + (button.momentary ? '（アンラッチ）' : '');
+    selectEl.appendChild(option);
+    if (String(button.id) === String(selectedId)) found = true;
+  });
+
+  if (selectedId && !found) {
+    // Keep the stored assignment visible instead of silently dropping
+    // it: either TVVSM is disconnected (list unknown) or the button
+    // was deleted in TVVSM.
+    var kept = document.createElement('option');
+    kept.value = String(selectedId);
+    kept.textContent = lastState.connected
+      ? '（削除済み？ ID: ' + selectedId + '）'
+      : '（割り当て済み ID: ' + selectedId + '）';
+    selectEl.appendChild(kept);
+  }
+
+  selectEl.value = selectedId || '';
+  selectEl.disabled = !lastState.connected && buttons.length === 0 && !selectedId;
+}
+
+function render() {
+  renderStatus();
+  renderButtons();
+  if (document.activeElement !== nameEl) {
+    nameEl.value = settings.displayName || '';
+  }
+}
+
+selectEl.addEventListener('change', saveSettings);
+nameEl.addEventListener('input', function () {
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveSettings, 400);
+});
+
+// Called by the Stream Deck app when the Property Inspector opens.
+// eslint-disable-next-line no-unused-vars
+function connectElgatoStreamDeckSocket(port, uuid, registerEvent, info, actionInfo) {
+  piUUID = uuid;
+  try {
+    var parsedAction = JSON.parse(actionInfo);
+    actionUUID = parsedAction.action || actionUUID;
+    actionContext = parsedAction.context || null;
+    var stored = (parsedAction.payload && parsedAction.payload.settings) || {};
+    settings = {
+      buttonId: stored.buttonId ? String(stored.buttonId) : '',
+      displayName: stored.displayName ? String(stored.displayName) : ''
+    };
+  } catch (e) { /* keep defaults; plugin state will still arrive */ }
+
+  render();
+
+  ws = new WebSocket('ws://127.0.0.1:' + port);
+  ws.onopen = function () {
+    send({ event: registerEvent, uuid: uuid });
+    // Ask the plugin for the current TVVSM connection state + button list.
+    send({
+      event: 'sendToPlugin',
+      action: actionUUID,
+      context: piUUID,
+      payload: { type: 'getState' }
+    });
+  };
+  ws.onmessage = function (event) {
+    var msg;
+    try { msg = JSON.parse(event.data); } catch (e) { return; }
+    if (!msg) return;
+    if (msg.event === 'sendToPropertyInspector' && msg.payload &&
+        msg.payload.type === 'state') {
+      lastState = {
+        connected: msg.payload.connected === true,
+        version: msg.payload.version || null,
+        buttons: Array.isArray(msg.payload.buttons) ? msg.payload.buttons : []
+      };
+      render();
+    } else if (msg.event === 'didReceiveSettings' && msg.payload &&
+               msg.payload.settings) {
+      settings = {
+        buttonId: msg.payload.settings.buttonId
+          ? String(msg.payload.settings.buttonId) : '',
+        displayName: msg.payload.settings.displayName
+          ? String(msg.payload.settings.displayName) : ''
+      };
+      render();
+    }
+  };
+  ws.onclose = function () {
+    lastState = { connected: false, version: null, buttons: lastState.buttons };
+    render();
+  };
+}
+</script>
+</body>
+</html>

@@ -49,7 +49,7 @@ MODULE_EXPORT const char* obs_module_name(void)
 }
 MODULE_EXPORT const char* obs_module_description(void)
 {
-    return "TVVSM (Tami Voice VST Stream Mixer) stream bus input (shared memory).";
+    return "TVVSM stream bus input (shared memory).";
 }
 
 namespace

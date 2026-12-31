@@ -4,6 +4,7 @@
  #define NOMINMAX
 #endif
 #include <JuceHeader.h>
+#include "BinaryData.h" // VST/ASIO公式ロゴ(v0.64.19)
 #include <atomic>
 #include <functional>
 #include <thread>
@@ -22,7 +23,19 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.17";
+static constexpr const char* kAppVersion = "0.64.19";
+
+// 版別確認アイコン(v0.64.18): 配布案内(Discord/BOOTH/GitHub)の画像と
+// アプリ右上表示が一致するかで本物の目印にする。最終確認はSHA-256。
+// 生成: tools/make_verify_icon.py <version> (FNV-1a32("TVVSM-v"+版)から
+// パレット/形/ドット数/ストライプを決める)。次版ではスクリプト出力の
+// 定数をここへ差し替え、Assets/verify-v<版>.png も作り直す。
+static constexpr juce::uint32 kVerifyBg = 0xff0e1728;
+static constexpr juce::uint32 kVerifyFg = 0xff38c6ee;
+static constexpr juce::uint32 kVerifyDot = 0xffffffff;
+static constexpr int kVerifyShape = 1;  // 0円 1ひし形 2三角 3六角形
+static constexpr int kVerifyDots = 2;
+static constexpr int kVerifyStripe = 2; // 0なし 1斜線 2下バー
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -1367,6 +1380,12 @@ struct PluginSlot
     struct BQState { float x1=0,x2=0,y1=0,y2=0; };
     std::array<std::array<BQState, 30>, 2> bqState {};
     float noiseFloor = 0.001f;
+    // ノイズ抑制(v0.64.19): 4帯域のフロア/包絡/ゲイン/ホールド
+    std::array<float, 4> noiseBandFloor { 0.0003f, 0.0003f, 0.0003f, 0.0003f };
+    std::array<float, 4> noiseBandEnv {};
+    std::array<float, 4> noiseBandGain { 1.0f, 1.0f, 1.0f, 1.0f };
+    std::array<int, 4> noiseBandHold {};
+    int noiseInitSamples = 0;
     std::vector<float> delayBuf[2];
     int delayPos = 0;
     std::vector<float> combBuf[2][8];
@@ -1766,6 +1785,12 @@ struct QuickButtonDef
     // そのEQへeqPresetNameのプリセットを適用する(ON/OFF切替ではない)。
     // プリセットは名前で引くので、削除されれば「対象なし」になる。
     int eqPresetSlotId = 0; juce::String eqPresetName;
+    // v0.64.19: Stream Deck連携用の永続IDとキーコンフィグ登録。
+    // 位置番号は並び替えで変わるため連携先の識別には使わない。
+    juce::String stableId;
+    bool keyConfigRegistered = false; // 裏画面操作の許可リスト
+    bool keyToggleMomentary = false;  // アンラッチをキーでは押すたび切替
+    int keyMinOnMs = 300;             // 短タップでも鳴らす最小ON時間
 }; // empty=PADの空きマス（位置を保つための穴） hotkey=キー割り当て(v0.36, KeyPressの文字列表現)
 // クイックボタンのプリセット色（編集窓の選択肢。先頭は初期色に戻す）
 struct QuickColourPreset { const char* name; juce::uint32 argb; };
@@ -5800,6 +5825,7 @@ public:
         refreshProfileList();
         refreshFaderLayer(); // v0.35 表フェーダーを選択レイヤーへ
         loadAutosave(); // 設定の自動復元(v0.27)
+        if (streamDeckEnabled) startStreamDeckLink(); // v0.64.19
         populateOutputDevices();
         applyAllOutputBuses(); // 共用バスの取り残し防止(v0.36.1)
         refreshAutoStartUi();
@@ -5811,12 +5837,20 @@ public:
         setWantsKeyboardFocus (true); // ホットキー(v0.36)
         addKeyListener (this);
         startTimerHz (15);
+        fastHotkeyTimer.onTick = [this]
+        {
+            pollGlobalHotkeys();
+            serviceHotkeys();
+            serviceStreamDeckTimeout();
+        };
     }
 
     ~MainComponent() override
     {
         // 非同期スキャン(v0.36): 終了時は中止してスレッドを待つ。
         // 完了通知が破棄後に届いても触らないよう生存フラグを落とす。
+        streamDeckAlive->store (false);
+        stopStreamDeckLink(); // v0.64.19
         stopRemotePad(); // スマホPADサーバ停止(v0.37)
         scanAlive->store (false);
         apoInstallAlive->store (false); // v0.62 導入結果の通知を止める
@@ -5931,6 +5965,29 @@ public:
             && main->getName() == name) return false; // メインはselectorで
         return true;
     }
+    juce::String bufferMismatchNote (const DeviceAudioSettings& setting,
+                                     const juce::String& type,
+                                     int actualBuffer, double actualRate)
+    {
+        juce::String note;
+        if (setting.bufferSize > 1 && setting.bufferSize != actualBuffer)
+            note += juce::String::fromUTF8 (" ⚠バッファ指定")
+                  + juce::String (setting.bufferSize)
+                  + juce::String::fromUTF8 ("／実値")
+                  + juce::String (actualBuffer)
+                  + juce::String::fromUTF8 (
+                      "（ドライバ候補に無い指定は実値へ寄ります。"
+                      + juce::String::fromUTF8 (type.containsIgnoreCase ("ASIO")
+                          ? "ASIOはTVVSMを閉じてメーカー設定で変えてから開き直してください）"
+                          : "Windowsのサウンド設定で変えてから開き直してください）"));
+        if (setting.sampleRate > 1
+            && std::abs (setting.sampleRate - actualRate) > 1.0)
+            note += juce::String::fromUTF8 (" ⚠SR指定")
+                  + juce::String (setting.sampleRate, 0)
+                  + juce::String::fromUTF8 ("Hz／実値")
+                  + juce::String (actualRate, 0) + "Hz";
+        return note;
+    }
     // バッファ/SRドロップダウンの中身を実デバイスの候補で作り直す。
     // 開いているデバイスがあればそれを使い、無ければ一時的に作って
     // 候補だけ聞く(開かない)。指定値が候補に無くても項目として残し、
@@ -5991,7 +6048,7 @@ public:
         if (setting.bufferSize > 1
             && bufferBox.indexOfItemId (setting.bufferSize) < 0)
             bufferBox.addItem (juce::String (setting.bufferSize)
-                               + juce::String::fromUTF8 ("（指定）"),
+                               + juce::String::fromUTF8 ("（指定・ドライバ候補なし）"),
                                setting.bufferSize);
         bufferBox.setSelectedId (setting.bufferSize > 1
                                      ? setting.bufferSize : 1,
@@ -6007,7 +6064,7 @@ public:
         const int wantSr = (int) std::llround (setting.sampleRate);
         if (wantSr > 1 && sampleRateBox.indexOfItemId (wantSr) < 0)
             sampleRateBox.addItem (juce::String (wantSr)
-                                   + juce::String::fromUTF8 (" Hz（指定）"),
+                                   + juce::String::fromUTF8 (" Hz（指定・ドライバ候補なし）"),
                                    wantSr);
         sampleRateBox.setSelectedId (wantSr > 1 ? wantSr : 1,
                                      juce::dontSendNotification);
@@ -6495,7 +6552,10 @@ public:
         openedIdentity[c] = choiceIdentity (choice);
         inputStatus[c] = choice.name + " "
                        + juce::String (externalDevices[(size_t) c]->getCurrentSampleRate(), 0) + "Hz buffer "
-                       + juce::String (externalDevices[(size_t) c]->getCurrentBufferSizeSamples());
+                       + juce::String (externalDevices[(size_t) c]->getCurrentBufferSizeSamples())
+                       + bufferMismatchNote (devSetting, choice.type,
+                           externalDevices[(size_t) c]->getCurrentBufferSizeSamples(),
+                           externalDevices[(size_t) c]->getCurrentSampleRate());
     }
     void changeListenerCallback (juce::ChangeBroadcaster*) override
     {
@@ -6585,17 +6645,19 @@ public:
             busGuideLabel.setText (virtualCount > 0
                 ? juce::String::fromUTF8 ("★仮想候補が") + juce::String (virtualCount)
                   + juce::String::fromUTF8 ("件見つかりました（一覧の先頭、★付き）。\n"
-                      "配信バスには★の付いた出力を選び、OBS側では同じ名前の入力"
-                      "（例: CABLE Output）をマイクに選んでください。\n"
-                      "VCバスは配信とは別の★を選ぶと、Discordのマイクに分けて送れます。"
+                      "OBSへは下部の「配信バスをOBSへ送る」＋OBSソースで"
+                      "仮想ケーブルなしで送れます。VCへは下部の"
+                      "「VCバスをAPOへ送る」で実マイク経由に送れます。\n"
+                      "★仮想候補を使う場合は、配信バスに★を選び、OBS側では"
+                      "同じ名前の入力（例: CABLE Output）をマイクに選んでください。"
+                      "VCバスは配信とは別の★を選ぶと分けて送れます。"
                       "同じ★を両方に選ぶと合算されます。")
-                : juce::String::fromUTF8 ("仮想デバイスが見つかりません。\n"
-                      "配信／VCを耳と分けて送るには、仮想ケーブル"
-                      "（例: VB-Audio Virtual Cable等）の導入が必要です。"
-                      "このソフトには同梱していません。\n"
-                      "導入してからこの設定窓を開き直すと、一覧の先頭に★仮想候補として出ます。"
-                      "それまでは配信／VCは「未割当」のままで大丈夫です"
-                      "（耳の音は今まで通り出ます）。"),
+                : juce::String::fromUTF8 ("仮想デバイスは見つかりませんが、必須ではありません。\n"
+                      "OBSへは下部の「配信バスをOBSへ送る」＋OBSソース、"
+                      "VCへは下部の「VCバスをAPOへ送る」で、仮想ケーブルなしで送れます。\n"
+                      "仮想ケーブル方式を使いたい場合だけ、VB-Audio Virtual Cable等を"
+                      "導入してください（同梱なし）。導入後に設定窓を開き直すと"
+                      "一覧の先頭に★仮想候補として出ます。"),
                 juce::dontSendNotification);
         }
         for (int b = 0; b < 3; ++b)
@@ -7552,6 +7614,9 @@ public:
         setStatus (bus.desiredName + " "
                    + juce::String (bus.device->getCurrentSampleRate(), 0) + "Hz buffer "
                    + juce::String (bus.device->getCurrentBufferSizeSamples())
+                   + bufferMismatchNote (devSetting, bus.desiredType,
+                       bus.device->getCurrentBufferSizeSamples(),
+                       bus.device->getCurrentSampleRate())
                    + juce::String::fromUTF8 ("（溜まり分だけ遅延が増えます）"));
     }
 
@@ -7822,16 +7887,10 @@ public:
             menu.addItem (21, juce::String::fromUTF8 ("ダッキング（基本設定を開く）"));
             menu.addItem (22, juce::String::fromUTF8 ("音声同期（基本設定を開く）"));
             menu.addSeparator();
-            // ホットキー割り当て(v0.36): 選択中チャンネルへの操作キー
-            menu.addItem (11, juce::String::fromUTF8 ("M（ミュート）のキーを割り当て: 現在 ")
-                                   + muteHotkey);
-            menu.addItem (12, juce::String::fromUTF8 ("SOLOのキーを割り当て: 現在 ")
-                                   + soloHotkey);
-            menu.addItem (13, juce::String::fromUTF8 ("DIRECTのキーを割り当て: 現在 ")
-                                   + directHotkey);
-            // v0.37: 全体ホットキー(既定OFF)/スマホPAD/設定ファイル
-            menu.addItem (14, juce::String::fromUTF8 ("全体ホットキー（ゲーム中でも効く）⚠誤作動注意"),
-                          true, globalHotkeys);
+            // キー設定(v0.64.19): マスター✅一つ＋登録済みだけ裏画面操作
+            menu.addItem (14, juce::String::fromUTF8 ("キー設定…（裏画面でも使う）"));
+            menu.addItem (40, juce::String::fromUTF8 ("Stream Deck連携（同一PC内のみ）"),
+                          true, streamDeckEnabled);
             menu.addSeparator();
             menu.addItem (17, juce::String::fromUTF8 ("スマホPAD操作（同一Wi-Fi・トークン付きURL）"),
                           true, remoteRunning.load());
@@ -7921,7 +7980,10 @@ public:
                 ? juce::String::fromUTF8 ("プラグイン再スキャンを中止")
                 : juce::String::fromUTF8 ("プラグイン再スキャン"));
         else
+        {
             menu.addItem (5, juce::String::fromUTF8 ("使い方"));
+            menu.addItem (41, juce::String::fromUTF8 ("このソフトについて／ライセンス・クレジット"));
+        }
         return menu;
     }
     void menuItemSelected (int id, int) override
@@ -7943,8 +8005,9 @@ public:
         else if (id == 3) openPadWindow();
         else if (id == 4) scanPlugins();
         else if (id == 5) openTutorial();
-        else if (id >= 11 && id <= 13) beginHotkeyCapture (id - 11); // 0=M 1=SOLO 2=DIRECT
-        else if (id == 14) setGlobalHotkeys (! globalHotkeys); // v0.37
+        else if (id == 14) openKeySettings(); // v0.64.19
+        else if (id == 40) setStreamDeckEnabled (! streamDeckEnabled);
+        else if (id == 41) openAboutWindow();
         else if (id == 15) exportSettingsFile();
         else if (id == 16) importSettingsFile();
         else if (id == 17) { if (remoteRunning.load()) stopRemotePad(); else startRemotePad(); }
@@ -8007,7 +8070,7 @@ public:
                 text.setLineSpacing (1.15f); // v0.46 縦長に見えるため詰める
                 text.setIndents (16, 14);
                 text.setText (juce::String::fromUTF8 (
-                    "TVVSM（Tami Voice VST Stream Mixer）\n同じ処理済みの声を、ゲームにも配信にも届けるミキサーです。\n\n"
+                    "TVVSM\n同じ処理済みの声を、ゲームにも配信にも届けるミキサーです。\n\n"
                     "1) デバイスを選ぶ\n"
                     "「設定」→「設定（デバイス・遅延・出力分け）」→「デバイス」タブ。\n"
                     "一番上の「入力・出力を別々に選ぶ」で、入力デバイスと出力デバイス、"
@@ -8777,6 +8840,98 @@ public:
             juce::String::fromUTF8 (result.message.c_str()));
     }
 
+    // 版別確認アイコン描画(v0.64.18)。tools/make_verify_icon.py と
+    // 同じ幾何(角丸四角+図形+ドット+ストライプ)で描く。
+    void drawVerifyIcon (juce::Graphics& g, juce::Rectangle<int> bounds)
+    {
+        auto icon = bounds.removeFromLeft (32).withSizeKeepingCentre (30, 30);
+        drawVerifyIconArt (g, icon.toFloat());
+        g.setColour (ui::muted);
+        g.setFont (ui::fontCaptionBold());
+        g.drawText (juce::String ("v") + kAppVersion, bounds,
+                    juce::Justification::centredLeft);
+    }
+
+    // 初期化(v0.64.18): 消すのは設定ファイルだけ。APO/OBS/自動起動は
+    // 触らない(個別手順・管理者確認・再起動が要るため)。実行後は
+    // 自動保存を止め、再起動するまで今の設定のまま動く。
+    void confirmInitialize (bool withProfiles)
+    {
+        auto* alert = new juce::AlertWindow (
+            juce::String::fromUTF8 (withProfiles
+                ? "プロファイルも含めて初期化" : "設定だけ初期化"),
+            juce::String::fromUTF8 (
+                "次のファイルを削除します。元に戻せません。\n"
+                "・設定（settings.xml）\n"
+                "・プラグイン一覧キャッシュ（plugins.xml）\n")
+                + juce::String::fromUTF8 (withProfiles
+                    ? "・保存したプロファイル全部（profilesフォルダ）\n"
+                    : "・プロファイルは残ります\n")
+                + juce::String::fromUTF8 (
+                "\n触らないもの: APO導入状態／OBSプラグイン／自動起動"
+                "（アンインストール手順を見てください）\n"
+                "反映はTVVSMの再起動後です。再起動するまで自動保存は"
+                "止まります（今の設定でそのまま使えます）。\n\n"
+                "続けますか？"),
+            juce::AlertWindow::WarningIcon);
+        alert->addButton (juce::String::fromUTF8 ("初期化する"), 1);
+        alert->addButton (juce::String::fromUTF8 ("やめる"), 0);
+        alert->enterModalState (true,
+            juce::ModalCallbackFunction::create (
+                [this, alert, withProfiles] (int result)
+            {
+                delete alert;
+                if (result == 1) doInitialize (withProfiles);
+            }), false);
+    }
+    void doInitialize (bool withProfiles)
+    {
+        suppressAutosave = true; // 先に止めて削除後の復活を防ぐ
+        bool ok = true;
+        for (auto f : { autosaveFile(), cacheFile() })
+            if (f.existsAsFile()) ok = f.deleteFile() && ok;
+        if (withProfiles && profilesDir().isDirectory())
+            ok = profilesDir().deleteRecursively() && ok;
+        juce::AlertWindow::showMessageBoxAsync (
+            ok ? juce::AlertWindow::InfoIcon
+               : juce::AlertWindow::WarningIcon,
+            juce::String::fromUTF8 ("初期化"),
+            juce::String::fromUTF8 (ok
+                ? "削除しました。TVVSMを再起動すると初期状態で"
+                  "立ち上がります。"
+                : "一部削除できませんでした。TVVSMを閉じてから"
+                  "設定フォルダ（AppDataのLatencyProbe）を手で"
+                  "削除してください。"));
+    }
+    void confirmDisableAutoStart()
+    {
+        auto* alert = new juce::AlertWindow (
+            juce::String::fromUTF8 ("自動起動を解除"),
+            juce::String::fromUTF8 (
+                "Windows起動時にTVVSMが自動で立ち上がる登録を"
+                "解除します。設定やAPO/OBSには触りません。\n\n"
+                "続けますか？"),
+            juce::AlertWindow::QuestionIcon);
+        alert->addButton (juce::String::fromUTF8 ("解除する"), 1);
+        alert->addButton (juce::String::fromUTF8 ("やめる"), 0);
+        alert->enterModalState (true,
+            juce::ModalCallbackFunction::create ([this, alert] (int result)
+            {
+                delete alert;
+                if (result != 1) return;
+                const bool ok = applyAutoStart (false);
+                refreshAutoStartUi();
+                juce::AlertWindow::showMessageBoxAsync (
+                    ok ? juce::AlertWindow::InfoIcon
+                       : juce::AlertWindow::WarningIcon,
+                    juce::String::fromUTF8 ("自動起動を解除"),
+                    juce::String::fromUTF8 (ok
+                        ? "解除しました。"
+                        : "解除できませんでした。基本設定タブの"
+                          "「自動起動」でも切り替えられます。"));
+            }), false);
+    }
+
     // メイン設定窓(v0.30): デバイス設定・バッファ提案・遅延内訳を集約。
     // 部品そのものを移すので二重管理・同期ずれが無い。
     void openMainSettings()
@@ -8982,6 +9137,19 @@ public:
                                 area.removeFromTop (36));
                         }
                     }
+                    else if (mode == 4) // ライセンス(v0.64.18)
+                        owner.licenseNote.setBounds (area);
+                    else if (mode == 5) // アンインストール/初期化(v0.64.18)
+                    {
+                        auto buttons = area.removeFromBottom (52);
+                        owner.initSettingsButton.setBounds (
+                            buttons.removeFromLeft (240).reduced (2, 6));
+                        owner.initWithProfilesButton.setBounds (
+                            buttons.removeFromLeft (300).reduced (2, 6));
+                        owner.disableAutoStartButton.setBounds (
+                            buttons.reduced (2, 6));
+                        owner.uninstallNote.setBounds (area);
+                    }
                     else if (notePtr != nullptr)
                         notePtr->setBounds (area);
                 }
@@ -8995,6 +9163,8 @@ public:
                 latencyPagePtr = latencyPage;
                 busPagePtr = busPage;
                 auto* notePage = new Page (o, 3, &note, nullptr);
+                auto* licensePage = new Page (o, 4, nullptr, nullptr);
+                auto* uninstallPage = new Page (o, 5, nullptr, nullptr);
                 devicePage->addAndMakeVisible (owner.initialDeviceTitleLabel);
                 devicePage->addAndMakeVisible (owner.initialInputLabel);
                 devicePage->addAndMakeVisible (owner.initialInputTypeBox);
@@ -9083,7 +9253,7 @@ public:
                     "・VCバス=別の仮想ケーブル→Discordのマイク\n"
                     "・または出力分けタブ下部の「VCバスをAPOへ送る」で実マイク経由（仮想ケーブル不要。APOは同タブの「APOを導入」で入れる）\n"
                     "・仮想デバイスは一覧先頭に★で出る\n"
-                    "・見つからなければ仮想ケーブルの導入が必要（同梱なし）\n\n"
+                    "・仮想ケーブル方式を使う場合だけ仮想ケーブルの導入が必要（同梱なし）。OBS直結／APO送信では不要\n\n"
                     "【注意】\n"
                     "・未割当のバスは無音（APO送信ONのVCバスとOBS送信ONの配信バスは未割当でも届く）\n"
                     "・APO送信中は相手にVCバスの音が届く（VC送り0は無音）。入力が同じマイクの共有モード取得だとループするのでASIO等で。ハウリングしたらすぐOFF\n"
@@ -9098,6 +9268,81 @@ public:
                     "・配信／VCを「メインと同じ出力」にすると二重に聞こえる"),
                     false);
                 notePage->addAndMakeVisible (note);
+                // ライセンス(v0.64.18): 初期化の一つ左。全文は配布物の
+                // LICENSE / THIRD_PARTY_LICENSES.md が正。
+                for (auto* editor : { &o.licenseNote, &o.uninstallNote })
+                {
+                    editor->setMultiLine (true);
+                    editor->setReadOnly (true);
+                    editor->setScrollbarsShown (true);
+                    editor->setFont (ui::fontNote());
+                    editor->setLineSpacing (1.15f);
+                    editor->setIndents (16, 14);
+                    editor->setColour (juce::TextEditor::backgroundColourId,
+                                       ui::inset);
+                    editor->setColour (juce::TextEditor::textColourId,
+                                       ui::text);
+                }
+                o.licenseNote.setText (juce::String::fromUTF8 (
+                    "詳しくはヘルプ→「このソフトについて／ライセンス・クレジット」"
+                    "（公式確認画像・ロゴ・Special Thanks）を見てください。\n\n"
+                    "【ライセンス】\n"
+                    "TVVSMは GNU Affero General Public License v3.0"
+                    "（AGPLv3）の条件で公開します。利用・改変・再配布は"
+                    "AGPLv3に従ってください。全文は配布物の LICENSE、"
+                    "第三者コンポーネントは THIRD_PARTY_LICENSES.md が正です。\n\n"
+                    "【主な第三者コンポーネント】\n"
+                    "・JUCE 8.0.12（AGPLv3を選択）\n"
+                    "・Steinberg ASIO SDK（GPLv3を選択）／VST 3 SDK（MIT）\n"
+                    "・Rubber Band Library v4.0.0（GPLv3を選択）＋KissFFT（BSD系）\n"
+                    "・OBS Studio 30.2.3 ヘッダ（GPLv2以降。OBSプラグイン部）\n"
+                    "・MP3再生はJUCE同梱実装（JUCEのライセンス下）\n"
+                    "・FLAC／Ogg Vorbis（BSD系）、zlib／libpng／libjpeg等\n\n"
+                    "ASIO is a registered trademark of Steinberg Media "
+                    "Technologies GmbH.\n"
+                    "VST is a registered trademark of Steinberg Media Technologies GmbH.\n\n"
+                    "【本物確認】\n"
+                    "アプリ右上の確認アイコンとバージョンが、公式配布案内"
+                    "（BOOTH安定版／公式Discord／GitHub Releases）の画像・"
+                    "版と一致するか見てください。最終確認は公式案内の"
+                    "SHA-256ハッシュです。\n\n"
+                    "【ネットワーク】\n"
+                    "スマホPAD等は同一ローカルネットワーク内前提です。"
+                    "ルーターのポート開放で外部へ公開しないでください。"),
+                    false);
+                licensePage->addAndMakeVisible (o.licenseNote);
+                o.uninstallNote.setText (juce::String::fromUTF8 (
+                    "【アンインストール手順（全部消す）】\n"
+                    "1. 設定「出力分け」でVC用APOと再生APOを「元に戻す」"
+                    "（管理者確認が出ます。反映にはPC再起動が必要）\n"
+                    "2. 同タブでOBSプラグインを「取り外す」"
+                    "（OBS再起動が必要）\n"
+                    "3. 下の「自動起動を解除」を押す\n"
+                    "4. TVVSMを閉じ、TVVSM.exeを削除する\n"
+                    "5. 設定フォルダ AppData\\LatencyProbe を削除する"
+                    "（設定・プロファイル・プラグインキャッシュが消えます。"
+                    "残したい場合は先に設定をファイルへ書き出してください）\n"
+                    "6. PCを再起動する\n"
+                    "※ APOのDLLやログがProgram Files／ProgramDataに"
+                    "残る場合がありますが、「元に戻す」済みなら音には"
+                    "影響しません。\n\n"
+                    "【初期化（設定だけ戻す）】\n"
+                    "・「設定だけ初期化」: settings.xmlとplugins.xmlを削除。"
+                    "プロファイル・自動起動・APO・OBSは触りません\n"
+                    "・「プロファイルも含めて初期化」: 上記＋profiles全部を削除\n"
+                    "どちらも確認画面が出ます。反映は再起動後で、"
+                    "再起動するまで自動保存は止まります。"),
+                    false);
+                uninstallPage->addAndMakeVisible (o.uninstallNote);
+                o.initSettingsButton.onClick = [this]
+                    { owner.confirmInitialize (false); };
+                o.initWithProfilesButton.onClick = [this]
+                    { owner.confirmInitialize (true); };
+                o.disableAutoStartButton.onClick = [this]
+                    { owner.confirmDisableAutoStart(); };
+                uninstallPage->addAndMakeVisible (o.initSettingsButton);
+                uninstallPage->addAndMakeVisible (o.initWithProfilesButton);
+                uninstallPage->addAndMakeVisible (o.disableAutoStartButton);
                 tabs.setTabBarDepth (44); // v0.35 大きいタブ
                 for (auto* vp : { &deviceViewport, &latencyViewport, &busViewport })
                 {
@@ -9111,6 +9356,10 @@ public:
                 tabs.addTab (juce::String::fromUTF8 ("遅延"), ui::panel, &latencyViewport, false);
                 tabs.addTab (juce::String::fromUTF8 ("出力分け"), ui::panel, &busViewport, false);
                 tabs.addTab (juce::String::fromUTF8 ("説明"), ui::panel, notePage, true);
+                // ライセンス→アンインストール/初期化の順(v0.64.18 たみ指定)。
+                // 一番右がアンインストール/初期化、その一つ左がライセンス。
+                tabs.addTab (juce::String::fromUTF8 ("ライセンス"), ui::panel, licensePage, true);
+                tabs.addTab (juce::String::fromUTF8 ("アンインストール／初期化"), ui::panel, uninstallPage, true);
                 addAndMakeVisible (tabs);
                 // タブ切替で表示されたViewportにもページ幅/高さを合わせ直す
                 // (別タブ表示中に窓を変えた場合の取り残し防止)。
@@ -10159,36 +10408,92 @@ public:
         }
         if (slot.kind == SlotKind::noise)
         {
-            // 低遅延ノイズ抑制: ノイズフロアをゆっくり追跡し、SNRで柔らかく下げる
+            // 低遅延ノイズ抑制(v0.64.19で強化): FFTを使わず0サンプル遅延の
+            // 4帯域分割(250Hz/1kHz/4kHz)で、帯域ごとにノイズフロアを
+            // 追跡して下げる。ファンの低域やキーボードの高域だけを強く
+            // 下げ、声の帯域が開いている間も他帯域は抑えられる。
+            // params[0]=強さ%（既定60） params[1]=最大低減dB（既定18、
+            // 旧設定0は18として移行。既存の強さ値は変えない）
             const float amount = juce::jlimit (0.0f, 1.0f, p (0) / 100.0f);
-            // v0.33: 係数はブロック内定数なのでサンプル毎のexpを外へ
-            const float floorFast = std::exp (-1.0f / (0.3f * (float) sr));
-            const float floorMid  = std::exp (-1.0f / (2.0f * (float) sr));
-            const float floorSlow = std::exp (-1.0f / (180.0f * (float) sr));
-            const float envAtk = std::exp (-1.0f / (0.005f * (float) sr));
-            const float envRel = std::exp (-1.0f / (0.100f * (float) sr));
-            const float gc = std::exp (-1.0f / (0.020f * (float) sr));
+            const float maxRedDb = p (1) > 0.0f
+                ? juce::jlimit (6.0f, 30.0f, p (1)) : 18.0f;
+            const float minGain = juce::Decibels::decibelsToGain (
+                -maxRedDb * std::pow (amount, 1.15f));
+            auto lpCoeff = [sr] (float hz)
+            { return 1.0f - std::exp (-2.0f * juce::MathConstants<float>::pi
+                                      * hz / (float) sr); };
+            const float c250 = lpCoeff (250.0f);
+            const float c1k = lpCoeff (1000.0f);
+            const float c4k = lpCoeff (4000.0f);
+            const float floorLearn = std::exp (-1.0f / (0.8f * (float) sr));
+            const float floorMid = std::exp (-1.0f / (8.0f * (float) sr));
+            const float floorFreeze = std::exp (-1.0f / (120.0f * (float) sr));
+            const float envAtk = std::exp (-1.0f / (0.003f * (float) sr));
+            const float envRel = std::exp (-1.0f / (0.090f * (float) sr));
+            const float gainOpen = std::exp (-1.0f / (0.004f * (float) sr));
+            const float gainClose = std::exp (-1.0f / (0.110f * (float) sr));
+            const int holdSamples = (int) (0.070 * sr);
+            slot.noiseInitSamples = juce::jmin ((int) sr,
+                                                slot.noiseInitSamples + num);
             for (int i = 0; i < num; ++i)
             {
-                float x[2] = { view.getSample (0, i), view.getSample (1, i) };
-                const float level = juce::jmax (std::abs (x[0]), std::abs (x[1]));
-                // 声が入っている間にフロアを速く上げると、持続音そのものを
-                // ノイズと誤認して数秒で声を沈めてしまう。静かな時だけ素早く
-                // 学習し、大きい音の間はほぼ保持する（環境ノイズ自体の
-                // 変化には数分スケールでゆっくり追従）。
-                const float coeff = level < slot.noiseFloor ? floorFast
-                                  : level < slot.noiseFloor * 3.0f ? floorMid
-                                  : floorSlow;
-                slot.noiseFloor = juce::jlimit (1.0e-5f, 0.5f,
-                    coeff * slot.noiseFloor + (1.0f - coeff) * level);
-                const float ec = level > slot.env ? envAtk : envRel;
-                slot.env = ec * slot.env + (1.0f - ec) * level;
-                const float snr = slot.env / juce::jmax (slot.noiseFloor * 2.0f, 1.0e-6f);
-                const float target = juce::jlimit (0.0f, 1.0f, snr * snr / (1.0f + snr * snr));
-                const float gTarget = 1.0f - amount * (1.0f - target);
-                slot.smoothedGain = gc * slot.smoothedGain + (1.0f - gc) * gTarget;
-                view.setSample (0, i, x[0] * slot.smoothedGain);
-                view.setSample (1, i, x[1] * slot.smoothedGain);
+                float bands[2][4];
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const float x = view.getSample (ch, i);
+                    // 相補分割: 全帯域ゲインが同じなら元の音へ戻る
+                    // チャンネルごとの分割はbqStateの未使用枠をLP状態に使う
+                    auto& st0 = slot.bqState[(size_t) ch][20];
+                    auto& st1 = slot.bqState[(size_t) ch][21];
+                    auto& st2 = slot.bqState[(size_t) ch][22];
+                    st0.y1 += c250 * (x - st0.y1);
+                    const float rest1 = x - st0.y1;
+                    st1.y1 += c1k * (rest1 - st1.y1);
+                    const float rest2 = rest1 - st1.y1;
+                    st2.y1 += c4k * (rest2 - st2.y1);
+                    bands[ch][0] = st0.y1;
+                    bands[ch][1] = st1.y1;
+                    bands[ch][2] = st2.y1;
+                    bands[ch][3] = rest2 - st2.y1;
+                }
+                float gains[4];
+                for (int b = 0; b < 4; ++b)
+                {
+                    const float level = juce::jmax (
+                        std::abs (bands[0][b]), std::abs (bands[1][b]));
+                    auto& floor = slot.noiseBandFloor[(size_t) b];
+                    auto& env = slot.noiseBandEnv[(size_t) b];
+                    const float ec = level > env ? envAtk : envRel;
+                    env = ec * env + (1.0f - ec) * level;
+                    // 声の間はフロアをほぼ凍結し、静かな時だけ学習する。
+                    // 持続音をノイズと誤認して声を沈めるのを防ぐ。
+                    const bool initBoost = slot.noiseInitSamples < (int) sr
+                                           && env < 0.02f;
+                    const float fc = initBoost || env < floor * 1.8f ? floorLearn
+                                   : env < floor * 4.0f ? floorMid
+                                                        : floorFreeze;
+                    floor = juce::jlimit (1.0e-5f, 0.5f,
+                        fc * floor + (1.0f - fc) * env);
+                    const float snr = env / juce::jmax (floor * 1.7f, 1.0e-6f);
+                    const float snr2 = snr * snr;
+                    const float open = (snr2 * snr2) / (1.0f + snr2 * snr2);
+                    if (open > 0.8f)
+                        slot.noiseBandHold[(size_t) b] = holdSamples;
+                    else if (slot.noiseBandHold[(size_t) b] > 0)
+                        --slot.noiseBandHold[(size_t) b];
+                    const float heldOpen = slot.noiseBandHold[(size_t) b] > 0
+                        ? juce::jmax (open, 0.85f) : open;
+                    const float target = minGain
+                        + (1.0f - minGain) * heldOpen;
+                    auto& gain = slot.noiseBandGain[(size_t) b];
+                    const float gc = target > gain ? gainOpen : gainClose;
+                    gain = gc * gain + (1.0f - gc) * target;
+                    gains[b] = gain;
+                }
+                for (int ch = 0; ch < 2; ++ch)
+                    view.setSample (ch, i,
+                        bands[ch][0] * gains[0] + bands[ch][1] * gains[1]
+                        + bands[ch][2] * gains[2] + bands[ch][3] * gains[3]);
             }
             return;
         }
@@ -11555,8 +11860,10 @@ public:
         // 設定窓へ移っているinfoLabelには触らない。
         if (infoLabel.getParentComponent() == this)
             infoLabel.setBounds ({});
-        {   // 状態行: お知らせ/エラー/SOLO状態だけ
+        {   // 状態行: お知らせ/エラー/SOLO状態。右端は版別確認アイコン+
+            // 版表示(v0.64.18)。配布案内の画像と見比べる場所なので常時出す。
             auto bar = area.removeFromTop (36);
+            verifyIconBounds = bar.removeFromRight (170);
             soloStatusLabel.setBounds (bar);
             area.removeFromTop (4);
         }
@@ -12049,6 +12356,9 @@ public:
         }
         if (clip.intersects (mainQuickBounds))
             paintQuickButtons (g, mainQuickBounds, false);
+        if (! verifyIconBounds.isEmpty()
+            && clip.intersects (verifyIconBounds))
+            drawVerifyIcon (g, verifyIconBounds);
         if (miniPlayerShown && ! miniSeekBar.getBounds().isEmpty())
         {
             auto bar = juce::Rectangle<int> (14, miniSeekBar.getY() - 4,
@@ -12550,6 +12860,13 @@ private:
         root->setAttribute ("soloHotkey", soloHotkey);
         root->setAttribute ("directHotkey", directHotkey);
         root->setAttribute ("globalHotkeys", globalHotkeys); // v0.37 既定OFF
+        root->setAttribute ("keyConfigV2", true); // v0.64.19 登録許可リスト形式
+        root->setAttribute ("muteKeyRegistered", hotkeyRegistered[0]);
+        root->setAttribute ("soloKeyRegistered", hotkeyRegistered[1]);
+        root->setAttribute ("directKeyRegistered", hotkeyRegistered[2]);
+        root->setAttribute ("muteTargetChannel", muteTargetChannel);
+        root->setAttribute ("muteTargetLayer", muteTargetLayer);
+        root->setAttribute ("streamDeckEnabled", streamDeckEnabled);
         root->setAttribute ("feedTargetFactor", (double) feedTargetFactor.load());
         root->setAttribute ("initialInputChannelL", initialInputChannelL.load());
         root->setAttribute ("initialInputChannelR", initialInputChannelR.load());
@@ -12756,6 +13073,10 @@ private:
             qel->setAttribute ("colour", (int) def.colourArgb);
             qel->setAttribute ("empty", def.empty);
             qel->setAttribute ("hotkey", def.hotkey); // v0.36
+            qel->setAttribute ("stableId", def.stableId); // v0.64.19
+            qel->setAttribute ("keyConfigRegistered", def.keyConfigRegistered);
+            qel->setAttribute ("keyToggleMomentary", def.keyToggleMomentary);
+            qel->setAttribute ("keyMinOnMs", def.keyMinOnMs);
             // 対象は「ch:バス:位置」で保存（IDは起動ごとに変わるため。
             // バス 0=共通 1=耳だけ 2=配信だけ 3=VCだけ。旧形式「ch:位置」
             // は読込側で共通として扱う v0.64.5）
@@ -12837,6 +13158,16 @@ private:
                 setQuickTargets (quickButtons[(size_t) idx], false, true);
         remotePressedIndices.clear();
         remotePressedAtMs.clear();
+        for (int idx : streamDeckPressedIndices)
+            if (idx >= 0 && idx < (int) quickButtons.size())
+                setQuickTargets (quickButtons[(size_t) idx], false, true);
+        streamDeckPressedIndices.clear();
+        streamDeckPressedAtMs.clear();
+        for (int idx : toggledMomentaryIndices)
+            if (idx >= 0 && idx < (int) quickButtons.size())
+                setQuickTargets (quickButtons[(size_t) idx], false, true);
+        toggledMomentaryIndices.clear();
+        hotkeyPressedAtMs.clear();
         pressedQuickIndex = -1; dragQuickIndex = -1; dragHoverQuickIndex = -1; momentarySlotId = -1;
         mergeBaseIndex = -1; mergeSelectedIndices.clear();
         // ホットキーの一時状態も持ち越さない(v0.36.1。押下中・割り当て
@@ -12913,6 +13244,15 @@ private:
         soloHotkey   = root.getStringAttribute ("soloHotkey", "S");
         directHotkey = root.getStringAttribute ("directHotkey", "D");
         globalHotkeys = root.getBoolAttribute ("globalHotkeys", false); // v0.37
+        keyConfigMigratedFromLegacy = ! root.getBoolAttribute ("keyConfigV2", false);
+        hotkeyRegistered[0] = root.getBoolAttribute ("muteKeyRegistered", false);
+        hotkeyRegistered[1] = root.getBoolAttribute ("soloKeyRegistered", false);
+        hotkeyRegistered[2] = root.getBoolAttribute ("directKeyRegistered", false);
+        muteTargetChannel = juce::jlimit (-1, maxChannels - 1,
+            root.getIntAttribute ("muteTargetChannel", -1));
+        muteTargetLayer = juce::jlimit (-1, 3,
+            root.getIntAttribute ("muteTargetLayer", -1));
+        streamDeckEnabled = root.getBoolAttribute ("streamDeckEnabled", false);
         {   // 音声ファイル再生(v0.39)。旧設定に無ければ空のまま。
             // 復元時は自動再生しない（開いた瞬間に鳴らさない）。
             playerPlaying.store (false);
@@ -13235,6 +13575,9 @@ private:
                     vals.addTokens (fel->getStringAttribute ("params"), ",", "");
                     for (int i = 0; i < juce::jmin (40, vals.size()); ++i)
                         slot->params[(size_t) i].store (vals[i].getFloatValue());
+                    if (slot->kind == SlotKind::noise
+                        && slot->params[1].load() <= 0.0f)
+                        slot->params[1].store (18.0f); // 旧設定の表示ずれ防止
                 }
                 slot->id = nextSlotId++;
                 {
@@ -13320,6 +13663,11 @@ private:
             def.colourArgb = (juce::uint32) qel->getIntAttribute ("colour", 0);
             def.empty = qel->getBoolAttribute ("empty", false);
             def.hotkey = qel->getStringAttribute ("hotkey"); // v0.36
+            def.stableId = qel->getStringAttribute ("stableId"); // v0.64.19
+            def.keyConfigRegistered = qel->getBoolAttribute ("keyConfigRegistered", false);
+            def.keyToggleMomentary = qel->getBoolAttribute ("keyToggleMomentary", false);
+            def.keyMinOnMs = juce::jlimit (0, 1000,
+                qel->getIntAttribute ("keyMinOnMs", 300));
             juce::StringArray refs;
             refs.addTokens (qel->getStringAttribute ("targets"), ",", "");
             for (auto& ref : refs)
@@ -13372,6 +13720,18 @@ private:
                 }
             }
             quickButtons.push_back (std::move (def));
+        }
+        ensureQuickStableIds(); // v0.64.19
+        if (keyConfigMigratedFromLegacy)
+        {
+            // 旧全体ONはクイック/PADだけ登録を引き継ぎ、M/SOLO/DIRECTは
+            // FPS誤作動防止のため未登録にする(v0.64.19)。
+            for (auto& def : quickButtons)
+                def.keyConfigRegistered = globalHotkeys && ! def.empty
+                                          && def.hotkey.isNotEmpty();
+            hotkeyRegistered[0] = hotkeyRegistered[1] = hotkeyRegistered[2] = false;
+            if (globalHotkeys) pendingKeyConfigMigrationNotice = true;
+            keyConfigMigratedFromLegacy = false;
         }
         // 要素が無いchは前設定を持ち越さず初期状態へ(v0.29.1)
         for (int c = 0; c < channelCount(); ++c)
@@ -13428,6 +13788,13 @@ private:
         lastCheapSignature.clear();
         loadMuteGate.store (false);
         loadingState = false;
+        updateFastHotkeyTimer();
+        if (streamDeckEnabled && ! streamDeckRunning.load())
+            startStreamDeckLink();
+        if (! streamDeckEnabled && streamDeckRunning.load())
+            stopStreamDeckLink();
+        sendStreamDeckState (true);
+        if (keySettingsRefresh) keySettingsRefresh();
         return failures;
     }
 
@@ -13457,7 +13824,7 @@ private:
     // 全保存（VST状態blob取得込み）。戻り値: 書けた/書く必要がなかった=true
     bool saveAutosaveNow()
     {
-        if (loadingState) return false;
+        if (loadingState || suppressAutosave) return false; // v0.64.18 初期化後
         auto xml = createStateXml();
         const auto text = xml->toString();
         if (text == lastAutosavedText)
@@ -13922,6 +14289,1154 @@ private:
                              juce::dontSendNotification);
     }
 
+    // ===== キー設定・About・Stream Deck連携(v0.64.19テスト版) =====
+    // 裏画面操作はマスター✅一つ＋コンフィグ登録済みだけの許可リスト。
+    // 未登録のM/S/Dやクイック/PADは、ゲーム中に押しても動かない。
+    void ensureQuickStableIds()
+    {
+        std::set<juce::String> used;
+        for (auto& def : quickButtons)
+        {
+            if (def.empty) { def.stableId.clear(); continue; }
+            if (def.stableId.isEmpty() || used.count (def.stableId) > 0)
+                def.stableId = juce::Uuid().toString();
+            used.insert (def.stableId);
+        }
+    }
+    int registeredKeyCount() const
+    {
+        int n = 0;
+        for (bool b : hotkeyRegistered) if (b) ++n;
+        for (auto& def : quickButtons)
+            if (! def.empty && def.keyConfigRegistered && def.hotkey.isNotEmpty()) ++n;
+        return n;
+    }
+    juce::StringArray riskyRegisteredKeys() const
+    {
+        juce::StringArray out;
+        auto check = [&out] (const juce::String& name, const juce::String& desc, bool reg)
+        {
+            if (! reg || desc.isEmpty()) return;
+            if (! desc.containsChar ('+') && desc.length() <= 2)
+                out.add (name + "（" + desc + "）");
+        };
+        check (juce::String::fromUTF8 ("ミュート"), muteHotkey, hotkeyRegistered[0]);
+        check ("SOLO", soloHotkey, hotkeyRegistered[1]);
+        check ("DIRECT", directHotkey, hotkeyRegistered[2]);
+        for (auto& def : quickButtons)
+            check (def.name, def.hotkey, def.keyConfigRegistered);
+        return out;
+    }
+    void releaseAllKeyMomentary()
+    {
+        std::vector<int> targets = pressedHotkeyIndices;
+        for (int idx : toggledMomentaryIndices)
+            if (std::find (targets.begin(), targets.end(), idx) == targets.end())
+                targets.push_back (idx);
+        pressedHotkeyIndices.clear();
+        toggledMomentaryIndices.clear();
+        hotkeyPressedAtMs.clear();
+        globalDownDescs.clear();
+        for (int idx : targets)
+            if (idx >= 0 && idx < (int) quickButtons.size())
+                releaseQuickMomentary (idx, 1);
+        refreshQuick();
+    }
+    void setGlobalHotkeys (bool on)
+    {
+        globalHotkeys = on;
+        globalDownDescs.clear();
+        updateFastHotkeyTimer();
+        if (! on) releaseAllKeyMomentary();
+        if (on)
+        {
+            juce::String msg = juce::String::fromUTF8 (
+                "裏画面でも使う設定をONにしました。\n"
+                "動くのはキーコンフィグに登録済みの項目だけです。\n"
+                "未登録のM/S/Dやクイック/PADは、ゲーム中に押しても動きません。");
+            if (registeredKeyCount() == 0)
+                msg += juce::String::fromUTF8 (
+                    "\n\n⚠ 登録済みが0件のため、今は何も動きません。"
+                    "使いたい項目の「登録」に✅を入れてください。");
+            const auto risky = riskyRegisteredKeys();
+            if (! risky.isEmpty())
+                msg += juce::String::fromUTF8 (
+                    "\n\n⚠ 単独の英字などが登録されています。ゲームでも使うキーなら誤作動します:\n・")
+                    + risky.joinIntoString (juce::String::fromUTF8 ("\n・"))
+                    + juce::String::fromUTF8 (
+                        "\n\nF13〜F24、テンキー、Stream Deck、フットペダルなどの"
+                        "単独キーがおすすめです。");
+            juce::AlertWindow::showMessageBoxAsync (
+                juce::AlertWindow::InfoIcon,
+                juce::String::fromUTF8 ("裏画面でも使う"), msg);
+        }
+        soloStatusLabel.setText (juce::String::fromUTF8 (on
+            ? "裏画面でも使う：ON（登録済みだけ効きます）"
+            : "裏画面でも使う：OFF（アプリが手前の時だけ効きます）"),
+            juce::dontSendNotification);
+        if (keySettingsRefresh) keySettingsRefresh();
+        saveAutosaveNow();
+    }
+    void updateFastHotkeyTimer()
+    {
+        if ((globalHotkeys && registeredKeyCount() > 0)
+            || ! pressedHotkeyIndices.empty()
+            || ! streamDeckPressedIndices.empty())
+            fastHotkeyTimer.startTimer (8);
+        else
+            fastHotkeyTimer.stopTimer();
+    }
+    void applyMuteHotkey()
+    {
+        if (muteTargetChannel >= channelCount())
+        {
+            soloStatusLabel.setText (juce::String::fromUTF8 (
+                "⚠ Mの対象chが現在のチャンネル数を超えているため、ミュートしませんでした"),
+                juce::dontSendNotification);
+            return;
+        }
+        const int c = muteTargetChannel >= 0 ? muteTargetChannel
+            : juce::jlimit (0, channelCount() - 1, fxChannel);
+        auto& ch = channels[(size_t) c];
+        if (muteTargetLayer == 3) // 全バス
+        {
+            const bool anyOn = ! ch.busMutedAt (0) || ! ch.busMutedAt (1)
+                               || ! ch.busMutedAt (2);
+            for (int layer = 0; layer < 3; ++layer)
+                ch.busMuted[(size_t) layer].store (anyOn);
+            refreshFaderLayer();
+            saveAutosaveNow();
+            return;
+        }
+        const int layer = muteTargetLayer >= 0 ? muteTargetLayer
+                                               : faderLayer.load();
+        if (c == fxChannel && layer == faderLayer.load())
+            ch.muteButton.setToggleState (! ch.busMutedAt (layer),
+                                          juce::sendNotification);
+        else
+        {
+            ch.busMuted[(size_t) layer].store (! ch.busMutedAt (layer));
+            refreshFaderLayer();
+            saveAutosaveNow();
+        }
+    }
+    void dispatchRegisteredHotkeyDesc (const juce::String& desc)
+    {
+        for (int i = 0; i < (int) quickButtons.size(); ++i)
+        {
+            const auto& def = quickButtons[(size_t) i];
+            if (! def.empty && def.keyConfigRegistered && def.hotkey == desc)
+            { pressQuickKey (i); return; }
+        }
+        const int c = juce::jlimit (0, channelCount() - 1, fxChannel);
+        auto& ch = channels[(size_t) c];
+        if (hotkeyRegistered[0] && desc == muteHotkey && desc.isNotEmpty())
+            applyMuteHotkey();
+        else if (hotkeyRegistered[1] && desc == soloHotkey && desc.isNotEmpty())
+            ch.soloButton.setToggleState (! ch.solo.load(), juce::sendNotification);
+        else if (hotkeyRegistered[2] && desc == directHotkey && desc.isNotEmpty())
+            ch.directButton.setToggleState (! ch.direct.load(), juce::sendNotification);
+    }
+    void pressQuickKey (int index)
+    {
+        if (index < 0 || index >= (int) quickButtons.size()) return;
+        const auto& def = quickButtons[(size_t) index];
+        if (def.empty) return;
+        if (quickIsMomentary (def) && def.keyToggleMomentary)
+        {
+            const bool was = std::find (toggledMomentaryIndices.begin(),
+                                        toggledMomentaryIndices.end(), index)
+                             != toggledMomentaryIndices.end();
+            if (was)
+            {
+                toggledMomentaryIndices.erase (
+                    std::remove (toggledMomentaryIndices.begin(),
+                                 toggledMomentaryIndices.end(), index),
+                    toggledMomentaryIndices.end());
+                releaseQuickMomentary (index, 4);
+            }
+            else
+            {
+                setQuickTargets (def, true, true);
+                toggleQuickLatchTargets (def); // 合成のラッチ分も動かす
+                toggledMomentaryIndices.push_back (index);
+            }
+            refreshQuick();
+            return;
+        }
+        hotkeyPressedAtMs[index] = juce::Time::getMillisecondCounter();
+        pressQuickIndex (index);
+        updateFastHotkeyTimer();
+    }
+    void resetOneKeyConfig (int kind, int quickIndex)
+    {
+        // kind 0=M 1=SOLO 2=DIRECT 3=クイック
+        if (kind == 3)
+        {
+            if (quickIndex < 0 || quickIndex >= (int) quickButtons.size()) return;
+            releaseAllKeyMomentary();
+            auto& def = quickButtons[(size_t) quickIndex];
+            def.hotkey.clear();
+            def.keyConfigRegistered = false;
+            def.keyToggleMomentary = false;
+            def.keyMinOnMs = 300;
+        }
+        else
+        {
+            auto& slot = kind == 0 ? muteHotkey : kind == 1 ? soloHotkey : directHotkey;
+            slot = kind == 0 ? "M" : kind == 1 ? "S" : "D";
+            juce::StringArray removedFrom;
+            for (auto& def : quickButtons)
+                if (! def.empty && def.hotkey == slot)
+                {
+                    removedFrom.add (def.name);
+                    def.hotkey.clear();
+                    def.keyConfigRegistered = false;
+                }
+            const juce::String* fixed[3] = { &muteHotkey, &soloHotkey, &directHotkey };
+            for (int i = 0; i < 3; ++i)
+                if (i != kind && *fixed[i] == slot)
+                {
+                    removedFrom.add (i == 0 ? juce::String::fromUTF8 ("ミュート")
+                                     : i == 1 ? "SOLO" : "DIRECT");
+                    auto& other = i == 0 ? muteHotkey : i == 1 ? soloHotkey : directHotkey;
+                    other.clear();
+                    hotkeyRegistered[(size_t) i] = false;
+                }
+            if (! removedFrom.isEmpty())
+                soloStatusLabel.setText (
+                    juce::String::fromUTF8 ("リセットしたキーと重なっていた")
+                    + removedFrom.joinIntoString (juce::String::fromUTF8 ("・"))
+                    + juce::String::fromUTF8 ("の割り当てを外しました"),
+                    juce::dontSendNotification);
+            hotkeyRegistered[(size_t) kind] = false;
+            if (kind == 0) { muteTargetChannel = -1; muteTargetLayer = -1; }
+        }
+        updateFastHotkeyTimer();
+        refreshQuick();
+        if (keySettingsRefresh) keySettingsRefresh();
+        saveAutosaveNow();
+    }
+    void resetAllKeyConfig()
+    {
+        juce::AlertWindow::showOkCancelBox (
+            juce::AlertWindow::WarningIcon,
+            juce::String::fromUTF8 ("キー設定を全部リセット"),
+            juce::String::fromUTF8 (
+                "M/S/Dを既定に戻し、クイック/PADのキー割り当てと登録を"
+                "すべて消し、「裏画面でも使う」をOFFにします。\n"
+                "ボタン自体、FX、音声設定は消えません。"),
+            juce::String::fromUTF8 ("リセットする"),
+            juce::String::fromUTF8 ("やめる"), nullptr,
+            juce::ModalCallbackFunction::create ([this] (int result)
+            {
+                if (result != 1) return;
+                releaseAllKeyMomentary();
+                muteHotkey = "M"; soloHotkey = "S"; directHotkey = "D";
+                hotkeyRegistered = { false, false, false };
+                muteTargetChannel = -1; muteTargetLayer = -1;
+                for (auto& def : quickButtons)
+                {
+                    def.hotkey.clear();
+                    def.keyConfigRegistered = false;
+                    def.keyToggleMomentary = false;
+                    def.keyMinOnMs = 300;
+                }
+                globalHotkeys = false;
+                updateFastHotkeyTimer();
+                refreshQuick();
+                if (keySettingsRefresh) keySettingsRefresh();
+                saveAutosaveNow();
+                soloStatusLabel.setText (
+                    juce::String::fromUTF8 ("キー設定を全部リセットしました"),
+                    juce::dontSendNotification);
+            }));
+    }
+    void openKeySettings()
+    {
+        if (keySettingsWindow != nullptr)
+        {
+            keySettingsWindow->setVisible (true);
+            keySettingsWindow->toFront (true);
+            if (keySettingsRefresh) keySettingsRefresh();
+            return;
+        }
+        struct Content : public juce::Component
+        {
+            MainComponent& owner;
+            juce::ToggleButton master {
+                juce::String::fromUTF8 ("裏画面でも使う（コンフィグ登録済みだけ）") };
+            juce::Label guide;
+            juce::Viewport viewport;
+            juce::Component rowsHolder;
+            juce::TextButton resetAll {
+                juce::String::fromUTF8 ("全部リセット") };
+            juce::TextButton closeButton {
+                juce::String::fromUTF8 ("閉じる") };
+            struct Row
+            {
+                juce::Label name, key;
+                juce::TextButton assign { juce::String::fromUTF8 ("割り当て") };
+                juce::TextButton clear { juce::String::fromUTF8 ("解除") };
+                juce::ToggleButton registered {
+                    juce::String::fromUTF8 ("登録") };
+                juce::ToggleButton toggleMode {
+                    juce::String::fromUTF8 ("押すたび切替") };
+                juce::ComboBox minOn;
+                juce::TextButton reset { juce::String::fromUTF8 ("リセット") };
+                int kind = 0, quickIndex = -1;
+                juce::String stableId;
+            };
+            std::vector<std::unique_ptr<Row>> rows;
+            juce::Label muteTargetLabel;
+            juce::ComboBox muteChannelBox, muteLayerBox;
+            explicit Content (MainComponent& o) : owner (o)
+            {
+                setSize (980, 720);
+                setWantsKeyboardFocus (true);
+                addKeyListener (&owner);
+                guide.setText (juce::String::fromUTF8 (
+                    "✅は上の一つだけです。裏画面で動かしたい項目に「登録」を入れてください。"
+                    "未登録のM/S/D・クイック/PADはゲーム中に押しても動きません。"
+                    "アンラッチは「押すたび切替」にもできます。"),
+                    juce::dontSendNotification);
+                guide.setJustificationType (juce::Justification::centredLeft);
+                addAndMakeVisible (master);
+                addAndMakeVisible (guide);
+                viewport.setViewedComponent (&rowsHolder, false);
+                viewport.setScrollBarsShown (true, false);
+                addAndMakeVisible (viewport);
+                addAndMakeVisible (muteTargetLabel);
+                addAndMakeVisible (muteChannelBox);
+                addAndMakeVisible (muteLayerBox);
+                addAndMakeVisible (resetAll);
+                addAndMakeVisible (closeButton);
+                master.onClick = [this]
+                { owner.setGlobalHotkeys (master.getToggleState()); };
+                resetAll.onClick = [this] { owner.resetAllKeyConfig(); };
+                closeButton.onClick = [this]
+                {
+                    if (auto* w = findParentComponentOfClass<juce::DocumentWindow>())
+                        w->setVisible (false);
+                };
+                muteTargetLabel.setText (juce::String::fromUTF8 ("Mの対象"),
+                                         juce::dontSendNotification);
+                muteChannelBox.onChange = [this]
+                {
+                    owner.muteTargetChannel = muteChannelBox.getSelectedId() - 2;
+                    owner.saveAutosaveNow();
+                };
+                muteLayerBox.onChange = [this]
+                {
+                    owner.muteTargetLayer = muteLayerBox.getSelectedId() - 2;
+                    owner.saveAutosaveNow();
+                };
+                owner.keySettingsRefresh = [safe = juce::Component::SafePointer<Content> (this)]
+                {
+                    juce::MessageManager::callAsync ([safe]
+                    { if (safe != nullptr) safe->rebuild(); });
+                };
+                rebuild();
+            }
+            ~Content() override { owner.keySettingsRefresh = nullptr; }
+            void rebuild()
+            {
+                master.setToggleState (owner.globalHotkeys,
+                                       juce::dontSendNotification);
+                rows.clear();
+                auto validRow = [this] (Row* rp)
+                {
+                    if (rp->kind != 3) return true;
+                    return rp->quickIndex >= 0
+                        && rp->quickIndex < (int) owner.quickButtons.size()
+                        && owner.quickButtons[(size_t) rp->quickIndex].stableId
+                               == rp->stableId;
+                };
+                auto addRow = [this, validRow] (int kind, int qi, const juce::String& name,
+                                      const juce::String& key, bool reg,
+                                      bool momentary, bool toggleMode, int minOn)
+                {
+                    auto row = std::make_unique<Row>();
+                    row->kind = kind; row->quickIndex = qi;
+                    if (kind == 3 && qi >= 0
+                        && qi < (int) owner.quickButtons.size())
+                        row->stableId = owner.quickButtons[(size_t) qi].stableId;
+                    row->name.setText (name, juce::dontSendNotification);
+                    row->key.setText (key.isEmpty()
+                        ? juce::String::fromUTF8 ("（未割り当て）") : key,
+                        juce::dontSendNotification);
+                    row->registered.setToggleState (reg,
+                                                   juce::dontSendNotification);
+                    row->toggleMode.setToggleState (toggleMode,
+                                                    juce::dontSendNotification);
+                    row->toggleMode.setEnabled (momentary);
+                    row->minOn.addItem (juce::String::fromUTF8 ("最小ON 0ms"), 1);
+                    row->minOn.addItem (juce::String::fromUTF8 ("最小ON 300ms"), 2);
+                    row->minOn.addItem (juce::String::fromUTF8 ("最小ON 500ms"), 3);
+                    row->minOn.setSelectedId (minOn >= 500 ? 3 : minOn > 0 ? 2 : 1,
+                                              juce::dontSendNotification);
+                    row->minOn.setEnabled (momentary);
+                    for (auto* c : { (juce::Component*) &row->name,
+                                     (juce::Component*) &row->key,
+                                     (juce::Component*) &row->assign,
+                                     (juce::Component*) &row->clear,
+                                     (juce::Component*) &row->registered,
+                                     (juce::Component*) &row->toggleMode,
+                                     (juce::Component*) &row->minOn,
+                                     (juce::Component*) &row->reset })
+                        rowsHolder.addAndMakeVisible (c);
+                    Row* rp = row.get();
+                    rp->assign.onClick = [this, rp, validRow]
+                    {
+                        if (! validRow (rp)) { if (owner.keySettingsRefresh) owner.keySettingsRefresh(); return; }
+                        owner.hotkeyCaptureQuickIndex = rp->quickIndex;
+                        owner.beginHotkeyCapture (rp->kind);
+                    };
+                    rp->clear.onClick = [this, rp, validRow]
+                    {
+                        if (! validRow (rp)) { if (owner.keySettingsRefresh) owner.keySettingsRefresh(); return; }
+                        owner.releaseAllKeyMomentary();
+                        if (rp->kind == 3)
+                        {
+                            auto& def = owner.quickButtons[(size_t) rp->quickIndex];
+                            def.hotkey.clear();
+                            def.keyConfigRegistered = false;
+                        }
+                        else
+                        {
+                            auto& slot = rp->kind == 0 ? owner.muteHotkey
+                                       : rp->kind == 1 ? owner.soloHotkey
+                                                       : owner.directHotkey;
+                            slot.clear();
+                            owner.hotkeyRegistered[(size_t) rp->kind] = false;
+                        }
+                        owner.updateFastHotkeyTimer();
+                        owner.refreshQuick();
+                        owner.saveAutosaveNow();
+                        if (owner.keySettingsRefresh)
+                            owner.keySettingsRefresh(); // 実行中行を同期破棄しない
+                    };
+                    rp->registered.onClick = [this, rp, validRow]
+                    {
+                        if (! validRow (rp)) { if (owner.keySettingsRefresh) owner.keySettingsRefresh(); return; }
+                        const bool on = rp->registered.getToggleState();
+                        if (rp->kind == 3)
+                            owner.quickButtons[(size_t) rp->quickIndex]
+                                .keyConfigRegistered = on;
+                        else
+                            owner.hotkeyRegistered[(size_t) rp->kind] = on;
+                        if (! on) owner.releaseAllKeyMomentary();
+                        owner.updateFastHotkeyTimer();
+                        owner.saveAutosaveNow();
+                        if (owner.globalHotkeys && on)
+                            owner.setGlobalHotkeys (true); // 警告を再確認
+                    };
+                    rp->toggleMode.onClick = [this, rp, validRow]
+                    {
+                        if (! validRow (rp)) { if (owner.keySettingsRefresh) owner.keySettingsRefresh(); return; }
+                        if (rp->kind != 3) return;
+                        owner.releaseAllKeyMomentary();
+                        owner.quickButtons[(size_t) rp->quickIndex]
+                            .keyToggleMomentary = rp->toggleMode.getToggleState();
+                        owner.saveAutosaveNow();
+                    };
+                    rp->minOn.onChange = [this, rp, validRow]
+                    {
+                        if (! validRow (rp)) { if (owner.keySettingsRefresh) owner.keySettingsRefresh(); return; }
+                        if (rp->kind != 3) return;
+                        owner.quickButtons[(size_t) rp->quickIndex].keyMinOnMs =
+                            rp->minOn.getSelectedId() == 3 ? 500
+                            : rp->minOn.getSelectedId() == 2 ? 300 : 0;
+                        owner.saveAutosaveNow();
+                    };
+                    rp->reset.onClick = [this, rp, validRow]
+                    {
+                        if (! validRow (rp)) { if (owner.keySettingsRefresh) owner.keySettingsRefresh(); return; } owner.resetOneKeyConfig (rp->kind, rp->quickIndex); };
+                    rows.push_back (std::move (row));
+                };
+                addRow (0, -1, juce::String::fromUTF8 ("ミュート（M）"),
+                        owner.muteHotkey, owner.hotkeyRegistered[0],
+                        false, false, 0);
+                addRow (1, -1, "SOLO", owner.soloHotkey,
+                        owner.hotkeyRegistered[1], false, false, 0);
+                addRow (2, -1, "DIRECT", owner.directHotkey,
+                        owner.hotkeyRegistered[2], false, false, 0);
+                for (int i = 0; i < (int) owner.quickButtons.size(); ++i)
+                {
+                    const auto& def = owner.quickButtons[(size_t) i];
+                    if (def.empty) continue;
+                    addRow (3, i,
+                            juce::String::fromUTF8 ("クイック/PAD「")
+                                + def.name + juce::String::fromUTF8 ("」")
+                                + (owner.quickIsMomentary (def)
+                                       ? juce::String::fromUTF8 ("（アンラッチ）")
+                                       : juce::String()),
+                            def.hotkey, def.keyConfigRegistered,
+                            owner.quickIsMomentary (def),
+                            def.keyToggleMomentary, def.keyMinOnMs);
+                }
+                muteChannelBox.clear (juce::dontSendNotification);
+                muteChannelBox.addItem (juce::String::fromUTF8 ("選択中ch"), 1);
+                for (int c = 0; c < owner.channelCount(); ++c)
+                    muteChannelBox.addItem ("ch" + juce::String (c + 1)
+                        + juce::String::fromUTF8 ("固定"), c + 2);
+                muteChannelBox.setSelectedId (
+                    owner.muteTargetChannel < 0 ? 1
+                        : juce::jmin (owner.muteTargetChannel,
+                                      owner.channelCount() - 1) + 2,
+                    juce::dontSendNotification);
+                muteLayerBox.clear (juce::dontSendNotification);
+                muteLayerBox.addItem (juce::String::fromUTF8 ("選択中レイヤー"), 1);
+                muteLayerBox.addItem (juce::String::fromUTF8 ("耳固定"), 2);
+                muteLayerBox.addItem (juce::String::fromUTF8 ("配固定"), 3);
+                muteLayerBox.addItem (juce::String::fromUTF8 ("VC固定"), 4);
+                muteLayerBox.addItem (juce::String::fromUTF8 ("全バス"), 5);
+                muteLayerBox.setSelectedId (owner.muteTargetLayer + 2,
+                                            juce::dontSendNotification);
+                resized();
+            }
+            void resized() override
+            {
+                auto area = getLocalBounds().reduced (14);
+                master.setBounds (area.removeFromTop (42));
+                guide.setBounds (area.removeFromTop (54));
+                auto bottom = area.removeFromBottom (52);
+                resetAll.setBounds (bottom.removeFromLeft (180).reduced (0, 4));
+                closeButton.setBounds (bottom.removeFromRight (160).reduced (0, 4));
+                auto muteRow = area.removeFromBottom (52);
+                muteTargetLabel.setBounds (muteRow.removeFromLeft (90));
+                muteChannelBox.setBounds (muteRow.removeFromLeft (220).reduced (4));
+                muteLayerBox.setBounds (muteRow.removeFromLeft (220).reduced (4));
+                viewport.setBounds (area);
+                const int rowH = 48;
+                const int w = juce::jmax (900, viewport.getWidth() - 18);
+                rowsHolder.setSize (w, juce::jmax (viewport.getHeight(),
+                                                   (int) rows.size() * rowH));
+                for (int i = 0; i < (int) rows.size(); ++i)
+                {
+                    auto& r = *rows[(size_t) i];
+                    auto b = juce::Rectangle<int> (0, i * rowH, w, rowH).reduced (2, 4);
+                    r.name.setBounds (b.removeFromLeft (220));
+                    r.key.setBounds (b.removeFromLeft (130));
+                    r.assign.setBounds (b.removeFromLeft (88));
+                    r.clear.setBounds (b.removeFromLeft (64));
+                    r.registered.setBounds (b.removeFromLeft (76));
+                    r.toggleMode.setBounds (b.removeFromLeft (120));
+                    r.minOn.setBounds (b.removeFromLeft (130));
+                    r.reset.setBounds (b);
+                }
+            }
+        };
+        struct Window : public juce::DocumentWindow
+        {
+            explicit Window (MainComponent& o)
+                : DocumentWindow (juce::String::fromUTF8 ("キー設定")
+                                      + MainComponent::versionSuffix(),
+                                  ui::bg, DocumentWindow::closeButton)
+            {
+                setUsingNativeTitleBar (true);
+                setContentOwned (new Content (o), true);
+                setResizable (true, false);
+                setResizeLimits (940, 520, 100000, 100000);
+                centreWithSize (getWidth(), getHeight());
+                setVisible (true);
+            }
+            void closeButtonPressed() override { setVisible (false); }
+        };
+        keySettingsWindow = std::make_unique<Window> (*this);
+    }
+    static void drawVerifyIconArt (juce::Graphics& g, juce::Rectangle<float> r)
+    {
+        g.setColour (juce::Colour (kVerifyBg));
+        g.fillRoundedRectangle (r, r.getWidth() * 0.18f);
+        const float cx = r.getCentreX(), cy = r.getCentreY();
+        const float rad = r.getWidth() * 0.30f;
+        g.setColour (juce::Colour (kVerifyFg));
+        juce::Path shape;
+        if (kVerifyShape == 0)
+            g.fillEllipse (cx - rad, cy - rad, rad * 2, rad * 2);
+        else if (kVerifyShape == 1)
+        {
+            shape.startNewSubPath (cx, cy - rad);
+            shape.lineTo (cx + rad, cy); shape.lineTo (cx, cy + rad);
+            shape.lineTo (cx - rad, cy); shape.closeSubPath();
+            g.fillPath (shape);
+        }
+        else if (kVerifyShape == 2)
+        {
+            shape.startNewSubPath (cx, cy - rad);
+            shape.lineTo (cx + rad, cy + rad * 0.8f);
+            shape.lineTo (cx - rad, cy + rad * 0.8f);
+            shape.closeSubPath();
+            g.fillPath (shape);
+        }
+        else
+        {
+            for (int i = 0; i < 6; ++i)
+            {
+                const float a = juce::MathConstants<float>::pi / 3.0f * (float) i
+                                - juce::MathConstants<float>::halfPi;
+                const juce::Point<float> pt (cx + rad * std::cos (a),
+                                             cy + rad * std::sin (a));
+                if (i == 0) shape.startNewSubPath (pt); else shape.lineTo (pt);
+            }
+            shape.closeSubPath();
+            g.fillPath (shape);
+        }
+        g.setColour (juce::Colour (kVerifyDot));
+        const float dr = r.getWidth() * 0.045f, gap = r.getWidth() * 0.13f;
+        for (int i = 0; i < kVerifyDots; ++i)
+        {
+            const float x = cx - gap * (float) (kVerifyDots - 1) * 0.5f
+                            + gap * (float) i;
+            g.fillEllipse (x - dr, cy - dr, dr * 2, dr * 2);
+        }
+        if (kVerifyStripe == 1)
+            g.drawLine (r.getX() + r.getWidth() * 0.12f,
+                        r.getY() + r.getHeight() * 0.88f,
+                        r.getX() + r.getWidth() * 0.88f,
+                        r.getY() + r.getHeight() * 0.12f,
+                        r.getWidth() * 0.05f);
+        else if (kVerifyStripe == 2)
+            g.fillRect (r.getX() + r.getWidth() * 0.18f,
+                        r.getY() + r.getHeight() * 0.82f,
+                        r.getWidth() * 0.64f, r.getHeight() * 0.06f);
+    }
+    void openAboutWindow()
+    {
+        if (aboutWindow != nullptr)
+        {
+            aboutWindow->setVisible (true);
+            aboutWindow->toFront (true);
+            return;
+        }
+        struct VerifyArt : public juce::Component
+        {
+            void paint (juce::Graphics& g) override
+            {
+                auto r = getLocalBounds().toFloat();
+                const float side = juce::jmin (r.getWidth(), r.getHeight());
+                MainComponent::drawVerifyIconArt (
+                    g, { r.getCentreX() - side * 0.5f,
+                         r.getCentreY() - side * 0.5f, side, side });
+            }
+        };
+        struct Content : public juce::Component
+        {
+            MainComponent& owner;
+            juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
+            struct Page : public juce::Component
+            {
+                int mode;
+                VerifyArt art;
+                juce::TextEditor text;
+                juce::Image vstLogo, asioLogo;
+                explicit Page (int m) : mode (m)
+                {
+                    text.setMultiLine (true);
+                    text.setReadOnly (true);
+                    text.setScrollbarsShown (true);
+                    text.setFont (ui::fontBody());
+                    addAndMakeVisible (text);
+                    if (mode == 0) addAndMakeVisible (art);
+                    if (mode == 1)
+                    {
+                        vstLogo = juce::ImageCache::getFromMemory (
+                            BinaryData::VST_Compatible_Logo_Steinberg_with_TM_png,
+                            BinaryData::VST_Compatible_Logo_Steinberg_with_TM_pngSize);
+                        asioLogo = juce::ImageCache::getFromMemory (
+                            BinaryData::ASIO_compatible_logo_Steinberg_TM_BW_png,
+                            BinaryData::ASIO_compatible_logo_Steinberg_TM_BW_pngSize);
+                    }
+                    if (mode == 0)
+                        text.setText (juce::String::fromUTF8 (
+                            "TVVSM v") + kAppVersion + juce::String::fromUTF8 (
+                            "\n同じ声を、ゲームにも配信にも。\n\n"
+                            "公式確認:\n"
+                            "1. 公式配布案内のバージョンと確認画像を見る\n"
+                            "2. この画面の大きな確認画像と、アプリ右上の小さい"
+                            "確認アイコンが一致するか見る\n"
+                            "3. 最終確認は配布案内のSHA-256と、ダウンロードした"
+                            "ファイルのSHA-256を比べる\n\n"
+                            "確認画像にQRやリンクは入れていません。"),
+                            false);
+                    else if (mode == 1)
+                        text.setText (juce::String::fromUTF8 (
+                            "TVVSMはAGPLv3で公開する無料ソフトです。"
+                            "改造・派生・商用改良版も条件付きで可能です。"
+                            "公式版を装った配布はしないでください。\n\n"
+                            "VST is a registered trademark of Steinberg Media Technologies GmbH.\n"
+                            "ASIO is a registered trademark of Steinberg Media Technologies GmbH.\n\n"
+                            "VST®／ASIO®ロゴはSteinberg公式SDK素材を無改変で"
+                            "表示しています。\n"
+                            "JUCE（AGPLv3）、Rubber Band（GPLv3として利用）、"
+                            "VST3 SDK（MIT）等の詳細は同梱の"
+                            "THIRD_PARTY_LICENSES.mdを見てください。\n"
+                            "OBSは第三者のソフトです。TVVSMのOBS用プラグインは"
+                            "OBS本体ではありません。"),
+                            false);
+                    else
+                        text.setText (juce::String::fromUTF8 (
+                            "Special Thanks\n\n"
+                            "現在、掲載者はいません。\n"
+                            "要望・意見・協賛してくれる人が出たら、"
+                            "同意した人だけ名前と任意のQR／リンクをここへ追加します。"),
+                            false);
+                }
+                void paint (juce::Graphics& g) override
+                {
+                    if (mode != 1) return;
+                    auto area = getLocalBounds().reduced (16);
+                    auto logos = area.removeFromTop (150);
+                    // 公式素材は無改変・等比表示のみ。白地のまま出す。
+                    if (vstLogo.isValid())
+                        g.drawImageWithin (vstLogo,
+                            logos.removeFromLeft (logos.getWidth() / 2).reduced (8),
+                            juce::RectanglePlacement::centred, false);
+                    if (asioLogo.isValid())
+                        g.drawImageWithin (asioLogo,
+                            logos.reduced (8),
+                            juce::RectanglePlacement::centred, false);
+                }
+                void resized() override
+                {
+                    auto area = getLocalBounds().reduced (16);
+                    if (mode == 0)
+                    {
+                        art.setBounds (area.removeFromTop (220));
+                        area.removeFromTop (10);
+                    }
+                    if (mode == 1) area.removeFromTop (160);
+                    text.setBounds (area);
+                }
+            };
+            explicit Content (MainComponent& o) : owner (o)
+            {
+                setSize (820, 720);
+                setWantsKeyboardFocus (true);
+                addKeyListener (&owner);
+                tabs.addTab (juce::String::fromUTF8 ("概要・公式確認"),
+                             ui::bg, new Page (0), true);
+                tabs.addTab (juce::String::fromUTF8 ("ライセンス・商標"),
+                             ui::bg, new Page (1), true);
+                tabs.addTab ("Special Thanks", ui::bg, new Page (2), true);
+                addAndMakeVisible (tabs);
+            }
+            void resized() override { tabs.setBounds (getLocalBounds()); }
+        };
+        struct Window : public juce::DocumentWindow
+        {
+            explicit Window (MainComponent& o) : DocumentWindow (
+                juce::String::fromUTF8 ("このソフトについて")
+                    + MainComponent::versionSuffix(),
+                ui::bg, DocumentWindow::closeButton)
+            {
+                setUsingNativeTitleBar (true);
+                setContentOwned (new Content (o), true);
+                setResizable (true, false);
+                centreWithSize (getWidth(), getHeight());
+                setVisible (true);
+            }
+            void closeButtonPressed() override { setVisible (false); }
+        };
+        aboutWindow = std::make_unique<Window> (*this);
+    }
+    // Stream Deck連携(v0.64.19): 同一PC内127.0.0.1だけ。
+    // 専用ページは必須にせず、既存ページの任意キーへアクションを置き、
+    // Property Inspectorで対象クイック/PAD（永続ID）を選ぶ。
+    juce::File streamDeckJsonFile() const
+    { return settingsDir().getChildFile ("streamdeck.json"); }
+    static juce::String jsonEscape (const juce::String& s)
+    {
+        juce::String out;
+        for (auto c : s)
+        {
+            if (c == '"') out += "\\\"";
+            else if (c == '\\') out += "\\\\";
+            else if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else if (c == '\t') out += "\\t";
+            else if ((juce::uint32) c < 0x20)
+                out += "\\u" + juce::String::toHexString ((int) c).paddedLeft ('0', 4);
+            else out += c;
+        }
+        return out;
+    }
+    juce::String streamDeckStateJson()
+    {
+        ensureQuickStableIds();
+        juce::String json = "{\"type\":\"state\",\"version\":\"";
+        json += kAppVersion;
+        json += "\",\"buttons\":[";
+        bool first = true;
+        for (auto& def : quickButtons)
+        {
+            if (def.empty) continue;
+            int total = 0, onCount = 0;
+            quickCounts (def, total, onCount);
+            if (! first) json += ",";
+            first = false;
+            json += "{\"id\":\"" + jsonEscape (def.stableId)
+                  + "\",\"name\":\"" + jsonEscape (def.name)
+                  + "\",\"colour\":\""
+                  + "#" + juce::String::toHexString ((int) ((def.colourArgb != 0
+                        ? def.colourArgb : ui::buttonOn.getARGB()) & 0xffffff))
+                        .paddedLeft ('0', 6)
+                  + "\",\"onCount\":" + juce::String (onCount)
+                  + ",\"total\":" + juce::String (total)
+                  + ",\"momentary\":"
+                  + (quickIsMomentary (def) ? "true" : "false") + "}";
+        }
+        json += "]}";
+        return json;
+    }
+    void sendStreamDeckState (bool force = false)
+    {
+        if (! streamDeckEnabled) return;
+        const auto json = streamDeckStateJson();
+        if (! force && json == lastStreamDeckStateJson) return;
+        lastStreamDeckStateJson = json;
+        sendStreamDeckText (json);
+    }
+    bool sendStreamDeckText (const juce::String& text)
+    {
+        const juce::ScopedLock lock (streamDeckSendLock);
+        if (streamDeckClient == nullptr) return false;
+        const auto utf8 = text.toRawUTF8();
+        const int len = (int) std::strlen (utf8);
+        std::vector<juce::uint8> frame;
+        frame.push_back (0x81);
+        if (len < 126) frame.push_back ((juce::uint8) len);
+        else if (len <= 65535)
+        {
+            frame.push_back (126);
+            frame.push_back ((juce::uint8) (len >> 8));
+            frame.push_back ((juce::uint8) len);
+        }
+        else
+        {
+            frame.push_back (127);
+            for (int i = 7; i >= 0; --i)
+                frame.push_back ((juce::uint8) ((juce::int64) len >> (i * 8)));
+        }
+        frame.insert (frame.end(), utf8, utf8 + len);
+        int sent = 0;
+        while (sent < (int) frame.size())
+        {
+            const int n = streamDeckClient->write (
+                frame.data() + sent, (int) frame.size() - sent);
+            if (n <= 0) return false;
+            sent += n;
+        }
+        return true;
+    }
+    void setStreamDeckEnabled (bool on)
+    {
+        streamDeckEnabled = on;
+        if (on) startStreamDeckLink();
+        else stopStreamDeckLink();
+        soloStatusLabel.setText (juce::String::fromUTF8 (on
+            ? "Stream Deck連携ON（同一PC内のみ。既存ページの任意キーへ"
+              "アクションを置き、対象を選んでください）"
+            : "Stream Deck連携OFF"),
+            juce::dontSendNotification);
+        saveAutosaveNow();
+    }
+    void startStreamDeckLink()
+    {
+        if (streamDeckRunning.load()) return;
+        ensureQuickStableIds();
+        streamDeckToken = juce::Uuid().toString().replace ("-", "");
+        streamDeckListener = std::make_unique<juce::StreamingSocket>();
+        int port = 0;
+        for (int candidate = 18770; candidate < 18870; ++candidate)
+            if (streamDeckListener->createListener (candidate, "127.0.0.1"))
+            { port = candidate; break; }
+        if (port == 0)
+        {
+            streamDeckListener.reset();
+            soloStatusLabel.setText (juce::String::fromUTF8 (
+                "⚠ Stream Deck連携の待ち受け口を作れませんでした"),
+                juce::dontSendNotification);
+            return;
+        }
+        streamDeckPort = port;
+        settingsDir().createDirectory();
+        const auto json = "{\"port\":" + juce::String (port)
+            + ",\"token\":\"" + streamDeckToken
+            + "\",\"version\":\"" + kAppVersion
+            + "\",\"pid\":" + juce::String ((int) juce::Process::getProcessID())
+            + "}";
+        if (! streamDeckJsonFile().replaceWithText (json))
+        {
+            streamDeckListener->close();
+            streamDeckListener.reset();
+            soloStatusLabel.setText (juce::String::fromUTF8 (
+                "⚠ Stream Deck連携の接続情報を書けませんでした"),
+                juce::dontSendNotification);
+            return;
+        }
+        streamDeckRunning.store (true);
+        streamDeckThread = std::thread ([this] { streamDeckServerLoop(); });
+    }
+    void stopStreamDeckLink()
+    {
+        const bool wasRunning = streamDeckRunning.exchange (false);
+        releaseAllStreamDeckMomentary();
+        if (wasRunning && streamDeckPort > 0)
+        {
+            juce::StreamingSocket wake;
+            wake.connect ("127.0.0.1", streamDeckPort, 500);
+            wake.close();
+        }
+        if (streamDeckListener != nullptr) streamDeckListener->close();
+        {
+            const juce::ScopedLock lock (streamDeckSendLock);
+            if (streamDeckClient != nullptr) streamDeckClient->close();
+        }
+        if (streamDeckThread.joinable()) streamDeckThread.join();
+        streamDeckListener.reset();
+        {
+            const juce::ScopedLock lock (streamDeckSendLock);
+            streamDeckClient.reset();
+        }
+        if (wasRunning) streamDeckJsonFile().deleteFile();
+        lastStreamDeckStateJson.clear();
+        updateFastHotkeyTimer();
+    }
+    void releaseAllStreamDeckMomentary()
+    {
+        for (int idx : streamDeckPressedIndices)
+            if (idx >= 0 && idx < (int) quickButtons.size())
+                releaseQuickMomentary (idx, 3);
+        streamDeckPressedIndices.clear();
+        streamDeckPressedAtMs.clear();
+        refreshQuick();
+    }
+    void handleStreamDeckPress (const juce::String& id, bool down)
+    {
+        int index = -1;
+        for (int i = 0; i < (int) quickButtons.size(); ++i)
+            if (! quickButtons[(size_t) i].empty
+                && quickButtons[(size_t) i].stableId == id)
+            { index = i; break; }
+        if (index < 0) return; // 対象削除/未存在は誤動作させない
+        const auto& def = quickButtons[(size_t) index];
+        if (down)
+        {
+            streamDeckPressedAtMs[index] = juce::Time::getMillisecondCounter();
+            if (quickIsMomentary (def))
+            {
+                if (std::find (streamDeckPressedIndices.begin(),
+                               streamDeckPressedIndices.end(), index)
+                        == streamDeckPressedIndices.end())
+                {
+                    setQuickTargets (def, true, true);
+                    toggleQuickLatchTargets (def);
+                    streamDeckPressedIndices.push_back (index);
+                }
+            }
+            else
+            {
+                int total = 0, onCount = 0;
+                quickCounts (def, total, onCount);
+                if (def.eqPresetSlotId > 0)
+                {
+                    if (auto* slot = slotById (def.eqPresetSlotId))
+                        applyEqPresetByName (*slot, def.eqPresetName);
+                }
+                else if (total > 0)
+                    setQuickTargets (def, ! (onCount == total));
+            }
+        }
+        else
+        {
+            streamDeckPressedIndices.erase (
+                std::remove (streamDeckPressedIndices.begin(),
+                             streamDeckPressedIndices.end(), index),
+                streamDeckPressedIndices.end());
+            streamDeckPressedAtMs.erase (index);
+            if (quickIsMomentary (def)) releaseQuickMomentary (index, 3);
+        }
+        updateFastHotkeyTimer();
+        refreshQuick();
+        sendStreamDeckState (true);
+    }
+    void streamDeckServerLoop()
+    {
+        while (streamDeckRunning.load())
+        {
+            auto* raw = streamDeckListener != nullptr
+                ? streamDeckListener->waitForNextConnection() : nullptr;
+            if (raw == nullptr)
+            {
+                if (! streamDeckRunning.load()) break;
+                juce::Thread::sleep (50);
+                continue;
+            }
+            std::unique_ptr<juce::StreamingSocket> client (raw);
+            if (! streamDeckHandshake (*client))
+                continue;
+            {
+                const juce::ScopedLock lock (streamDeckSendLock);
+                streamDeckClient = std::move (client);
+            }
+            juce::MessageManager::callAsync (
+                [this, alive = streamDeckAlive]
+                {
+                    if (! alive->load()) return;
+                    lastStreamDeckStateJson.clear();
+                    sendStreamDeckState (true);
+                });
+            streamDeckReadLoop();
+            {
+                const juce::ScopedLock lock (streamDeckSendLock);
+                streamDeckClient.reset();
+            }
+            juce::MessageManager::callAsync (
+                [this, alive = streamDeckAlive]
+                { if (alive->load()) releaseAllStreamDeckMomentary(); });
+        }
+    }
+    bool streamDeckHandshake (juce::StreamingSocket& client)
+    {
+        juce::String headers;
+        char buf[1024];
+        const auto deadline = juce::Time::getMillisecondCounter() + 5000;
+        while (! headers.contains ("\r\n\r\n")
+               && juce::Time::getMillisecondCounter() < deadline
+               && streamDeckRunning.load())
+        {
+            if (client.waitUntilReady (true, 200) <= 0) continue;
+            const int n = client.read (buf, (int) sizeof (buf) - 1, false);
+            if (n <= 0) return false;
+            buf[n] = 0;
+            headers += juce::String::fromUTF8 (buf, n);
+            if (headers.length() > 16384) return false;
+        }
+        if (! headers.contains ("token=" + streamDeckToken)) return false;
+        juce::String key;
+        for (auto line : juce::StringArray::fromLines (headers))
+            if (line.startsWithIgnoreCase ("Sec-WebSocket-Key:"))
+                key = line.fromFirstOccurrenceOf (":", false, false).trim();
+        if (key.isEmpty()) return false;
+        const auto acceptSource = key
+            + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        juce::SHA1 sha (acceptSource.toRawUTF8(),
+                        std::strlen (acceptSource.toRawUTF8()));
+        const auto digest = sha.getResult();
+        const auto accept = juce::Base64::toBase64 (
+            digest.getData(), digest.getSize());
+        const auto response =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+        return client.write (response.toRawUTF8(),
+                             (int) std::strlen (response.toRawUTF8())) > 0;
+    }
+    void streamDeckReadLoop()
+    {
+        std::vector<juce::uint8> pending;
+        char buf[4096];
+        while (streamDeckRunning.load())
+        {
+            juce::StreamingSocket* client = nullptr;
+            {
+                const juce::ScopedLock lock (streamDeckSendLock);
+                client = streamDeckClient.get();
+            }
+            if (client == nullptr) break;
+            if (client->waitUntilReady (true, 200) <= 0) continue;
+            const int n = client->read (buf, (int) sizeof (buf), false);
+            if (n <= 0) break;
+            pending.insert (pending.end(), buf, buf + n);
+            while (pending.size() >= 2)
+            {
+                const int opcode = pending[0] & 0x0f;
+                const bool masked = (pending[1] & 0x80) != 0;
+                juce::uint64 len = pending[1] & 0x7f;
+                size_t pos = 2;
+                if (len == 126)
+                {
+                    if (pending.size() < pos + 2) goto needMore;
+                    len = ((juce::uint64) pending[pos] << 8) | pending[pos + 1];
+                    pos += 2;
+                }
+                else if (len == 127)
+                {
+                    if (pending.size() < pos + 8) goto needMore;
+                    len = 0;
+                    for (int i = 0; i < 8; ++i)
+                        len = (len << 8) | pending[pos + (size_t) i];
+                    pos += 8;
+                }
+                if (len > 65536) return;
+                juce::uint8 mask[4] = {};
+                if (masked)
+                {
+                    if (pending.size() < pos + 4) goto needMore;
+                    for (int i = 0; i < 4; ++i) mask[i] = pending[pos + (size_t) i];
+                    pos += 4;
+                }
+                if (pending.size() < pos + (size_t) len) goto needMore;
+                {
+                    std::vector<char> payloadBytes;
+                    for (juce::uint64 i = 0; i < len; ++i)
+                    {
+                        auto byte = pending[pos + (size_t) i];
+                        if (masked) byte ^= mask[i % 4];
+                        payloadBytes.push_back ((char) byte);
+                    }
+                    const auto payload = juce::String::fromUTF8 (
+                        payloadBytes.data(), (int) payloadBytes.size());
+                    pending.erase (pending.begin(),
+                                   pending.begin() + (std::ptrdiff_t) (pos + (size_t) len));
+                    if (opcode == 8) return;
+                    if (opcode == 9) // ping -> pong
+                    {
+                        const juce::ScopedLock lock (streamDeckSendLock);
+                        if (streamDeckClient != nullptr)
+                        {
+                            const juce::uint8 pong[2] = { 0x8a, 0x00 };
+                            streamDeckClient->write (pong, 2);
+                        }
+                        continue;
+                    }
+                    if (opcode != 1) continue;
+                    const auto parsed = juce::JSON::parse (payload);
+                    if (auto* obj = parsed.getDynamicObject())
+                    {
+                        const auto type = obj->getProperty ("type").toString();
+                        if (type == "press")
+                        {
+                            const auto id = obj->getProperty ("id").toString();
+                            const bool down = (bool) obj->getProperty ("down");
+                            juce::MessageManager::callAsync (
+                                [this, id, down, alive = streamDeckAlive]
+                                {
+                                    if (alive->load())
+                                        handleStreamDeckPress (id, down);
+                                });
+                        }
+                        else if (type == "heartbeat")
+                        {
+                            juce::MessageManager::callAsync (
+                                [this, alive = streamDeckAlive]
+                            {
+                                if (! alive->load()) return;
+                                const auto now =
+                                    juce::Time::getMillisecondCounter();
+                                for (auto& kv : streamDeckPressedAtMs)
+                                    kv.second = now;
+                            });
+                        }
+                    }
+                }
+            }
+            needMore: ;
+        }
+    }
+
     // ===== ホットキー(v0.36) =====
     // クイックボタン/PADは右クリックで割り当て。M/SOLO/DIRECTは選択中
     // チャンネルへの操作で、既定 M/S/D、設定メニューで変更できる。
@@ -13953,13 +15468,23 @@ private:
             hotkeyDownDescs.push_back (desc);
             // カテゴリをまたいだ重複も後勝ちで外す(v0.36.1。残すと判定順で
             // 片方が永久に効かなくなる)
+            juce::StringArray removedFrom;
             for (int i = 0; i < (int) quickButtons.size(); ++i)
                 if (! (target == 3 && i == hotkeyCaptureQuickIndex)
                     && quickButtons[(size_t) i].hotkey == desc)
+                {
+                    removedFrom.add (juce::String::fromUTF8 ("クイック/PAD「")
+                                     + quickButtons[(size_t) i].name
+                                     + juce::String::fromUTF8 ("」"));
                     quickButtons[(size_t) i].hotkey.clear();
-            if (target != 0 && muteHotkey == desc)   muteHotkey.clear();
-            if (target != 1 && soloHotkey == desc)   soloHotkey.clear();
-            if (target != 2 && directHotkey == desc) directHotkey.clear();
+                    quickButtons[(size_t) i].keyConfigRegistered = false;
+                }
+            if (target != 0 && muteHotkey == desc)
+            { removedFrom.add (juce::String::fromUTF8 ("ミュート")); muteHotkey.clear(); hotkeyRegistered[0] = false; }
+            if (target != 1 && soloHotkey == desc)
+            { removedFrom.add ("SOLO"); soloHotkey.clear(); hotkeyRegistered[1] = false; }
+            if (target != 2 && directHotkey == desc)
+            { removedFrom.add ("DIRECT"); directHotkey.clear(); hotkeyRegistered[2] = false; }
             if (target == 3)
             {
                 if (hotkeyCaptureQuickIndex >= 0
@@ -13985,7 +15510,16 @@ private:
                                              + juce::String::fromUTF8 (" にしました（選択中チャンネルに効きます）"),
                                          juce::dontSendNotification);
             }
+            if (! removedFrom.isEmpty())
+                soloStatusLabel.setText (soloStatusLabel.getText()
+                    + juce::String::fromUTF8 (" ※同じキーだった")
+                    + removedFrom.joinIntoString (juce::String::fromUTF8 ("・"))
+                    + juce::String::fromUTF8 ("からは外しました"),
+                    juce::dontSendNotification);
+            updateFastHotkeyTimer();
             refreshQuick();
+            if (keySettingsRefresh) keySettingsRefresh();
+            saveAutosaveNow();
             return true;
         }
         // 文字入力中はホットキーを効かせない
@@ -14029,7 +15563,7 @@ private:
             if (def.empty || def.hotkey.isEmpty()) continue;
             if (juce::KeyPress::createFromDescription (def.hotkey) == key)
             {
-                pressQuickIndex (i);
+                pressQuickKey (i);
                 return true;
             }
         }
@@ -14037,11 +15571,7 @@ private:
         const int c = juce::jlimit (0, channelCount() - 1, fxChannel);
         auto& ch = channels[(size_t) c];
         if (juce::KeyPress::createFromDescription (muteHotkey) == key)
-        {   // Mキーは選択中レイヤーだけ(v0.64.6)。ボタン経由でonClickが保存する
-            ch.muteButton.setToggleState (! ch.busMutedAt (faderLayer.load()),
-                                          juce::sendNotification);
-            return true;
-        }
+        { applyMuteHotkey(); return true; }
         if (juce::KeyPress::createFromDescription (soloHotkey) == key)
         { ch.soloButton.setToggleState (! ch.solo.load(), juce::sendNotification); return true; }
         if (juce::KeyPress::createFromDescription (directHotkey) == key)
@@ -14062,14 +15592,22 @@ private:
         {
             const int idx = pressedHotkeyIndices[(size_t) i];
             const bool valid = idx >= 0 && idx < (int) quickButtons.size();
-            if (! valid
-                || quickButtons[(size_t) idx].hotkey.isEmpty()
-                || ! juce::KeyPress::createFromDescription (
-                        quickButtons[(size_t) idx].hotkey).isCurrentlyDown())
+            const bool keyDown = valid
+                && quickButtons[(size_t) idx].hotkey.isNotEmpty()
+                && juce::KeyPress::createFromDescription (
+                       quickButtons[(size_t) idx].hotkey).isCurrentlyDown();
+            const auto pressedAt = hotkeyPressedAtMs.count (idx)
+                ? hotkeyPressedAtMs[idx] : 0;
+            const bool minOnKept = valid && ! keyDown
+                && juce::Time::getMillisecondCounter() - pressedAt
+                       < (juce::uint32) juce::jmax (0,
+                             quickButtons[(size_t) idx].keyMinOnMs);
+            if ((! valid || ! keyDown) && ! minOnKept)
             {
                 // キーの保持は外すが、スマホ/マウスが押している間は
                 // OFFにしない(v0.38.1)
                 pressedHotkeyIndices.erase (pressedHotkeyIndices.begin() + i);
+                hotkeyPressedAtMs.erase (idx);
                 if (valid) releaseQuickMomentary (idx, 1);
                 changed = true;
             }
@@ -14086,7 +15624,7 @@ private:
             soloStatusLabel.setText (juce::String::fromUTF8 ("キー割り当て待ちを終了しました（もう一度右クリックから割り当ててください）"),
                                      juce::dontSendNotification);
         }
-        if (changed) refreshQuick();
+        if (changed) { refreshQuick(); updateFastHotkeyTimer(); }
         return changed;
     }
     // クイックボタンの押下処理（マウス/キー共通）。アンラッチは押している間ON。
@@ -14121,50 +15659,40 @@ private:
     // ===== 全体ホットキー(v0.37): 既定OFF。ONの時だけ、アプリが
     // 手前でなくても割り当てキーをタイマーで監視する。FPS等でD/Mを
     // よく押す場合は誤作動するので、修飾キー付き割り当て推奨。 =====
-    void setGlobalHotkeys (bool on)
+    void serviceStreamDeckTimeout()
     {
-        globalHotkeys = on;
-        globalDownDescs.clear();
-        if (on)
-            juce::AlertWindow::showMessageBoxAsync (
-                juce::AlertWindow::WarningIcon,
-                juce::String::fromUTF8 ("全体ホットキー ON"),
-                juce::String::fromUTF8 (
-                    "ゲーム中など、このアプリが手前にない時も割り当てキーが効きます。\n\n"
-                    "⚠ FPS等でDやMをよく押す場合、そのまま誤作動します。"
-                    "CtrlやAltとの組み合わせなど、ゲームで使わないキーへの"
-                    "割り当てをおすすめします。\n\n"
-                    "切る時はメニュー「設定」→「全体ホットキー」をもう一度選んでください。"));
-        soloStatusLabel.setText (juce::String::fromUTF8 (on
-            ? "全体ホットキーON（ゲーム中でも効きます。誤作動に注意）"
-            : "全体ホットキーOFF（アプリが手前の時だけ効きます）"),
-            juce::dontSendNotification);
-    }
-    void dispatchHotkeyDesc (const juce::String& desc)
-    {
-        for (int i = 0; i < (int) quickButtons.size(); ++i)
-            if (! quickButtons[(size_t) i].empty
-                && quickButtons[(size_t) i].hotkey == desc)
-            { pressQuickIndex (i); return; }
-        const int c = juce::jlimit (0, channelCount() - 1, fxChannel);
-        auto& ch = channels[(size_t) c];
-        if (desc == muteHotkey && desc.isNotEmpty())
-            // 全体ホットキーのMも選択中レイヤーだけ(v0.64.6)
-            ch.muteButton.setToggleState (! ch.busMutedAt (faderLayer.load()),
-                                          juce::sendNotification);
-        else if (desc == soloHotkey && desc.isNotEmpty())
-            ch.soloButton.setToggleState (! ch.solo.load(), juce::sendNotification);
-        else if (desc == directHotkey && desc.isNotEmpty())
-            ch.directButton.setToggleState (! ch.direct.load(), juce::sendNotification);
+        if (streamDeckPressedIndices.empty()) return;
+        const auto now = juce::Time::getMillisecondCounter();
+        bool changed = false;
+        for (int i = (int) streamDeckPressedIndices.size() - 1; i >= 0; --i)
+        {
+            const int idx = streamDeckPressedIndices[(size_t) i];
+            const auto at = streamDeckPressedAtMs.count (idx)
+                ? streamDeckPressedAtMs[idx] : 0;
+            if (now - at > 2000) // heartbeat途絶で鳴りっぱなし防止
+            {
+                streamDeckPressedIndices.erase (
+                    streamDeckPressedIndices.begin() + i);
+                streamDeckPressedAtMs.erase (idx);
+                if (idx >= 0 && idx < (int) quickButtons.size())
+                    releaseQuickMomentary (idx, 3);
+                changed = true;
+            }
+        }
+        if (changed) { refreshQuick(); sendStreamDeckState (true); }
+        updateFastHotkeyTimer();
     }
     void pollGlobalHotkeys()
     {
         if (! globalHotkeys || hotkeyCaptureTarget >= 0) return;
         std::vector<juce::String> assigned;
-        for (auto* d : { &muteHotkey, &soloHotkey, &directHotkey })
-            if (d->isNotEmpty()) assigned.push_back (*d);
+        const juce::String* fixed[3] = { &muteHotkey, &soloHotkey, &directHotkey };
+        for (int i = 0; i < 3; ++i)
+            if (hotkeyRegistered[(size_t) i] && fixed[i]->isNotEmpty())
+                assigned.push_back (*fixed[i]);
         for (auto& def : quickButtons)
-            if (! def.empty && def.hotkey.isNotEmpty())
+            if (! def.empty && def.keyConfigRegistered
+                && def.hotkey.isNotEmpty())
                 assigned.push_back (def.hotkey);
         std::vector<juce::String> downNow;
         for (auto& d : assigned)
@@ -14178,7 +15706,7 @@ private:
         for (auto& d : downNow)
             if (std::find (globalDownDescs.begin(), globalDownDescs.end(), d)
                     == globalDownDescs.end())
-                dispatchHotkeyDesc (d); // 押した瞬間だけ(長押し連射なし)
+                dispatchRegisteredHotkeyDesc (d); // 登録済みだけ、押した瞬間だけ
         globalDownDescs = downNow;
     }
 
@@ -16690,7 +18218,7 @@ private:
             if (slot->kind == SlotKind::gate) slot->params[0].store (-50.0f);
             if (slot->kind == SlotKind::comp) { slot->params[0].store (-18.0f); slot->params[1].store (3.0f); }
             if (slot->kind == SlotKind::limiter) slot->params[0].store (-1.0f);
-            if (slot->kind == SlotKind::noise) slot->params[0].store (60.0f);
+            if (slot->kind == SlotKind::noise) { slot->params[0].store (60.0f); slot->params[1].store (18.0f); }
             if (slot->kind == SlotKind::deesser) { slot->params[0].store (30.0f); slot->params[1].store (4500.0f); slot->params[2].store (3000.0f); slot->params[3].store (-48.0f); }
             if (slot->kind == SlotKind::reverb) { slot->params[0].store (25.0f); slot->params[1].store (70.0f); slot->params[3].store (100.0f); slot->params[4].store (40.0f); slot->params[5].store (100.0f); }
             if (slot->kind == SlotKind::delay) { slot->params[0].store (375.0f); slot->params[1].store (35.0f); slot->params[2].store (25.0f); slot->params[3].store (30.0f); slot->params[5].store (100.0f); slot->params[9].store (50.0f); }
@@ -17412,7 +18940,7 @@ private:
                     case SlotKind::gate: add (0, "閾値", -60, 0, " dB"); break;
                     case SlotKind::comp: add (0, "閾値", -40, 0, " dB"); add (1, "比率", 1, 10, " :1"); break;
                     case SlotKind::limiter: add (0, "上限", -12, 0, " dB"); break;
-                    case SlotKind::noise: add (0, "強さ", 0, 100, " %"); break;
+                    case SlotKind::noise: add (0, "強さ", 0, 100, " %"); add (1, "最大低減", 6, 30, " dB"); break;
                     case SlotKind::deesser: add (0, "強さ", 0, 100, " %"); add (1, "ターゲット周波数", 3000, 7000, " Hz"); add (2, "保護周波数(下を落とさない)", 2000, 5000, " Hz"); add (3, "閾値(下げるほど反応)", -60, -10, " dB"); break;
                     case SlotKind::reverb:
                         add (0, "ミックス", 0, 100, " %"); add (1, "残響の長さ", 10, 92, " %");
@@ -18494,6 +20022,8 @@ private:
     }
     void refreshQuick()
     {
+        ensureQuickStableIds(); // v0.64.19 Stream Deck永続ID
+        sendStreamDeckState(); // 状態同期(v0.64.19)
         updateRemoteSnapshot(); // スマホPADへ反映(v0.37)
         repaint (mainQuickBounds);
         stripsContent.repaint(); // メーター追随(v0.38)
@@ -18562,7 +20092,7 @@ private:
     }
     // アンラッチの同時押し(v0.38.1): 本体マウス/キー/スマホのうち
     // 誰かがまだ押している間は、別の誰かが離してもOFFにしない。
-    // except: 0=マウス 1=キー 2=スマホ（今離した側を除いて判定）
+    // except: 0=マウス 1=キー 2=スマホ 3=Stream Deck 4=キー切替
     bool quickHeldByOther (int index, int except) const
     {
         if (except != 0 && pressedQuickIndex == index) return true;
@@ -18572,6 +20102,12 @@ private:
         if (except != 2 && std::find (remotePressedIndices.begin(),
                                       remotePressedIndices.end(), index)
                                != remotePressedIndices.end()) return true;
+        if (except != 3 && std::find (streamDeckPressedIndices.begin(),
+                                      streamDeckPressedIndices.end(), index)
+                               != streamDeckPressedIndices.end()) return true;
+        if (except != 4 && std::find (toggledMomentaryIndices.begin(),
+                                      toggledMomentaryIndices.end(), index)
+                               != toggledMomentaryIndices.end()) return true;
         return false;
     }
     void releaseQuickMomentary (int index, int except)
@@ -18865,6 +20401,8 @@ private:
         collectHeld (pressedQuickIndex);
         for (int idx : pressedHotkeyIndices) collectHeld (idx);
         for (int idx : remotePressedIndices) collectHeld (idx);
+        for (int idx : streamDeckPressedIndices) collectHeld (idx);
+        for (int idx : toggledMomentaryIndices) collectHeld (idx);
         for (int idx : { a, b })
             if (idx >= 0 && idx < (int) quickButtons.size()
                 && ! quickButtons[(size_t) idx].empty)
@@ -18884,6 +20422,18 @@ private:
                    v.end()); };
         eraseIdx (pressedHotkeyIndices);
         eraseIdx (remotePressedIndices);
+        eraseIdx (streamDeckPressedIndices);
+        eraseIdx (toggledMomentaryIndices);
+        for (auto it = streamDeckPressedAtMs.begin();
+             it != streamDeckPressedAtMs.end();)
+            if (it->first == a || it->first == b)
+                it = streamDeckPressedAtMs.erase (it);
+            else ++it;
+        for (auto it = hotkeyPressedAtMs.begin();
+             it != hotkeyPressedAtMs.end();)
+            if (it->first == a || it->first == b)
+                it = hotkeyPressedAtMs.erase (it);
+            else ++it;
         // スマホ側の押下時刻も同じindexなので一緒に外す
         for (auto it = remotePressedAtMs.begin(); it != remotePressedAtMs.end();)
             if (it->first == a || it->first == b) it = remotePressedAtMs.erase (it);
@@ -18924,7 +20474,13 @@ private:
                         == dst.targetIds.end())
                     dst.targetIds.push_back (id);
             mergedName += juce::String::fromUTF8 ("＋") + src.name;
-            if (dst.hotkey.isEmpty()) dst.hotkey = src.hotkey;
+            if (dst.hotkey.isEmpty())
+            {
+                dst.hotkey = src.hotkey;
+                dst.keyConfigRegistered = src.keyConfigRegistered;
+                dst.keyToggleMomentary = src.keyToggleMomentary;
+                dst.keyMinOnMs = src.keyMinOnMs;
+            }
             else if (src.hotkey.isNotEmpty() && src.hotkey != dst.hotkey)
                 ++droppedHotkeys;
         }
@@ -19092,6 +20648,10 @@ private:
                 : juce::String::fromUTF8 ("ホットキーを変更（現在 ") + hk + ")");
             if (hk.isNotEmpty())
                 menu.addItem (5, juce::String::fromUTF8 ("ホットキーを解除"));
+            menu.addItem (7, juce::String::fromUTF8 (
+                "キーコンフィグに入れる（裏画面でも使う対象）"),
+                hk.isNotEmpty(),
+                quickButtons[(size_t) index].keyConfigRegistered);
         }
         if (pad)
         {
@@ -19112,7 +20672,24 @@ private:
                                 else if (result == 4)
                                 { hotkeyCaptureQuickIndex = index; beginHotkeyCapture (3); }
                                 else if (result == 5)
-                                { quickButtons[(size_t) index].hotkey.clear(); refreshQuick(); }
+                                {
+                                    releaseAllKeyMomentary();
+                                    quickButtons[(size_t) index].hotkey.clear();
+                                    quickButtons[(size_t) index].keyConfigRegistered = false;
+                                    updateFastHotkeyTimer();
+                                    refreshQuick(); saveAutosaveNow();
+                                }
+                                else if (result == 7)
+                                {
+                                    auto& def = quickButtons[(size_t) index];
+                                    def.keyConfigRegistered = ! def.keyConfigRegistered;
+                                    if (! def.keyConfigRegistered)
+                                        releaseAllKeyMomentary();
+                                    updateFastHotkeyTimer();
+                                    refreshQuick(); saveAutosaveNow();
+                                    if (globalHotkeys && def.keyConfigRegistered)
+                                        setGlobalHotkeys (true);
+                                }
                                 else if (result == 3)
                                 {
                                     padEditMode = ! padEditMode; // 再度クリックでロック
@@ -19131,11 +20708,21 @@ private:
                                     shiftDown (pressedQuickIndex);
                                     for (int& v : pressedHotkeyIndices) shiftDown (v);
                                     for (int& v : remotePressedIndices) shiftDown (v);
-                                    std::map<int, juce::int64> shiftedAt;
-                                    for (auto& kv : remotePressedAtMs)
-                                        shiftedAt[kv.first > index ? kv.first - 1
-                                                                   : kv.first] = kv.second;
-                                    remotePressedAtMs = std::move (shiftedAt);
+                                    for (int& v : streamDeckPressedIndices) shiftDown (v);
+                                    for (int& v : toggledMomentaryIndices) shiftDown (v);
+                                    auto shiftMap = [index] (std::map<int, juce::int64>& m)
+                                    {
+                                        std::map<int, juce::int64> shifted;
+                                        for (auto& kv : m)
+                                            if (kv.first != index)
+                                                shifted[kv.first > index
+                                                            ? kv.first - 1
+                                                            : kv.first] = kv.second;
+                                        m = std::move (shifted);
+                                    };
+                                    shiftMap (remotePressedAtMs);
+                                    shiftMap (streamDeckPressedAtMs);
+                                    shiftMap (hotkeyPressedAtMs);
                                     trimTrailingEmptyQuick();
                                     refreshQuick();
                                     if (syncPadUi) syncPadUi();
@@ -19386,6 +20973,9 @@ private:
                                            juce::dontSendNotification);
                         return;
                     }
+                    if (index < 0 || index >= (int) owner.quickButtons.size())
+                        return;
+                    owner.releaseQuickPairForRearrange (index, index);
                     const auto name = nameEditor.getText().trim();
                     if (name.isNotEmpty()) owner.quickButtons[(size_t) index].name = name;
                     owner.quickButtons[(size_t) index].targetIds = chosen;
@@ -19857,7 +21447,21 @@ private:
             }
         }
         serviceHotkeys(); // アンラッチ解除・リピート抑止の掃除(v0.36.1)
-        pollGlobalHotkeys(); // 全体ホットキー(v0.37、既定OFF)
+        pollGlobalHotkeys(); // 裏画面は登録済みだけ(v0.64.19)
+        serviceStreamDeckTimeout();
+        sendStreamDeckState();
+        if (pendingKeyConfigMigrationNotice)
+        {
+            pendingKeyConfigMigrationNotice = false;
+            juce::AlertWindow::showMessageBoxAsync (
+                juce::AlertWindow::InfoIcon,
+                juce::String::fromUTF8 ("キー設定の移行"),
+                juce::String::fromUTF8 (
+                    "旧「全体ホットキーON」を引き継ぎました。\n"
+                    "クイック/PADの割り当て済みキーだけ登録済みにし、"
+                    "M/SOLO/DIRECTはFPS誤作動防止のため未登録にしました。\n"
+                    "必要なものは設定メニュー「キー設定」で登録してください。"));
+        }
         if (remoteRunning.load() && (++remoteTick % 8) == 0)
             updateRemoteSnapshot(); // スマホPAD表示の追随(v0.37)
         // スマホのアンラッチ生存確認(v0.38): 生存信号が2秒途絶えたら
@@ -20488,6 +22092,16 @@ private:
     std::unique_ptr<juce::DocumentWindow> mainSettingsWindow;
     juce::ToggleButton autoStartToggle { juce::String::fromUTF8 ("自動起動") };
     juce::Label soloStatusLabel;
+    juce::Rectangle<int> verifyIconBounds; // 右上の版別確認アイコン(v0.64.18)
+    // ライセンス/アンインストール／初期化タブ(v0.64.18)
+    juce::TextEditor licenseNote, uninstallNote;
+    juce::TextButton initSettingsButton {
+        juce::String::fromUTF8 ("設定だけ初期化") };
+    juce::TextButton initWithProfilesButton {
+        juce::String::fromUTF8 ("プロファイルも含めて初期化") };
+    juce::TextButton disableAutoStartButton {
+        juce::String::fromUTF8 ("自動起動を解除") };
+    bool suppressAutosave = false; // 初期化後に自動保存で復活させない
     juce::Label profileLabel;
     juce::ComboBox profileBox;
     juce::TextEditor profileNameEditor;
@@ -20551,8 +22165,35 @@ private:
     juce::int64 hotkeyCaptureStartMs = 0; // 割り当て待ちの期限切れ用(v0.36.1)
     std::vector<int> pressedHotkeyIndices; // キーで押しているアンラッチ（複数同時押し可 v0.36.1）
     std::vector<juce::String> hotkeyDownDescs; // 押下中キー（オートリピート抑止 v0.36.1）
-    bool globalHotkeys = false; // 全体ホットキー(v0.37) 既定OFF
-    std::vector<juce::String> globalDownDescs; // 全体監視の押下中キー
+    bool globalHotkeys = false; // 裏画面でも使う(v0.64.19) 既定OFF
+    std::vector<juce::String> globalDownDescs; // 裏画面監視の押下中キー
+    std::array<bool, 3> hotkeyRegistered { false, false, false };
+    int muteTargetChannel = -1, muteTargetLayer = -1; // -1=選択中
+    bool keyConfigMigratedFromLegacy = false;
+    bool pendingKeyConfigMigrationNotice = false;
+    std::vector<int> toggledMomentaryIndices;
+    std::map<int, juce::int64> hotkeyPressedAtMs;
+    std::function<void()> keySettingsRefresh;
+    std::unique_ptr<juce::DocumentWindow> keySettingsWindow;
+    std::unique_ptr<juce::DocumentWindow> aboutWindow;
+    struct FastHotkeyTimer : public juce::Timer
+    {
+        std::function<void()> onTick;
+        void timerCallback() override { if (onTick) onTick(); }
+    };
+    FastHotkeyTimer fastHotkeyTimer;
+    bool streamDeckEnabled = false;
+    std::thread streamDeckThread;
+    std::atomic<bool> streamDeckRunning { false };
+    std::unique_ptr<juce::StreamingSocket> streamDeckListener;
+    std::unique_ptr<juce::StreamingSocket> streamDeckClient;
+    juce::CriticalSection streamDeckSendLock;
+    juce::String streamDeckToken, lastStreamDeckStateJson;
+    int streamDeckPort = 0;
+    std::shared_ptr<std::atomic<bool>> streamDeckAlive {
+        std::make_shared<std::atomic<bool>> (true) };
+    std::vector<int> streamDeckPressedIndices;
+    std::map<int, juce::int64> streamDeckPressedAtMs;
     // スマホPAD(v0.37)
     std::thread remoteThread;
     std::atomic<bool> remoteRunning { false };

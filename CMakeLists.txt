@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(TVVSM VERSION 0.64.17)
+project(TVVSM VERSION 0.64.19)
 set(CMAKE_CXX_STANDARD 17)
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -21,6 +21,11 @@ juce_add_gui_app(TVVSM
   COMPANY_NAME "tami"
   ICON_BIG Assets/icon.png
   ICON_SMALL Assets/icon.png)
+# VST/ASIO公式ロゴ(v0.64.19): Steinberg公式SDK素材を無改変で埋め込む
+juce_add_binary_data(TVVSMLogos SOURCES
+  Assets/VST_Compatible_Logo_Steinberg_with_TM.png
+  Assets/ASIO-compatible-logo-Steinberg-TM-BW.png)
+target_link_libraries(TVVSM PRIVATE TVVSMLogos)
 target_sources(TVVSM PRIVATE Source/Main.cpp
   ${rubberband_SOURCE_DIR}/single/RubberBandSingle.cpp
   ${rubberband_SOURCE_DIR}/src/ext/kissfft/kiss_fft.c
@@ -37,8 +42,9 @@ target_compile_definitions(TVVSM PRIVATE
   JUCE_USE_CURL=0
   JUCE_PLUGINHOST_VST3=1
   JUCE_USE_MP3AUDIOFORMAT=1 # 音声ファイル再生でMP3を読む(v0.39)
-  # ASIO有効化(v0.30): JUCE同梱ヘッダを使う。外部配布時はSteinbergとの
-  # ASIOライセンス契約が必要（未契約のまま配布しないこと）。
+  # ASIO有効化(v0.30): JUCE同梱ヘッダを使う。配布はASIO SDKの
+  # GPLv3選択（全体AGPLv3）で、Steinbergとの個別契約は使わない。
+  # 商標表記はTHIRD_PARTY_LICENSES.md参照(v0.64.18)。
   $<$<PLATFORM_ID:Windows>:JUCE_ASIO=1>
   JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:TVVSM,JUCE_PRODUCT_NAME>"
   JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:TVVSM,JUCE_VERSION>")
