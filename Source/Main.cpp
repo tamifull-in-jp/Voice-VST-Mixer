@@ -5,6 +5,7 @@
 #endif
 #include <JuceHeader.h>
 #include "BinaryData.h" // VST/ASIO公式ロゴ(v0.64.19)
+#include <array>
 #include <atomic>
 #include <functional>
 #include <thread>
@@ -5975,11 +5976,10 @@ public:
                   + juce::String (setting.bufferSize)
                   + juce::String::fromUTF8 ("／実値")
                   + juce::String (actualBuffer)
-                  + juce::String::fromUTF8 (
-                      "（ドライバ候補に無い指定は実値へ寄ります。"
-                      + juce::String::fromUTF8 (type.containsIgnoreCase ("ASIO")
-                          ? "ASIOはTVVSMを閉じてメーカー設定で変えてから開き直してください）"
-                          : "Windowsのサウンド設定で変えてから開き直してください）"));
+                  + juce::String::fromUTF8 ("（ドライバ候補に無い指定は実値へ寄ります。")
+                  + juce::String::fromUTF8 (type.containsIgnoreCase ("ASIO")
+                      ? "ASIOはTVVSMを閉じてメーカー設定で変えてから開き直してください）"
+                      : "Windowsのサウンド設定で変えてから開き直してください）");
         if (setting.sampleRate > 1
             && std::abs (setting.sampleRate - actualRate) > 1.0)
             note += juce::String::fromUTF8 (" ⚠SR指定")
@@ -14990,13 +14990,15 @@ private:
                     auto logos = area.removeFromTop (150);
                     // 公式素材は無改変・等比表示のみ。白地のまま出す。
                     if (vstLogo.isValid())
-                        g.drawImageWithin (vstLogo,
-                            logos.removeFromLeft (logos.getWidth() / 2).reduced (8),
-                            juce::RectanglePlacement::centred, false);
+                        { auto r = logos.removeFromLeft (logos.getWidth() / 2).reduced (8);
+                          g.drawImageWithin (vstLogo, r.getX(), r.getY(),
+                              r.getWidth(), r.getHeight(),
+                              juce::RectanglePlacement::centred, false); }
                     if (asioLogo.isValid())
-                        g.drawImageWithin (asioLogo,
-                            logos.reduced (8),
-                            juce::RectanglePlacement::centred, false);
+                        { auto r = logos.reduced (8);
+                          g.drawImageWithin (asioLogo, r.getX(), r.getY(),
+                              r.getWidth(), r.getHeight(),
+                              juce::RectanglePlacement::centred, false); }
                 }
                 void resized() override
                 {
@@ -15165,7 +15167,13 @@ private:
         const auto json = "{\"port\":" + juce::String (port)
             + ",\"token\":\"" + streamDeckToken
             + "\",\"version\":\"" + kAppVersion
-            + "\",\"pid\":" + juce::String ((int) juce::Process::getProcessID())
+            + "\",\"pid\":" + juce::String (
+#if JUCE_WINDOWS
+                (int) GetCurrentProcessId()
+#else
+                0
+#endif
+                )
             + "}";
         if (! streamDeckJsonFile().replaceWithText (json))
         {
@@ -15298,6 +15306,50 @@ private:
                 { if (alive->load()) releaseAllStreamDeckMomentary(); });
         }
     }
+    static std::array<juce::uint8, 20> sha1Digest (const juce::String& text)
+    {
+        const auto* input = reinterpret_cast<const juce::uint8*> (text.toRawUTF8());
+        const size_t len = std::strlen (text.toRawUTF8());
+        std::vector<juce::uint8> msg (input, input + len);
+        const juce::uint64 bitLen = (juce::uint64) len * 8;
+        msg.push_back (0x80);
+        while ((msg.size() % 64) != 56) msg.push_back (0);
+        for (int i = 7; i >= 0; --i)
+            msg.push_back ((juce::uint8) (bitLen >> (i * 8)));
+        juce::uint32 h[5] = { 0x67452301u, 0xefcdab89u, 0x98badcfeu,
+                              0x10325476u, 0xc3d2e1f0u };
+        auto rol = [] (juce::uint32 v, int n)
+        { return (juce::uint32) ((v << n) | (v >> (32 - n))); };
+        for (size_t chunk = 0; chunk < msg.size(); chunk += 64)
+        {
+            juce::uint32 w[80] {};
+            for (int i = 0; i < 16; ++i)
+                w[i] = ((juce::uint32) msg[chunk + i * 4] << 24)
+                     | ((juce::uint32) msg[chunk + i * 4 + 1] << 16)
+                     | ((juce::uint32) msg[chunk + i * 4 + 2] << 8)
+                     | (juce::uint32) msg[chunk + i * 4 + 3];
+            for (int i = 16; i < 80; ++i)
+                w[i] = rol (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+            juce::uint32 a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+            for (int i = 0; i < 80; ++i)
+            {
+                juce::uint32 f = 0, k = 0;
+                if (i < 20)      { f = (b & c) | ((~b) & d);          k = 0x5a827999u; }
+                else if (i < 40) { f = b ^ c ^ d;                     k = 0x6ed9eba1u; }
+                else if (i < 60) { f = (b & c) | (b & d) | (c & d);   k = 0x8f1bbcdcu; }
+                else             { f = b ^ c ^ d;                     k = 0xca62c1d6u; }
+                const juce::uint32 tmp = rol (a, 5) + f + e + k + w[i];
+                e = d; d = c; c = rol (b, 30); b = a; a = tmp;
+            }
+            h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+        }
+        std::array<juce::uint8, 20> out {};
+        for (int i = 0; i < 5; ++i)
+            for (int j = 0; j < 4; ++j)
+                out[(size_t) i * 4 + j] =
+                    (juce::uint8) (h[i] >> (24 - j * 8));
+        return out;
+    }
     bool streamDeckHandshake (juce::StreamingSocket& client)
     {
         juce::String headers;
@@ -15322,11 +15374,11 @@ private:
         if (key.isEmpty()) return false;
         const auto acceptSource = key
             + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-        juce::SHA1 sha (acceptSource.toRawUTF8(),
-                        std::strlen (acceptSource.toRawUTF8()));
-        const auto digest = sha.getResult();
+        // JUCE 8.0.12のリンク対象にSHA1が無いため、WebSocketの
+        // Sec-WebSocket-Accept専用に最小SHA1をここで計算する。
+        const auto digest = sha1Digest (acceptSource);
         const auto accept = juce::Base64::toBase64 (
-            digest.getData(), digest.getSize());
+            digest.data(), digest.size());
         const auto response =
             "HTTP/1.1 101 Switching Protocols\r\n"
             "Upgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -17471,12 +17523,6 @@ private:
         remoteSnapshot = std::move (snap);
         remoteChannels = std::move (chans);
         remotePlayer = pl;
-    }
-    static juce::String jsonEscape (juce::String t)
-    {
-        return t.replace ("\\", "\\\\").replace ("\"", "\\\"")
-                .replace ("\n", "\\n").replace ("\r", "")
-                .replace ("\t", "\\t"); // タブ入り名前でJSONが壊れないように(v0.39.1)
     }
     juce::String remoteStateJson()
     {
