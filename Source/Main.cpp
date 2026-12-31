@@ -14945,8 +14945,8 @@ private:
                             BinaryData::VST_Compatible_Logo_Steinberg_with_TM_png,
                             BinaryData::VST_Compatible_Logo_Steinberg_with_TM_pngSize);
                         asioLogo = juce::ImageCache::getFromMemory (
-                            BinaryData::ASIO_compatible_logo_Steinberg_TM_BW_png,
-                            BinaryData::ASIO_compatible_logo_Steinberg_TM_BW_pngSize);
+                            BinaryData::ASIOcompatiblelogoSteinbergTMBW_png,
+                            BinaryData::ASIOcompatiblelogoSteinbergTMBW_pngSize);
                     }
                     if (mode == 0)
                         text.setText (juce::String::fromUTF8 (
