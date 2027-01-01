@@ -4150,8 +4150,6 @@ private:
                               ? statusReceiving : statusWaiting);
             waitStep();
         }
-        if (diagView != nullptr) UnmapViewOfFile (diagView);
-        if (diagHandle != nullptr) CloseHandle (diagHandle);
         if (timerHandle != nullptr) CloseHandle (timerHandle);
         if (timeEndPeriodFn != nullptr) timeEndPeriodFn (1);
         if (winmm != nullptr) FreeLibrary (winmm);
