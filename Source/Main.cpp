@@ -24,18 +24,18 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.21";
+static constexpr const char* kAppVersion = "0.64.22";
 
 // 版別確認アイコン(v0.64.18): 配布案内(Discord/BOOTH/GitHub)の画像と
 // アプリ右上表示が一致するかで本物の目印にする。最終確認はSHA-256。
 // 生成: tools/make_verify_icon.py <version> (FNV-1a32("TVVSM-v"+版)から
 // パレット/形/ドット数/ストライプを決める)。次版ではスクリプト出力の
 // 定数をここへ差し替え、Assets/verify-v<版>.png も作り直す。
-static constexpr juce::uint32 kVerifyBg = 0xff2a1e3f;
-static constexpr juce::uint32 kVerifyFg = 0xffffa726;
+static constexpr juce::uint32 kVerifyBg = 0xff1e2a1e;
+static constexpr juce::uint32 kVerifyFg = 0xff3ddc8e;
 static constexpr juce::uint32 kVerifyDot = 0xffffffff;
-static constexpr int kVerifyShape = 3;  // 0円 1ひし形 2三角 3六角形
-static constexpr int kVerifyDots = 3;
+static constexpr int kVerifyShape = 1;  // 0円 1ひし形 2三角 3六角形
+static constexpr int kVerifyDots = 4;
 static constexpr int kVerifyStripe = 1; // 0なし 1斜線 2下バー
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
@@ -2628,6 +2628,7 @@ struct SharedBusSender
        #endif
     }
     bool isDesired() const { return desired.load(); }
+    void setHoldSilence (bool on) { holdSilence.store (on); } // v0.64.22 読込中無音保持
     int getStatus() const { return status.load(); }
     ApoDiagSnapshot getApoDiag() const
     {
@@ -2744,6 +2745,7 @@ private:
     static_assert (offsetof (SharedMemory, ring) == 40, "layout");
 
     std::atomic<bool> desired { false }, quit { false };
+    std::atomic<bool> holdSilence { false };
     std::atomic<int> status { statusOff };
     std::atomic<int> state { 0 }; // 0=停止 1=送信権あり 2=停止処理中
     std::atomic<int> inFlight { 0 };
@@ -3043,6 +3045,13 @@ private:
             ps.dueAccum = 240.0; // 最初の小刻み書き込みをすぐ出す
             ps.backlogEma = (double) backlog;
             // ここから下の書き込み処理へ続く
+        }
+        else if (holdSilence.load())
+        {
+            if (backlog > 0) flushInternalRing();
+            backlog = 0;
+            ps.lastAudioTick = nowTick;
+            ps.backlogEma = 0.0;
         }
         else if (nowTick - ps.lastAudioTick > kStallSilenceMs)
         {
@@ -4802,6 +4811,7 @@ public:
     bool menuLatencyVisible() const { return deviceInfoVisible; }
     MainComponent()
     {
+        recordExeStamp(); // v0.64.22 差し替え検出の基準
         juce::addDefaultFormatsToManager (formatManager);
         playerFormats.registerBasicFormats(); // 音声ファイル再生(v0.39)
 
@@ -4947,11 +4957,11 @@ public:
             "注意: 入力がAPOを入れたマイクと同じ共有モード取得だとループします。"
             "ASIO・排他・別デバイス入力で使ってください。"
             "VCバスをデバイスにも割り当てていると両方へ送られます。"
-            "起動・プロファイル切替ではOFFに戻ります（毎回手動でONしてください）。"
+            "この✅は通常設定とプロファイルに保存されます。再起動後やプロファイル切替後も、保存されたON/OFFで復元します（プロファイルに保存されます）。"
+            "APO未導入・登録ずれ・競合時は✅を保持したまま待機し、条件が揃うと自動で送り始めます。OFFにするとOFFのまま保持されます。"
             "平滑化のためVC側へ約15〜60msの追加遅延が入ります（ASIOブロックが大きいほど増えます）。"
             "ハウリングしたらすぐOFFにしてください。"));
-        apoVcToggle.onClick = [this]
-        { apoVcSender.setDesired (apoVcToggle.getToggleState()); };
+        apoVcToggle.onClick = [this] { applySendDesired(); saveAutosaveNow(); };
         apoStatusLabel.setFont (ui::fontSmall());
         apoStatusLabel.setJustificationType (juce::Justification::centredLeft);
         apoStatusLabel.setText (juce::String::fromUTF8 ("APO送信: OFF"),
@@ -5057,11 +5067,11 @@ public:
             "（仮想ケーブル不要。プラグインはこのタブ下部の「OBSプラグインを導入」で入れられます）。"
             "ONの間、OBSには配信バスの音が届きます（配信送りが0のチャンネルは無音になります）。"
             "配信バスをデバイスにも割り当てていると両方へ送られます。"
-            "起動・プロファイル切替ではOFFに戻ります（毎回手動でONしてください）。"
+            "この✅は通常設定とプロファイルに保存されます。再起動後やプロファイル切替後も、保存されたON/OFFで復元します（プロファイルに保存されます）。"
+            "OBSプラグイン未導入・競合時は✅を保持したまま待機し、条件が揃うと自動で送り始めます。OFFにするとOFFのまま保持されます。"
             "平滑化のためOBS側へ約15〜60msの追加遅延が入ります（ASIOブロックが大きいほど増えます）。"
             "ミキサーを止めるとOBS側は無音に戻ります。"));
-        obsStreamToggle.onClick = [this]
-        { obsStreamSender.setDesired (obsStreamToggle.getToggleState()); };
+        obsStreamToggle.onClick = [this] { applySendDesired(); saveAutosaveNow(); };
         obsStatusLabel.setFont (ui::fontSmall());
         obsStatusLabel.setJustificationType (juce::Justification::centredLeft);
         obsStatusLabel.setText (juce::String::fromUTF8 ("OBS送信: OFF"),
@@ -5990,10 +6000,24 @@ public:
         populateOutputDevices();
         applyAllOutputBuses(); // 共用バスの取り残し防止(v0.36.1)
         refreshAutoStartUi();
+        if (isAutoStartRegistered() && autoStartPathMismatch()
+            && juce::File::getSpecialLocation (juce::File::currentExecutableFile)
+                   .getFileName().equalsIgnoreCase ("TVVSM.exe"))
+        {
+            // v0.64.22: 自動起動ONのまま別フォルダの新exeを起動したら、
+            // 登録先を今のexeへ自動更新する（旧版が毎回戻る事故防止）。
+            if (applyAutoStart (true))
+            {
+                refreshAutoStartUi();
+                soloStatusLabel.setText (juce::String::fromUTF8 (
+                    "自動起動の登録先を今のTVVSM.exeに自動更新しました"),
+                    juce::dontSendNotification);
+            }
+        }
         if (! tutorialSeen) // 初回起動時の案内(v0.34)
             juce::MessageManager::callAsync ([this] { openTutorial(); });
         if (autoStartPathMismatch())
-            soloStatusLabel.setText (juce::String::fromUTF8 ("⚠ 自動起動の登録先が古いexeです（「自動起動⚠」をクリックで今のexeに更新）"),
+            soloStatusLabel.setText (juce::String::fromUTF8 ("⚠ 自動起動の登録先を今のexeへ自動更新できませんでした（「自動起動⚠」をクリックで再試行）"),
                                      juce::dontSendNotification);
         setWantsKeyboardFocus (true); // ホットキー(v0.36)
         addKeyListener (this);
@@ -8489,6 +8513,7 @@ public:
     void refreshObsInstallUi()
     {
         const auto st = obsInstall::queryState();
+        obsInstallStateCache = st;
         juce::String status;
         juce::Colour colour = ui::text;
         if (! st.supported)
@@ -8517,6 +8542,7 @@ public:
         obsRemoveButton.setEnabled (st.supported && st.installed
                                     && ! obsInstallBusy);
         obsInstallRefreshButton.setEnabled (! obsInstallBusy);
+        if (! loadingState) applySendDesired(); // 導入後に✅保持のまま自動開始
     }
     void doObsInstall() { runObsOperation (true); }
     void doObsRemove() { runObsOperation (false); }
@@ -8632,10 +8658,22 @@ public:
                     "\nDLLが見つかりません。「APOを導入／更新」でDLLを配置し直してください。");
                 colour = ui::yellow;
             }
+            else if (! st.dllMatchesEmbedded)
+            {
+                status += juce::String::fromUTF8 (
+                    "\nDLL: 不一致（旧版／別版）。同じマイクのまま「APOを導入／更新」→PC再起動してください。");
+                colour = ui::yellow;
+            }
+            else if (st.restartPending)
+            {
+                status += juce::String::fromUTF8 (
+                    "\nDLL: ファイルは新版。再起動待ちです（再起動するまで旧DLLが動いている可能性があります）。");
+                colour = ui::yellow;
+            }
             else
             {
                 status += juce::String::fromUTF8 (
-                    "\nDLL: あり。版更新は同じマイクのまま「APOを導入／更新」→PC再起動です。");
+                    "\nDLL: 新版（このTVVSMと一致）。");
                 colour = ui::green;
             }
             canUninstall = true;
@@ -8663,6 +8701,7 @@ public:
         apoUninstallButton.setEnabled (canUninstall);
         apoMicBox.setEnabled (canSelectMic);
         apoInstallRefreshButton.setEnabled (true);
+        if (! loadingState) applySendDesired(); // 導入後に✅保持のまま自動開始
     }
 
     void confirmApoInstall()
@@ -12985,6 +13024,50 @@ private:
         return false;
        #endif
     }
+    // APO/OBS送信✅(v0.64.22): ✅自体は利用者の希望として通常設定・
+    // プロファイルへ保存する。実送信は導入状態が揃った時だけ有効化し、
+    // 未導入/登録ずれ/競合では✅を保持したまま待機する。競合は送信側
+    // ワーカーが判定して待機する。OFF希望はそのままOFFで保持する。
+    void applySendDesired()
+    {
+        const bool apoReady = ! apoInstallBusy
+                              && apoInstallStateCache.installed
+                              && apoInstallStateCache.slotMatches
+                              && apoInstallStateCache.dllExists
+                              && apoInstallStateCache.endpointActive
+                              && apoInstallStateCache.registeredDllMatches;
+        apoVcSender.setDesired (apoVcToggle.getToggleState() && apoReady);
+        const bool obsReady = ! obsInstallBusy
+                              && obsInstallStateCache.supported
+                              && obsInstallStateCache.installed;
+        obsStreamSender.setDesired (obsStreamToggle.getToggleState() && obsReady);
+    }
+    // 同一パスexe差し替え検出(v0.64.22): 起動時のサイズ/更新時刻を
+    // 基準にし、実行中にTVVSM.exeが上書きされたら再起動を案内する。
+    void recordExeStamp()
+    {
+        const auto exe = juce::File::getSpecialLocation (
+            juce::File::currentExecutableFile);
+        exeStampSize = exe.getSize();
+        exeStampTimeMs = exe.getLastModificationTime().toMilliseconds();
+        exeReplacedWarned = false;
+    }
+    void checkExeReplaced()
+    {
+        if (exeReplacedWarned || exeStampSize <= 0) return;
+        const auto exe = juce::File::getSpecialLocation (
+            juce::File::currentExecutableFile);
+        if (! exe.existsAsFile()) return; // 置換途中の一瞬は待つ
+        if (exe.getSize() != exeStampSize
+            || exe.getLastModificationTime().toMilliseconds() != exeStampTimeMs)
+        {
+            exeReplacedWarned = true;
+            soloStatusLabel.setColour (juce::Label::textColourId, ui::yellow);
+            soloStatusLabel.setText (juce::String::fromUTF8 (
+                "⚠ TVVSM.exeが新しいファイルに差し替わっています。今動いているのは旧版です。TVVSMを終了して起動し直してください"),
+                juce::dontSendNotification);
+        }
+    }
     // トグル表示を実際の登録状態に合わせ、パス不一致なら分かる表示にする
     void refreshAutoStartUi()
     {
@@ -13019,8 +13102,10 @@ private:
         root->setAttribute ("verticalLayout", verticalLayout);
         root->setAttribute ("mixMonitor", mixMonitor.load()); // 耳への出し方(v0.31)
         root->setAttribute ("directAutoUnity", directAutoUnity.load()); // DIRECT押下時の耳音量(v0.60)
-        root->setAttribute ("apoVcSend", false); // VCバス→APO送信(v0.61): 安全のため保存復元しない(起動/切替でOFF)
-        root->setAttribute ("obsStreamSend", false); // 配信バス→OBS直結(v0.63)も同様
+        // VC→APO / 配信→OBS送信✅(v0.64.22): 通常設定にもプロファイル
+        // にも保存し、再起動/切替後は保存値で復元する。
+        root->setAttribute ("apoVcSend", apoVcToggle.getToggleState());
+        root->setAttribute ("obsStreamSend", obsStreamToggle.getToggleState());
         root->setAttribute ("faderLayer", faderLayer.load()); // v0.35 耳/配/VC
         for (int i = 0; i < 3; ++i) // レイヤー名(v0.58.1 自分で決められる)
             root->setAttribute ("layerName" + juce::String (i),
@@ -13323,6 +13408,12 @@ private:
         pendingInitialOutputType.clear(); pendingInitialOutputName.clear();
         initialDeviceStatusOverride.clear();
         loadMuteGate.store (true); // 適用完了まで中間状態を音に出さない(v0.29.1)
+        // 読込中は旧構成のまま送らない。✅希望は後段で保存値へ合わせ、
+        // デバイス/バス適用完了後にだけ実送信を復元する(v0.64.22)。
+        apoVcSender.setHoldSilence (apoVcToggle.getToggleState());
+        obsStreamSender.setHoldSilence (obsStreamToggle.getToggleState());
+        if (! apoVcToggle.getToggleState()) apoVcSender.setDesired (false);
+        if (! obsStreamToggle.getToggleState()) obsStreamSender.setDesired (false);
         int failures = 0;
         preservedFailedFx.clear(); // 前の構成の保持分を持ち越さない
         quickEditWindow.reset(); // 対象が入れ替わるため編集窓は閉じる
@@ -13389,15 +13480,13 @@ private:
         directAutoUnity.store (root.getBoolAttribute ("directAutoUnity", false));
         directAutoUnityToggle.setToggleState (directAutoUnity.load(),
                                               juce::dontSendNotification);
-        // VCバス→APO送信(v0.61): 起動・プロファイル切替では必ずOFF。
-        // ONのまま終了/切替しても、無操作で相手の聞く音がVCバス
-        // (VC送り0なら無音)に切り替わらないようにする(監査指摘)。
-        // 使う時は設定「出力分け」で毎回手動ONする。
-        apoVcToggle.setToggleState (false, juce::dontSendNotification);
-        apoVcSender.setDesired (false);
-        // 配信バス→OBS直結(v0.63)も同様に必ずOFFから始める。
-        obsStreamToggle.setToggleState (false, juce::dontSendNotification);
-        obsStreamSender.setDesired (false);
+        // VC→APO / 配信→OBS送信✅(v0.64.22): 保存値を希望として復元。
+        // 旧設定/旧プロファイルは属性が無い/falseのためOFF。実送信は
+        // 読込完了後、導入状態を確認してから有効化する。
+        apoVcToggle.setToggleState (root.getBoolAttribute ("apoVcSend", false),
+                                    juce::dontSendNotification);
+        obsStreamToggle.setToggleState (root.getBoolAttribute ("obsStreamSend", false),
+                                        juce::dontSendNotification);
         faderLayer.store (juce::jlimit (0, 2, root.getIntAttribute ("faderLayer", 1))); // v0.35 旧設定は配信
         for (int i = 0; i < 3; ++i) // レイヤー名(v0.58.1 旧設定は既定の耳/配/VC)
         {
@@ -13534,7 +13623,9 @@ private:
             // 自動保存からの復元でのみ登録を合わせる。プロファイル切替では
             // レジストリを無言で書き換えない（旧プロファイルのautoStart属性も無視 v0.28.1）。
             const bool wantAutoStart = root.getBoolAttribute ("autoStart", false);
-            if (wantAutoStart != isAutoStartRegistered()
+            if (((wantAutoStart && (! isAutoStartRegistered()
+                                     || autoStartPathMismatch()))
+                 || (! wantAutoStart && isAutoStartRegistered()))
                 && ! applyAutoStart (wantAutoStart))
                 soloStatusLabel.setText (juce::String::fromUTF8 ("⚠ 自動起動の登録を復元できませんでした"),
                                          juce::dontSendNotification);
@@ -13964,6 +14055,13 @@ private:
         if (syncPadUi) syncPadUi(); // PAD窓の表示を設定に合わせる(v0.29.1)
         lastAutosavedText.clear(); // 次の自動保存でこの状態を書き込む
         lastCheapSignature.clear();
+        // デバイス/出力バス適用後に送信✅を復元(v0.64.22)。未導入時は
+        // ✅保持のまま待機し、導入状態が揃えばrefresh側で自動開始する。
+        refreshApoInstallUi();
+        refreshObsInstallUi();
+        apoVcSender.setHoldSilence (false);
+        obsStreamSender.setHoldSilence (false);
+        applySendDesired();
         loadMuteGate.store (false);
         loadingState = false;
         updateFastHotkeyTimer();
@@ -18782,7 +18880,7 @@ private:
                 auto shared = std::shared_ptr<juce::XmlElement> (std::move (xml));
                 auto* alert = new juce::AlertWindow (
                     juce::String::fromUTF8 ("設定ファイルの読み込み"),
-                    juce::String::fromUTF8 ("今の設定をこのファイルの内容に置き換えます。\n")
+                    juce::String::fromUTF8 ("今の設定をこのファイルの内容に置き換えます。APO/OBS送信✅もファイルの保存値で復元します（プロファイルに保存されます）。\n")
                         + file.getFullPathName(),
                     juce::AlertWindow::QuestionIcon);
                 alert->addButton (juce::String::fromUTF8 ("読み込む"), 1);
@@ -21906,6 +22004,19 @@ private:
     }
     void timerCallback() override
     {
+        if (++exeStampCounter >= 75) // 約5秒ごと(v0.64.22)
+        {
+            exeStampCounter = 0;
+            checkExeReplaced();
+            if (! loadingState && ! apoInstallBusy && ! obsInstallBusy
+                && (apoVcToggle.getToggleState()
+                    || obsStreamToggle.getToggleState()))
+            {
+                apoInstallStateCache = apoInstall::queryState();
+                obsInstallStateCache = obsInstall::queryState();
+                applySendDesired();
+            }
+        }
         syncLinkedFx(); // 行き先パターン連携コピーの設定同期(v0.64.8)
         refreshFxDestToggles(); // 選択FXにチェックを追随(v0.64.8)
         {   // VCバス→APO送信の状態表示(v0.61)
@@ -21919,6 +22030,9 @@ private:
                 "APO送信: Windows以外では使えません" };
             const int apoSt = juce::jlimit (0, 6, apoVcSender.getStatus());
             auto apoText = juce::String::fromUTF8 (apoTexts[apoSt]);
+            if (apoVcToggle.getToggleState() && ! apoVcSender.isDesired())
+                apoText = juce::String::fromUTF8 (
+                    "APO送信: ON保持・待機（APO未導入／登録ずれのため送っていません。導入が揃うと自動開始）");
             const auto diag = apoVcSender.getApoDiag();
             #if JUCE_WINDOWS
             const uint64_t nowTick = (uint64_t) GetTickCount64();
@@ -22002,7 +22116,10 @@ private:
                 "OBS送信: エラー（状態を確認してください）",
                 "OBS送信: Windows以外では使えません" };
             const int obsSt = juce::jlimit (0, 6, obsStreamSender.getStatus());
-            const auto obsText = juce::String::fromUTF8 (obsTexts[obsSt]);
+            auto obsText = juce::String::fromUTF8 (obsTexts[obsSt]);
+            if (obsStreamToggle.getToggleState() && ! obsStreamSender.isDesired())
+                obsText = juce::String::fromUTF8 (
+                    "OBS送信: ON保持・待機（OBSプラグイン未導入のため送っていません。導入が揃うと自動開始）");
             if (obsStatusLabel.getText() != obsText)
                 obsStatusLabel.setText (obsText, juce::dontSendNotification);
         }
@@ -22769,6 +22886,11 @@ private:
         juce::String::fromUTF8 ("状態を再確認") };
     std::vector<std::wstring> apoMicGuids; // コンボ項目id-1が添字
     apoInstall::State apoInstallStateCache;
+    obsInstall::State obsInstallStateCache;
+    juce::int64 exeStampSize = 0;
+    juce::int64 exeStampTimeMs = 0;
+    int exeStampCounter = 0;
+    bool exeReplacedWarned = false;
     bool apoInstallBusy = false;
     // 再生APO吸収の導入(v0.64.10): 設定「出力分け」タブ下部
     juce::Label renderApoInstallTitleLabel, renderApoDeviceLabel;
@@ -23064,6 +23186,233 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
 };
 
+// ===== 単一起動(v0.64.22) =====
+// 配布名はTVVSM.exeで統一し同じ場所へ上書きする前提。旧版と新版が
+// 並行起動すると自動起動・APO/OBS送信・設定保存が競合するため、
+// 2つ目は既存窓を前面化して案内を出し、起動せず終了する。
+// APO/OBS導入の昇格ヘルパーはこの判定より前に処理して例外にする。
+namespace singleInstance
+{
+#if JUCE_WINDOWS
+    struct Info
+    {
+        std::uint32_t magic = 0;
+        std::uint32_t pid = 0;
+        wchar_t version[32] = {};
+        wchar_t exe[1024] = {};
+        std::uint64_t hwnd = 0;
+        std::uint64_t exeSize = 0;
+        std::uint64_t exeTime = 0;
+    };
+    inline HANDLE mutexHandle = nullptr;
+    inline HANDLE eventHandle = nullptr;
+    inline HANDLE mappingHandle = nullptr;
+    inline Info* infoView = nullptr;
+
+    inline std::wstring currentExePath()
+    {
+        wchar_t buf[1024] = {};
+        const DWORD n = GetModuleFileNameW (nullptr, buf, 1024);
+        return n > 0 ? std::wstring (buf, n) : std::wstring();
+    }
+    inline bool foreground (HWND hwnd)
+    {
+        if (hwnd == nullptr || ! IsWindow (hwnd)) return false;
+        if (IsIconic (hwnd)) ShowWindow (hwnd, SW_RESTORE);
+        BringWindowToTop (hwnd);
+        return SetForegroundWindow (hwnd) != FALSE;
+    }
+    inline void exeStamp (std::uint64_t& size, std::uint64_t& time)
+    {
+        size = 0; time = 0;
+        WIN32_FILE_ATTRIBUTE_DATA data {};
+        if (GetFileAttributesExW (currentExePath().c_str(),
+                                  GetFileExInfoStandard, &data))
+        {
+            size = ((std::uint64_t) data.nFileSizeHigh << 32)
+                   | data.nFileSizeLow;
+            time = ((std::uint64_t) data.ftLastWriteTime.dwHighDateTime << 32)
+                   | data.ftLastWriteTime.dwLowDateTime;
+        }
+    }
+    inline void showAlreadyRunning (const std::wstring& version,
+                                    const std::wstring& exe,
+                                    DWORD pid,
+                                    bool foregrounded = false,
+                                    bool exeReplaced = false)
+    {
+        std::wstring text = foregrounded
+            ? L"TVVSMはすでに起動しています。既存の窓を前面に出しました。\n\n"
+            : L"TVVSMはすでに起動しています（既存の窓を前面に出せませんでした）。\n\n";
+        if (exeReplaced)
+            text += L"TVVSM.exeが差し替わっています。今動いているのは旧版です。"
+                    L"終了してから起動し直してください。\n\n";
+        if (! version.empty()) text += L"起動中: TVVSM v" + version + L"\n";
+        if (! exe.empty()) text += L"場所: " + exe + L"\n";
+        if (pid != 0) text += L"PID: " + std::to_wstring (pid) + L"\n";
+        text += L"\n新しい版へ替える場合は、起動中のTVVSMを終了してから、"
+                L"同じTVVSM.exeへ上書きして起動し直してください。";
+        MessageBoxW (nullptr, text.c_str(), L"TVVSM",
+                     MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    }
+    struct ExistingGui
+    {
+        DWORD pid = 0;
+        HWND hwnd = nullptr;
+        std::wstring version;
+        std::wstring exe;
+    };
+    inline std::wstring processExePath (DWORD pid)
+    {
+        HANDLE proc = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION,
+                                   FALSE, pid);
+        if (proc == nullptr) return {};
+        wchar_t buf[1024] = {};
+        DWORD size = 1024;
+        const bool ok = QueryFullProcessImageNameW (proc, 0, buf, &size) != FALSE;
+        CloseHandle (proc);
+        return ok ? std::wstring (buf, size) : std::wstring();
+    }
+    inline BOOL CALLBACK enumExistingGui (HWND hwnd, LPARAM param)
+    {
+        auto* found = reinterpret_cast<ExistingGui*> (param);
+        if (found->hwnd != nullptr || ! IsWindowVisible (hwnd)) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId (hwnd, &pid);
+        if (pid == 0 || pid == GetCurrentProcessId()) return TRUE;
+        wchar_t title[256] = {};
+        if (GetWindowTextW (hwnd, title, 256) <= 0) return TRUE;
+        const std::wstring titleText (title);
+        // 主窓タイトル「TVVSM vX.Y.Z」だけを主判定にする。改名した
+        // 旧exe(TVVSM (1).exe等)も拾い、設定窓は誤検出しない。
+        if (titleText.rfind (L"TVVSM v", 0) != 0
+            || titleText.size() < 9
+            || titleText[7] < L'0' || titleText[7] > L'9')
+            return TRUE;
+        const std::wstring exe = processExePath (pid);
+        found->pid = pid;
+        found->hwnd = hwnd;
+        found->exe = exe;
+        found->version = titleText.substr (7);
+        return FALSE;
+    }
+    inline ExistingGui findExistingGui()
+    {
+        ExistingGui found;
+        EnumWindows (enumExistingGui, reinterpret_cast<LPARAM> (&found));
+        return found;
+    }
+    inline void writeOwnInfo (HWND hwnd)
+    {
+        if (infoView == nullptr) return;
+        Info info;
+        info.magic = 0;
+        info.pid = GetCurrentProcessId();
+        const std::wstring version (kAppVersion, kAppVersion + std::strlen (kAppVersion));
+        wcsncpy_s (info.version, version.c_str(), _TRUNCATE);
+        wcsncpy_s (info.exe, currentExePath().c_str(), _TRUNCATE);
+        info.hwnd = (std::uint64_t) (uintptr_t) hwnd;
+        exeStamp (info.exeSize, info.exeTime);
+        *infoView = info;
+        MemoryBarrier();
+        infoView->magic = 0x54565653u; // 'TVVS' 最後に公開
+    }
+    inline bool claimOrShowExisting()
+    {
+        eventHandle = CreateEventW (nullptr, FALSE, FALSE,
+                                    L"Local\\TVVSM.ShowExisting.v1");
+        mappingHandle = CreateFileMappingW (
+            INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+            (DWORD) sizeof (Info), L"Local\\TVVSM.InstanceInfo.v1");
+        if (mappingHandle != nullptr)
+            infoView = (Info*) MapViewOfFile (mappingHandle,
+                                              FILE_MAP_ALL_ACCESS,
+                                              0, 0, sizeof (Info));
+        SetLastError (ERROR_SUCCESS);
+        mutexHandle = CreateMutexW (nullptr, FALSE,
+                                    L"Local\\TVVSM.SingleInstance.v1");
+        if (mutexHandle == nullptr
+            && GetLastError() == ERROR_ACCESS_DENIED)
+        {
+            // 管理者実行中の既存GUI等。開けない=既存ありとして二重起動しない。
+            const auto existing = findExistingGui();
+            const bool fg = foreground (existing.hwnd);
+            showAlreadyRunning (existing.version, existing.exe,
+                                existing.pid, fg);
+            return false;
+        }
+        if (mutexHandle != nullptr)
+        {
+            const DWORD wait = WaitForSingleObject (mutexHandle, 0);
+            if (wait == WAIT_TIMEOUT || wait == WAIT_FAILED)
+            {
+                // 既存の新版が所有中。情報が書かれるまで少し待つ。
+                Info existing;
+                for (int i = 0; i < 10; ++i)
+                {
+                    if (infoView != nullptr && infoView->magic == 0x54565653u)
+                    { existing = *infoView; break; }
+                    Sleep (100);
+                }
+                if (eventHandle != nullptr) SetEvent (eventHandle);
+                HWND hwnd = (HWND) (uintptr_t) existing.hwnd;
+                DWORD ownerPid = 0;
+                if (hwnd != nullptr && IsWindow (hwnd))
+                    GetWindowThreadProcessId (hwnd, &ownerPid);
+                if (ownerPid != existing.pid) hwnd = nullptr;
+                const bool fg = foreground (hwnd);
+                std::uint64_t size = 0, time = 0;
+                exeStamp (size, time);
+                const bool replaced = existing.exeSize != 0
+                    && _wcsicmp (existing.exe, currentExePath().c_str()) == 0
+                    && (existing.exeSize != size || existing.exeTime != time);
+                showAlreadyRunning (existing.version, existing.exe,
+                                    existing.pid, fg, replaced);
+                return false;
+            }
+        }
+        // mutexを持たない旧版GUIが残っている場合も並行起動させない。
+        const auto existing = findExistingGui();
+        if (existing.hwnd != nullptr)
+        {
+            const bool fg = foreground (existing.hwnd);
+            showAlreadyRunning (existing.version, existing.exe,
+                                existing.pid, fg);
+            return false;
+        }
+        writeOwnInfo (nullptr);
+        return true;
+    }
+    inline void publishWindow (void* nativeHandle)
+    {
+        writeOwnInfo ((HWND) nativeHandle);
+    }
+    inline bool pollShowRequest()
+    {
+        return eventHandle != nullptr
+               && WaitForSingleObject (eventHandle, 0) == WAIT_OBJECT_0;
+    }
+    inline void shutdown()
+    {
+        if (infoView != nullptr) UnmapViewOfFile (infoView);
+        infoView = nullptr;
+        if (mappingHandle != nullptr) CloseHandle (mappingHandle);
+        if (eventHandle != nullptr) CloseHandle (eventHandle);
+        if (mutexHandle != nullptr)
+        {
+            ReleaseMutex (mutexHandle);
+            CloseHandle (mutexHandle);
+        }
+        mappingHandle = eventHandle = mutexHandle = nullptr;
+    }
+#else
+    inline bool claimOrShowExisting() { return true; }
+    inline void publishWindow (void*) {}
+    inline bool pollShowRequest() { return false; }
+    inline void shutdown() {}
+#endif
+}
+
 class LatencyProbeApplication : public juce::JUCEApplication
 {
 public:
@@ -23078,6 +23427,8 @@ public:
             || renderApoInstall::handleHelperCommandLine (helperExitCode)
             || obsInstall::handleHelperCommandLine (helperExitCode))
             std::_Exit (helperExitCode);
+        if (! singleInstance::claimOrShowExisting())
+            std::_Exit (0); // 既存窓を前面化済み(v0.64.22)
         juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel); // UIテーマ(v0.29)
         // タイトルにバージョンを出す（古いexeを起動していないか一目で分かるように）
         mainWindow.reset (new MainWindow (getApplicationName() + " v" + getApplicationVersion()));
@@ -23085,6 +23436,7 @@ public:
     void shutdown() override
     {
         mainWindow = nullptr;
+        singleInstance::shutdown();
         juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
     }
 
@@ -23112,6 +23464,8 @@ private:
             setResizeLimits (1100, 680, 100000, 100000); // v0.35 // 部品が消えるほど縮めない(v0.30)
             centreWithSize (getWidth(), getHeight());
             setVisible (true);
+            if (auto* peer = getPeer())
+                singleInstance::publishWindow (peer->getNativeHandle());
             startTimer (250);
             timerCallback();
         }
@@ -23130,6 +23484,14 @@ private:
     private:
         void timerCallback() override
         {
+            if (singleInstance::pollShowRequest())
+            {
+                setVisible (true);
+                if (isMinimised()) setMinimised (false);
+                toFront (true);
+                if (auto* peer = getPeer())
+                    singleInstance::publishWindow (peer->getNativeHandle());
+            }
             if (comp == nullptr) return;
             menuLatencyLabel.setVisible (comp->menuLatencyVisible());
             if (menuLatencyLabel.getText() != comp->menuLatencyText())

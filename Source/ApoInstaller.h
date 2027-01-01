@@ -77,6 +77,10 @@ namespace apoInstall
         bool slotMatches = false;   // 記録スロットの実値が自APO
         bool slotRewritten = false; // 記録スロットが他CLSIDに書き換わっている
         bool dllExists = false;
+        bool dllMatchesEmbedded = false; // 配置DLL=このexe埋め込み版(v0.64.22)
+        bool endpointActive = false;
+        bool registeredDllMatches = false;
+        bool restartPending = false;     // DLL更新が今回の起動より後(v0.64.22)
         std::string registeredDll; // UTF-8
         std::vector<Endpoint> endpoints;
     };
@@ -548,9 +552,36 @@ namespace detail
         return equal;
     }
 
+    inline bool embeddedDllMatchesFile (const std::wstring& path)
+    {
+        HRSRC res = FindResourceW (nullptr, MAKEINTRESOURCEW (kDllResourceId),
+                                   MAKEINTRESOURCEW (10));
+        HGLOBAL mem = res != nullptr ? LoadResource (nullptr, res) : nullptr;
+        DWORD size = res != nullptr ? SizeofResource (nullptr, res) : 0;
+        const BYTE* data = mem != nullptr ? (const BYTE*) LockResource (mem) : nullptr;
+        return data != nullptr && size >= 10240
+               && fileBytesEqual (path, data, size);
+    }
+    inline std::uint64_t unixNowSeconds()
+    {
+        FILETIME ft{};
+        GetSystemTimeAsFileTime (&ft);
+        ULARGE_INTEGER v{};
+        v.LowPart = ft.dwLowDateTime; v.HighPart = ft.dwHighDateTime;
+        return v.QuadPart > 116444736000000000ull
+             ? (v.QuadPart - 116444736000000000ull) / 10000000ull : 0;
+    }
+    inline void markDllUpdated()
+    {
+        // 再起動待ち判定用。失敗しても導入自体は成功扱いのままにする。
+        writeString (kAppKey, L"DllUpdatedUnix",
+                     std::to_wstring (unixNowSeconds()));
+    }
+
     // exe埋め込みDLLをProgram Files側へ展開する。既存と同一バイトなら
     // 触らない(audiodgが掴んでいても再導入を邪魔しないため)。
-    inline bool extractEmbeddedDll (std::wstring& error, bool& logWarning)
+    inline bool extractEmbeddedDll (std::wstring& error, bool& logWarning,
+                                    bool* changed = nullptr)
     {
         logWarning = ! ensureLogWritable();
         if (! ensureDllDir())
@@ -576,9 +607,11 @@ namespace detail
         std::wstring dst = installedDllPath();
         if (fileBytesEqual (dst, data, size))
         {
+            if (changed != nullptr) *changed = false;
             applyDllFileDacl (dst);
             return true;
         }
+        if (changed != nullptr) *changed = true;
         std::wstring tmp = dst + L".tmp-" + std::to_wstring (GetCurrentProcessId());
         HANDLE h = CreateFileW (tmp.c_str(), GENERIC_WRITE, 0, nullptr,
                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -794,12 +827,14 @@ namespace detail
                          L"変更していません。" };
             std::wstring extractError;
             bool logWarning = false;
-            if (! extractEmbeddedDll (extractError, logWarning))
+            bool dllChanged = false;
+            if (! extractEmbeddedDll (extractError, logWarning, &dllChanged))
                 return { codeError, extractError };
             if (! writeRegistration (installedDllPath()))
                 return { codeError,
                          L"APO DLLは配置しましたがCOM登録を更新できませんでした。"
                          L"PC再起動後に「状態を再確認」してください。" };
+            if (dllChanged) markDllUpdated();
             std::wstring message =
                 L"APO DLLを更新しました: " + name + L"（LFX、設定・バックアップはそのまま）\n"
                 L"新しいDLLの反映にはPCを再起動してください"
@@ -979,11 +1014,12 @@ namespace detail
                      L"PC再起動後に「元に戻す」を試してください。" };
         }
 
+        markDllUpdated();
         std::wstring message =
             L"APOを導入しました: " + target.nameWide + L"（LFX、ゲイン1.000）\n"
             L"反映にはPCを再起動してください（再起動するまでは効きません）。\n"
             L"再起動後、Discord等のマイクにこのマイクを選び、"
-            L"「VCバスをAPOへ送る」をONにしてください。";
+            L"「VCバスをAPOへ送る」の✅がONなら自動で送り始めます（✅はプロファイルに保存されます）。";
         if (target.state != 1)
             message += L"\n※選んだマイクは現在「有効」ではありません。"
                        L"Windowsのサウンド設定で有効化を確認してください。";
@@ -1201,6 +1237,26 @@ inline State queryState()
     std::wstring dll = registeredDllWide.empty() ? installedDllPath()
                                                  : registeredDllWide;
     st.dllExists = GetFileAttributesW (dll.c_str()) != INVALID_FILE_ATTRIBUTES;
+    st.registeredDllMatches = ! registeredDllWide.empty()
+        && _wcsicmp (registeredDllWide.c_str(), installedDllPath().c_str()) == 0;
+    for (const auto& ep : st.endpoints)
+        if (_wcsicmp (ep.guid.c_str(), st.endpointGuid.c_str()) == 0)
+            st.endpointActive = ep.state == 1;
+    st.dllMatchesEmbedded = st.dllExists && embeddedDllMatchesFile (dll);
+    {
+        const std::wstring updatedText =
+            readStringValue (kAppKey, L"DllUpdatedUnix");
+        std::uint64_t updated = 0;
+        for (wchar_t ch : updatedText)
+        {
+            if (ch < L'0' || ch > L'9') { updated = 0; break; }
+            updated = updated * 10 + (std::uint64_t) (ch - L'0');
+        }
+        const std::uint64_t now = unixNowSeconds();
+        const std::uint64_t boot = now > GetTickCount64() / 1000
+                                 ? now - GetTickCount64() / 1000 : 0;
+        st.restartPending = st.dllMatchesEmbedded && updated > boot + 5;
+    }
     return st;
 }
 
