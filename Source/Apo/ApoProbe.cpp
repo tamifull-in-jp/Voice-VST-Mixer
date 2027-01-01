@@ -1,11 +1,12 @@
-// ApoProbe v0.2.0 - capture APO prototype (passthrough / gain / shared
+// ApoProbe v0.64.21 - capture APO (auto 44.1/48/96 kHz modes) (passthrough / gain / shared
 // -memory replacement).
 //
 // v0.2.0 changes (shared-memory replacement; design in ApoShared.h):
 //  LockForProcess opens or creates the Global shared-memory ring
 //  (48000 frames, stereo float32, DACL for Authenticated Users /
-//  Local Service / SYSTEM). While ApoSender (later: the mixer) is
-//  enabled with a fresh heartbeat and the APO format is 48 kHz,
+//  Local Service / SYSTEM). While the mixer is enabled with a fresh
+//  heartbeat and the APO format is 44.1/48/96 kHz (auto mode; the
+//  48 kHz ring is windowed-sinc converted to the locked rate),
 //  APOProcess replaces the microphone input with ring audio: per-
 //  instance fractional read position, linear interpolation, read-speed
 //  adjustment 1 +/- 0.5% toward a 960-frame (20 ms) backlog, 128-frame
@@ -87,6 +88,7 @@ static const GUID kEffectId =
     {0x509e6891, 0x9994, 0x44ea, {0xbc, 0x41, 0x25, 0xcb, 0xb6, 0xb1, 0xf3, 0xc2}};
 static std::atomic<long> g_objectCount{0};
 static std::atomic<long> g_lockCount{0};
+static std::atomic<unsigned long long> g_diagClaimSeq{0};
 static HMODULE g_module = nullptr;
 
 // Non-real-time logging only (DllGetClassObject / QueryInterface failures /
@@ -538,6 +540,7 @@ public:
     }
     ~ApoProbe() {
         ApoSharedClose(sharedMapping_);
+        ApoDiagClose(diagMapping_);
         g_objectCount.fetch_sub(1);
     }
 
@@ -817,19 +820,20 @@ public:
         format_ = in;
         gain_.store(ReadGain()); // pick up tool changes on each new stream
         framesProcessed_.store(0);
-        consumer_.ResetState();
+        consumer_.SetOutputRate(in.rate);
         consumer_.ResetCounters();
         // Shared-memory ring (v0.2.0): open or create here, never in
         // APOProcess. Any failure leaves shared_ null and the stream is
         // pure passthrough/gain exactly as v0.1.8 (fail-safe).
         ApoSharedClose(sharedMapping_);
         shared_ = nullptr;
+        ApoDiagClose(diagMapping_);
+        diag_ = nullptr;
+        diagClaimId_ = 0;
+        if (ApoDiagCreateOrOpen(diagMapping_))
+            diag_ = diagMapping_.view;
         wchar_t sharedText[256];
-        if (in.rate != kApoSharedSampleRate) {
-            swprintf_s(sharedText,
-                       L"shared=off (rate %u != 48000; replacement disabled)",
-                       in.rate);
-        } else if (ApoSharedCreateOrOpen(sharedMapping_)) {
+        if (ApoSharedCreateOrOpen(sharedMapping_)) {
             if (sharedMapping_.created)
                 ApoSharedInitialize(sharedMapping_.view);
             shared_ = sharedMapping_.view;
@@ -858,11 +862,45 @@ public:
                        L"shared=FAILED error=%lu (passthrough only)",
                        sharedMapping_.error);
         }
+        if (diag_ && ApoDiagIsReady(diag_)) {
+            diagClaimId_ = g_diagClaimSeq.fetch_add(1) + 1;
+            const uint64_t nowTick = GetTickCount64();
+            diag_->lockSeq.fetch_add(1, std::memory_order_relaxed);
+            diag_->lastLockTick.store(nowTick, std::memory_order_relaxed);
+            diag_->lastProcessTick.store(0, std::memory_order_relaxed);
+            diag_->rate.store(in.rate, std::memory_order_relaxed);
+            diag_->channels.store(in.channels, std::memory_order_relaxed);
+            diag_->mode.store(ApoRateMode(in.rate), std::memory_order_relaxed);
+            diag_->locked.store(1, std::memory_order_relaxed);
+            diag_->active.store(0, std::memory_order_relaxed);
+            diag_->replacedFrames.store(0, std::memory_order_relaxed);
+            diag_->underruns.store(0, std::memory_order_relaxed);
+            diag_->resyncs.store(0, std::memory_order_relaxed);
+            uint32_t reason = kApoDiagWaitingSender;
+            if (!ApoRateSupported(in.rate)) reason = kApoDiagUnsupportedRate;
+            else if (!shared_) reason = kApoDiagSharedFailed;
+            else if (!ApoSharedIsReady(shared_)) reason = kApoDiagSharedNotReady;
+            diag_->reason.store(reason, std::memory_order_relaxed);
+            if (shared_ && ApoSharedIsReady(shared_)) {
+                diag_->senderEnabled.store(
+                    shared_->enabled.load(std::memory_order_acquire),
+                    std::memory_order_relaxed);
+                diag_->senderPid.store(
+                    shared_->senderPid.load(std::memory_order_acquire),
+                    std::memory_order_relaxed);
+                diag_->heartbeatTick.store(
+                    shared_->heartbeatTick.load(std::memory_order_acquire),
+                    std::memory_order_relaxed);
+            }
+            // Publish claim last; UpdateDiag self-heals rate/mode/locked
+            // every buffer if another instance raced this Lock.
+            diag_->claimId.store(diagClaimId_, std::memory_order_release);
+        }
         locked_.store(true);
         wchar_t buf[640];
-        swprintf_s(buf, L"LockForProcess v0.2.0 kind=%s tag=0x%04X container=%u validBits=%u channels=%u rate=%u maxFrames=%u gain=%.3f %s",
+        swprintf_s(buf, L"LockForProcess v0.64.21 kind=%s tag=0x%04X container=%u validBits=%u channels=%u rate=%u mode=%u maxFrames=%u gain=%.3f %s",
                    KindName(in.kind), in.formatTag, in.containerBytes, in.validBits,
-                   in.channels, in.rate,
+                   in.channels, in.rate, ApoRateMode(in.rate),
                    ppInputConnections[0]->u32MaxFrameCount, (double)gain_.load(),
                    sharedText);
         LogLine(buf);
@@ -885,8 +923,25 @@ public:
                    (unsigned long long)consumer_.replacedFrames(),
                    consumer_.lastStopReason());
         LogLine(buf);
+        if (diag_ && ApoDiagIsReady(diag_)
+            && diag_->claimId.load(std::memory_order_acquire) == diagClaimId_) {
+            diag_->lastUnlockTick.store(GetTickCount64(),
+                                        std::memory_order_relaxed);
+            diag_->locked.store(0, std::memory_order_relaxed);
+            diag_->active.store(0, std::memory_order_relaxed);
+            diag_->reason.store(kApoDiagUnlocked, std::memory_order_relaxed);
+            diag_->replacedFrames.store(consumer_.replacedFrames(),
+                                        std::memory_order_relaxed);
+            diag_->underruns.store(consumer_.underruns(),
+                                   std::memory_order_relaxed);
+            diag_->resyncs.store(consumer_.resyncs(),
+                                 std::memory_order_relaxed);
+        }
         shared_ = nullptr;
         ApoSharedClose(sharedMapping_);
+        diag_ = nullptr;
+        ApoDiagClose(diagMapping_);
+        diagClaimId_ = 0;
         consumer_.ResetState();
         return S_OK;
     }
@@ -921,9 +976,12 @@ public:
         // to the mixed result, so gain 0 silences the replacement too.
         // Channel mapping: 1ch = (L+R)/2, 2ch = L/R, 3ch+ = L/R on the
         // first two channels and silence (crossfaded) on the rest.
-        if (frames > 0 && dst && shared_ &&
-            format_.rate == kApoSharedSampleRate &&
-            consumer_.BeginBuffer(shared_, GetTickCount64(), frames)) {
+        const uint64_t nowTick = GetTickCount64();
+        const bool replace = frames > 0 && dst && shared_
+            && ApoRateSupported(format_.rate)
+            && consumer_.BeginBuffer(shared_, nowTick, frames);
+        UpdateDiag(nowTick);
+        if (replace) {
             const float gain = gain_.load(std::memory_order_relaxed);
             const bool inputValid =
                 in->u32BufferFlags == BUFFER_VALID && src != nullptr;
@@ -1044,6 +1102,48 @@ public:
     }
 
 private:
+    // Atomic shared-memory writes only; no allocation/lock/I/O in RT path.
+    void UpdateDiag(uint64_t nowTick) {
+        if (!diag_ || diagClaimId_ == 0 || !ApoDiagIsReady(diag_)
+            || diag_->claimId.load(std::memory_order_relaxed) != diagClaimId_)
+            return;
+        diag_->rate.store(format_.rate, std::memory_order_relaxed);
+        diag_->channels.store(format_.channels, std::memory_order_relaxed);
+        diag_->mode.store(ApoRateMode(format_.rate),
+                          std::memory_order_relaxed);
+        diag_->locked.store(1, std::memory_order_relaxed);
+        diag_->lastProcessTick.store(nowTick, std::memory_order_relaxed);
+        diag_->active.store(consumer_.active() ? 1 : 0,
+                            std::memory_order_relaxed);
+        diag_->replacedFrames.store(consumer_.replacedFrames(),
+                                    std::memory_order_relaxed);
+        diag_->underruns.store(consumer_.underruns(),
+                               std::memory_order_relaxed);
+        diag_->resyncs.store(consumer_.resyncs(),
+                             std::memory_order_relaxed);
+        uint32_t reason = kApoDiagWaitingSender;
+        if (!ApoRateSupported(format_.rate)) {
+            reason = kApoDiagUnsupportedRate;
+        } else if (!shared_) {
+            reason = kApoDiagSharedFailed;
+        } else if (!ApoSharedIsReady(shared_)) {
+            reason = kApoDiagSharedNotReady;
+        } else {
+            diag_->senderEnabled.store(
+                shared_->enabled.load(std::memory_order_relaxed),
+                std::memory_order_relaxed);
+            diag_->senderPid.store(
+                shared_->senderPid.load(std::memory_order_relaxed),
+                std::memory_order_relaxed);
+            diag_->heartbeatTick.store(
+                shared_->heartbeatTick.load(std::memory_order_relaxed),
+                std::memory_order_relaxed);
+            if (consumer_.active()) reason = kApoDiagActive;
+            else if (!ApoSharedSenderValid(shared_, nowTick))
+                reason = kApoDiagSenderInvalid;
+        }
+        diag_->reason.store(reason, std::memory_order_relaxed);
+    }
     HRESULT CheckFormat(const wchar_t* direction, IAudioMediaType* opposite,
                         IAudioMediaType* requested,
                         IAudioMediaType** ppSupported) {
@@ -1140,6 +1240,9 @@ private:
     // reads shared_ and the consumer state (no open/close in RT path).
     ApoSharedMapping sharedMapping_;
     ApoSharedMemory* shared_ = nullptr;
+    ApoDiagMapping diagMapping_;
+    ApoDiagMemory* diag_ = nullptr;
+    unsigned long long diagClaimId_ = 0;
     ApoRingConsumer consumer_;
 };
 

@@ -26,7 +26,7 @@ const { spawn } = require('node:child_process');
 const ROOT = path.join(__dirname, '..');
 const PLUGIN_DIR = path.join(ROOT, 'jp.tamifull.tvvsm.sdPlugin');
 const { FrameParser, encodeFrame, OP } = require(path.join(PLUGIN_DIR, 'lib', 'ws-client'));
-const { parseColour, keyImageDataUri } = require(path.join(PLUGIN_DIR, 'lib', 'key-image'));
+const { parseColour, keyImageDataUri, labelNeedsMarquee, escapeXml } = require(path.join(PLUGIN_DIR, 'lib', 'key-image'));
 const { normaliseButtons } = require(path.join(PLUGIN_DIR, 'lib', 'tvvsm-client'));
 
 let passed = 0;
@@ -69,11 +69,21 @@ function unitTests() {
     uris.every((u) => u.startsWith('data:image/svg+xml;base64,')));
   check('all modes render differently', new Set(uris).size === modes.length);
   const grey = Buffer.from(
-    keyImageDataUri({ mode: 'disconnected' }).split(',')[1], 'base64').toString('utf8');
+    keyImageDataUri({ mode: 'disconnected', label: 'TVVSM', sublabel: '未接続' }).split(',')[1], 'base64').toString('utf8');
   check('disconnected image has the slash mark', grey.includes('<line'));
   const unassigned = Buffer.from(
-    keyImageDataUri({ mode: 'unassigned' }).split(',')[1], 'base64').toString('utf8');
+    keyImageDataUri({ mode: 'unassigned', label: '未割り当て' }).split(',')[1], 'base64').toString('utf8');
   check('unassigned image shows ?', unassigned.includes('>?<'));
+  const labelled = Buffer.from(keyImageDataUri({ mode: 'on', label: 'BEEP' }).split(',')[1], 'base64').toString('utf8');
+  check('label drawn large in image', labelled.includes('font-size="30"') && labelled.includes('>BEEP<'));
+  check('long label needs marquee', labelNeedsMarquee('とても長いボタン名前です'));
+  check('short label no marquee', !labelNeedsMarquee('BEEP'));
+  const marqueeA = keyImageDataUri({ mode: 'on', label: 'とても長いボタン名前です', marqueeOffset: 0 });
+  const marqueeB = keyImageDataUri({ mode: 'on', label: 'とても長いボタン名前です', marqueeOffset: 64 });
+  check('marquee offset changes image', marqueeA !== marqueeB);
+  check('label xml escaped', escapeXml('<a&"b">') === '&lt;a&amp;&quot;b&quot;&gt;');
+  const custom = keyImageDataUri({ colour: '#123456', mode: 'on', label: 'X' });
+  check('custom colour changes image', custom !== keyImageDataUri({ colour: '#e03131', mode: 'on', label: 'X' }));
 
   console.log('unit: button normalisation');
   const buttons = normaliseButtons([
@@ -238,6 +248,10 @@ async function integrationTest() {
       (m) => m.event === 'setImage' && m.context === context);
     return images.length ? images[images.length - 1].payload.image : null;
   };
+  const lastLabel = (context) => {
+    const img = lastImage(context);
+    return img ? Buffer.from(img.split(',')[1], 'base64').toString('utf8') : '';
+  };
   const tvvsmConn = () => tvvsmMock.connections[tvvsmMock.connections.length - 1];
   const presses = () => tvvsmMock.connections
     .flatMap((c) => c.messages)
@@ -260,10 +274,10 @@ async function integrationTest() {
     /* --- audit: disconnected (TVVSM not running yet) --- */
     appear('ctx-beep', { buttonId: 'beep' });
     await waitFor('disconnected title', () =>
-      lastTitle('ctx-beep') && lastTitle('ctx-beep').includes('未接続'));
-    check('disconnected: title shows 未接続', true, lastTitle('ctx-beep'));
+      lastLabel('ctx-beep').includes('未接続'));
+    check('disconnected: label shows 未接続', true, lastLabel('ctx-beep'));
     check('disconnected: grey image',
-      lastImage('ctx-beep') === keyImageDataUri({ mode: 'disconnected' }));
+      lastImage('ctx-beep') === keyImageDataUri({ mode: 'disconnected', label: 'TVVSM', sublabel: '未接続' }), lastLabel('ctx-beep'));
     check('disconnected: state 0', lastState('ctx-beep') === 0);
     sendSd({ event: 'keyDown', action: 'jp.tamifull.tvvsm.quick-button', context: 'ctx-beep', payload: {} });
     await sleep(200);
@@ -288,22 +302,22 @@ async function integrationTest() {
       ],
     };
     tvvsmMock.send(tvvsmConn(), stateV1);
-    await waitFor('beep title', () => lastTitle('ctx-beep') === 'BEEP');
-    check('connected: title = button name', true);
+    await waitFor('beep label', () => lastLabel('ctx-beep').includes('>BEEP<'));
+    check('connected: label = button name, title empty', lastTitle('ctx-beep') === '');
     check('connected: off state 0', lastState('ctx-beep') === 0);
     check('connected: coloured off image',
       lastImage('ctx-beep') ===
-        keyImageDataUri({ colour: '#e03131', mode: 'off', momentary: true }));
+        keyImageDataUri({ colour: '#e03131', mode: 'off', momentary: true, label: 'BEEP' }));
 
     /* --- audit: unassigned + deleted target --- */
     appear('ctx-none', {});
     appear('ctx-gone', { buttonId: 'deleted-id' });
     await waitFor('unassigned titles', () =>
-      lastTitle('ctx-none') === '未割り当て' && lastTitle('ctx-gone') === '未割り当て');
-    check('unselected: 未割り当て title', true);
-    check('deleted target: 未割り当て title', true);
+      lastLabel('ctx-none').includes('未割り当て') && lastLabel('ctx-gone').includes('未割り当て'));
+    check('unselected: 未割り当て label', true);
+    check('deleted target: 未割り当て label', true);
     check('unassigned image',
-      lastImage('ctx-none') === keyImageDataUri({ mode: 'unassigned' }));
+      lastImage('ctx-none') === keyImageDataUri({ mode: 'unassigned', label: '未割り当て' }));
     for (const context of ['ctx-none', 'ctx-gone']) {
       sendSd({ event: 'keyDown', action: 'jp.tamifull.tvvsm.quick-button', context, payload: {} });
       await sleep(120);
@@ -353,14 +367,14 @@ async function integrationTest() {
         stateV1.buttons[1],
       ],
     });
-    await waitFor('beep on state', () => lastState('ctx-beep') === 1);
+    await waitFor('beep on state', () => lastState('ctx-beep') === 1, 'state='+lastState('ctx-beep')+' label='+lastLabel('ctx-beep'));
     check('state push -> setState 1 + on image',
       lastImage('ctx-beep') ===
-        keyImageDataUri({ colour: '#e03131', mode: 'on', momentary: true }));
+        keyImageDataUri({ colour: '#e03131', mode: 'on', momentary: true, label: 'BEEP' }));
 
     /* --- momentary refcount: second key on same button --- */
     appear('ctx-beep2', { buttonId: 'beep' });
-    await waitFor('second beep key rendered', () => lastTitle('ctx-beep2') === 'BEEP');
+    await waitFor('second beep key rendered', () => lastLabel('ctx-beep2').includes('>BEEP<'));
     sendSd({ event: 'keyDown', action: 'jp.tamifull.tvvsm.quick-button', context: 'ctx-beep2', payload: {} });
     await sleep(300);
     check('second key down does not re-send press down',
@@ -380,13 +394,13 @@ async function integrationTest() {
       context: 'ctx-beep', payload: { settings: { buttonId: 'mute' } },
     });
     await waitFor('partial title', () =>
-      lastTitle('ctx-beep') && lastTitle('ctx-beep').includes('ミュート'));
-    check('partial: title marks ◐', lastTitle('ctx-beep').includes('◐'),
-      lastTitle('ctx-beep'));
+      lastLabel('ctx-beep').includes('ミュート'));
+    check('partial: label marks ◐', lastLabel('ctx-beep').includes('◐'),
+      lastLabel('ctx-beep'));
     check('partial: state 1 + partial image',
       lastState('ctx-beep') === 1 &&
       lastImage('ctx-beep') ===
-        keyImageDataUri({ colour: '#1971c2', mode: 'partial', momentary: false }));
+        keyImageDataUri({ colour: '#1971c2', mode: 'partial', momentary: false, label: 'ミュート ◐' }));
     sendSd({ event: 'keyDown', action: 'jp.tamifull.tvvsm.quick-button', context: 'ctx-beep', payload: {} });
     sendSd({ event: 'keyUp', action: 'jp.tamifull.tvvsm.quick-button', context: 'ctx-beep', payload: {} });
     await waitFor('toggle press pair', () =>
@@ -402,9 +416,9 @@ async function integrationTest() {
     tvvsmMock.closeConnections();
     fs.unlinkSync(discoveryPath);
     await waitFor('disconnected again', () =>
-      lastTitle('ctx-beep') && lastTitle('ctx-beep').includes('未接続'));
+      lastLabel('ctx-beep').includes('未接続'));
     check('TVVSM stop: grey + 未接続 again',
-      lastImage('ctx-beep') === keyImageDataUri({ mode: 'disconnected' }));
+      lastLabel('ctx-beep').includes('<line') && lastLabel('ctx-beep').includes('未接続'), lastLabel('ctx-beep'));
     await waitFor('PI disconnected push', () =>
       sdMessages().filter((m) => m.event === 'sendToPropertyInspector')
         .some((m) => m.payload.connected === false));
@@ -415,25 +429,25 @@ async function integrationTest() {
     tvvsmMock = createMockServer('tvvsm-2');
     await tvvsmMock.listen();
     fs.writeFileSync(discoveryPath, JSON.stringify({
-      port: tvvsmMock.port, token: 'test-token-2', version: '0.64.19', pid: 7777,
+      port: tvvsmMock.port, token: 'test-token-2', version: '0.64.20', pid: 7777,
     }));
     await waitFor('reconnect', () => tvvsmMock.connections.length >= 1);
     check('reconnects with the new token',
       tvvsmConn().url === '/?token=test-token-2', tvvsmConn().url);
     tvvsmMock.send(tvvsmConn(), {
-      type: 'state', version: '0.64.19',
+      type: 'state', version: '0.64.20',
       buttons: [
         { id: 'beep', name: 'BEEP', colour: '#e03131', onCount: 0, total: 1, momentary: true },
         { id: 'mute', name: 'ミュート', colour: '#1971c2', onCount: 2, total: 2, momentary: false },
       ],
     });
-    await waitFor('mute fully on', () => lastTitle('ctx-beep') === 'ミュート');
-    check('reconnect: full-on title without ◐, state 1',
+    await waitFor('mute fully on', () => lastLabel('ctx-beep').includes('>ミュート<'));
+    check('reconnect: full-on label without ◐, state 1',
       lastState('ctx-beep') === 1);
 
     /* --- willDisappear releases a held momentary button --- */
     appear('ctx-hold', { buttonId: 'beep' });
-    await waitFor('hold key rendered', () => lastTitle('ctx-hold') === 'BEEP');
+    await waitFor('hold key rendered', () => lastLabel('ctx-hold').includes('>BEEP<'));
     sendSd({ event: 'keyDown', action: 'jp.tamifull.tvvsm.quick-button', context: 'ctx-hold', payload: {} });
     await waitFor('hold press down', () =>
       presses().filter((p) => p.id === 'beep' && p.down === true).length >= 1);

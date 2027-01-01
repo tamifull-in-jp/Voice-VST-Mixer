@@ -15,7 +15,7 @@
  */
 const { WebSocketClient } = require('../lib/ws-client');
 const { TvvsmClient } = require('../lib/tvvsm-client');
-const { keyImageDataUri } = require('../lib/key-image');
+const { keyImageDataUri, labelNeedsMarquee, estimateTextWidth, parseColour } = require('../lib/key-image');
 
 const ACTION_UUID = 'jp.tamifull.tvvsm.quick-button';
 
@@ -70,6 +70,8 @@ function settingsOf(entry) {
       ? String(s.buttonId) : null,
     displayName: typeof s.displayName === 'string' && s.displayName.trim() !== ''
       ? s.displayName.trim() : null,
+    customColour: typeof s.customColour === 'string' && s.customColour.trim() !== ''
+      ? s.customColour.trim() : null,
   };
 }
 
@@ -77,34 +79,44 @@ function settingsOf(entry) {
 /* Key rendering                                                       */
 /* ------------------------------------------------------------------ */
 
-function renderContext(context) {
+function renderContext(context, imageOnly = false) {
   const entry = contexts.get(context);
   if (!entry) return;
-  const { buttonId, displayName } = settingsOf(entry);
+  const { buttonId, displayName, customColour } = settingsOf(entry);
   const button = buttonId ? tvvsm.buttons.get(buttonId) : undefined;
 
   let title;
+  let label;
+  let sublabel = '';
   let state;
   let image;
   if (!tvvsm.connected) {
     // Grey + 未接続. Keep the assigned name visible when we have one.
     const name = displayName || (button && button.name) || null;
-    title = name ? name + '\n未接続' : 'TVVSM\n未接続';
+    label = name || 'TVVSM';
+    sublabel = '未接続';
+    title = '';
     state = 0;
-    image = keyImageDataUri({ mode: 'disconnected' });
+    image = keyImageDataUri({ mode: 'disconnected', label, sublabel,
+      marqueeOffset: entry.marqueeOffset || 0 });
   } else if (!buttonId || !button) {
     // Unassigned, or the button was deleted in TVVSM. Never silently
     // point at a different button.
-    title = displayName || '未割り当て';
+    label = displayName || '未割り当て';
+    title = '';
     state = 0;
-    image = keyImageDataUri({ mode: 'unassigned' });
+    image = keyImageDataUri({ mode: 'unassigned', label,
+      marqueeOffset: entry.marqueeOffset || 0 });
   } else {
     const mode = button.on ? 'on' : button.partial ? 'partial' : 'off';
-    title = (displayName || button.name) + (button.partial ? ' ◐' : '');
+    label = (displayName || button.name) + (button.partial ? ' ◐' : '');
+    title = '';
     state = button.on || button.partial ? 1 : 0;
-    image = keyImageDataUri({ colour: button.colour, mode, momentary: button.momentary });
+    image = keyImageDataUri({ colour: (customColour && parseColour(customColour)) ? customColour : button.colour, mode,
+      momentary: button.momentary, label, marqueeOffset: entry.marqueeOffset || 0 });
   }
 
+  entry.marqueeLabel = labelNeedsMarquee(label) ? label : null;
   const signature = state + '|' + title + '|' + image;
   if (entry.lastRender === signature) return; // avoid flooding Stream Deck
   entry.lastRender = signature;
@@ -113,21 +125,45 @@ function renderContext(context) {
   // auto-toggles 2-state actions on press, so always set it explicitly.
   // Title/image are set for both states so an auto-toggle can never
   // flash a stale look before the correction lands.
-  sendToStreamDeck({ event: 'setState', context, payload: { state } });
+  if (!imageOnly) {
+    sendToStreamDeck({ event: 'setState', context, payload: { state } });
+  }
   for (const s of [0, 1]) {
-    sendToStreamDeck({
-      event: 'setTitle', context,
-      payload: { title, target: 0, state: s },
-    });
+    if (!imageOnly) {
+      sendToStreamDeck({
+        event: 'setTitle', context,
+        payload: { title, target: 0, state: s },
+      });
+    }
     sendToStreamDeck({
       event: 'setImage', context,
       payload: { image, target: 0, state: s },
     });
   }
+  updateMarqueeTimer();
 }
 
+let marqueeTimer = null;
+function updateMarqueeTimer() {
+  const needed = [...contexts.values()].some((e) => e.marqueeLabel);
+  if (needed && !marqueeTimer) {
+    marqueeTimer = setInterval(() => {
+      for (const [context, entry] of contexts) {
+        if (!entry.marqueeLabel) continue;
+        const cycle = estimateTextWidth(entry.marqueeLabel, 30) + 42;
+        entry.marqueeOffset = ((entry.marqueeOffset || 0) + 16) % cycle;
+        renderContext(context, true);
+      }
+    }, 320);
+    if (marqueeTimer.unref) marqueeTimer.unref();
+  } else if (!needed && marqueeTimer) {
+    clearInterval(marqueeTimer);
+    marqueeTimer = null;
+  }
+}
 function renderAll() {
   for (const context of contexts.keys()) renderContext(context);
+  updateMarqueeTimer();
 }
 
 /* ------------------------------------------------------------------ */
@@ -225,6 +261,7 @@ function handleStreamDeckMessage(data) {
   switch (msg.event) {
     case 'willAppear': {
       if (msg.action !== ACTION_UUID || !context) return;
+      if (contexts.has(context)) pressUp(context);
       contexts.set(context, {
         settings: (msg.payload && msg.payload.settings) || {},
         pressedId: null,
@@ -239,6 +276,7 @@ function handleStreamDeckMessage(data) {
       pressUp(context); // key removed / profile switched while held: release
       contexts.delete(context);
       piContexts.delete(context);
+      updateMarqueeTimer();
       return;
     }
     case 'keyDown':
@@ -256,6 +294,7 @@ function handleStreamDeckMessage(data) {
       const entry = context && contexts.get(context);
       if (!entry) return;
       entry.settings = (msg.payload && msg.payload.settings) || {};
+      entry.marqueeOffset = 0;
       entry.lastRender = null;
       renderContext(context);
       return;
@@ -311,6 +350,7 @@ function shutdown(reason) {
   shuttingDown = true;
   log('Shutting down: ' + reason);
   releaseAllPresses();   // never leave BEEP held
+  if (marqueeTimer) { clearInterval(marqueeTimer); marqueeTimer = null; }
   tvvsm.stop();
   if (sd) sd.close();
   setTimeout(() => process.exit(0), 300).unref();

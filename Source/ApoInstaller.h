@@ -593,16 +593,30 @@ namespace detail
         }
         if (ok) ok = FlushFileBuffers (h) != FALSE;
         if (h != INVALID_HANDLE_VALUE) CloseHandle (h);
+        std::wstring oldDll;
+        if (ok && GetFileAttributesW (dst.c_str()) != INVALID_FILE_ATTRIBUTES)
+        {
+            // ロード中DLLでもリネーム退避は可能。更新成功率を上げる。
+            oldDll = dst + L".old-" + std::to_wstring (GetTickCount64());
+            if (! MoveFileExW (dst.c_str(), oldDll.c_str(),
+                               MOVEFILE_WRITE_THROUGH))
+                oldDll.clear(); // 退避できなければ通常置換に賭ける
+        }
         if (ok)
             ok = MoveFileExW (tmp.c_str(), dst.c_str(),
                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        if (ok && ! oldDll.empty())
+            MoveFileExW (oldDll.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        if (! ok && ! oldDll.empty()
+            && GetFileAttributesW (dst.c_str()) == INVALID_FILE_ATTRIBUTES)
+            MoveFileExW (oldDll.c_str(), dst.c_str(), MOVEFILE_WRITE_THROUGH);
         if (! ok)
         {
             DWORD err = GetLastError();
             DeleteFileW (tmp.c_str());
             error = L"DLLを配置できませんでした（エラー" + std::to_wstring (err)
                     + L"）: " + dst
-                    + L"\nDLLが使用中の場合は「元に戻す」→PC再起動→「APOを導入」の順で"
+                    + L"\nDLLが使用中の場合はPC再起動直後に「APOを導入／更新」を押し直すか、「元に戻す」→PC再起動→「APOを導入／更新」の順で"
                       L"やり直してください。設定は変更していません。";
             return false;
         }
@@ -751,11 +765,51 @@ namespace detail
             return { codeError, L"対象マイクの指定が不正です。変更していません。" };
         if (alreadyInstalled())
         {
+            // v0.64.21: 同じマイクへの再実行はDLL更新として扱う。
+            // バックアップ/スロット/ゲインは一切触らず、埋め込みDLLと
+            // COM登録だけを更新する。audiodgが旧DLLを掴んでいる間は
+            // 置換に失敗することがあり、その場合は再起動を挟む旧手順。
             std::wstring name = readStringValue (kBackupKey, L"EndpointName");
-            return { codeError,
-                     L"すでに導入済みです（" + name + L"）。"
-                     L"バックアップを守るため再導入はしません。"
-                     L"入れ直す場合は「元に戻す」→PC再起動→「APOを導入」の順です。" };
+            std::wstring installedGuid =
+                readStringValue (kBackupKey, L"EndpointGuid");
+            if (_wcsicmp (installedGuid.c_str(), guid.c_str()) != 0)
+                return { codeError,
+                         L"すでに別のマイク（" + name + L"）へ導入済みです。"
+                         L"対象を変える場合は「元に戻す」→PC再起動→"
+                         L"「APOを導入／更新」の順です。変更していません。" };
+            // 更新しても効かない状態(スロット書き換わり等)を成功扱いにしない
+            RegValue slotValue, protectedValue;
+            const std::wstring fxKey = endpointFxKey (installedGuid);
+            const bool slotOk =
+                readValue (fxKey, fxValueName (kLfxPid).c_str(), slotValue)
+                && isOurClsid (parseClsidValue (slotValue));
+            const bool protectedOk =
+                readValue (kAudioKey, L"DisableProtectedAudioDG", protectedValue)
+                && protectedValue.exists && protectedValue.data.size() >= 4
+                && protectedValue.data[0] == 1;
+            if (! slotOk || ! protectedOk)
+                return { codeError,
+                         L"APOの登録状態がずれているため、DLL更新だけでは効きません。"
+                         L"「元に戻す」→PC再起動→「APOを導入／更新」の順で入れ直してください。"
+                         L"変更していません。" };
+            std::wstring extractError;
+            bool logWarning = false;
+            if (! extractEmbeddedDll (extractError, logWarning))
+                return { codeError, extractError };
+            if (! writeRegistration (installedDllPath()))
+                return { codeError,
+                         L"APO DLLは配置しましたがCOM登録を更新できませんでした。"
+                         L"PC再起動後に「状態を再確認」してください。" };
+            std::wstring message =
+                L"APO DLLを更新しました: " + name + L"（LFX、設定・バックアップはそのまま）\n"
+                L"新しいDLLの反映にはPCを再起動してください"
+                L"（再起動するまでは旧DLLのままです）。\n"
+                L"再起動後、Discord等のマイク使用を開始し、"
+                L"TVVSM「出力分け」のAPO診断で実レート／モードを確認してください。";
+            if (logWarning)
+                message += L"\n※ログ用フォルダの権限を設定できませんでした"
+                           L"（APO自体は動きますが、診断ログが残らない可能性があります）。";
+            return { codeOk, message };
         }
         if (incompleteBackup())
             return { codeError,

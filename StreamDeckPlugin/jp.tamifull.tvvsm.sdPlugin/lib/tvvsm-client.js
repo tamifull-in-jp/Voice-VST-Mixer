@@ -66,7 +66,7 @@ class TvvsmClient extends EventEmitter {
 
     this.connected = false;
     this.version = null;      // from state message, falling back to discovery file
-    this.buttons = new Map(); // last known list (kept while disconnected for the PI)
+    this.buttons = new Map(); // cleared on endpoint change until first state
     this.ws = null;
     this.discovery = null;    // {port, token, version, pid}
     this.signature = null;    // port|token|pid of the current attempt/target
@@ -134,8 +134,9 @@ class TvvsmClient extends EventEmitter {
       if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
       if (this.ws) { const old = this.ws; this.ws = null; old.close(); }
       this.setConnected(false);
+      this.buttons = new Map();
+      this.version = discovery ? discovery.version : null;
       if (discovery) {
-        if (!this.version && discovery.version) this.version = discovery.version;
         this.connect();
       } else {
         this.version = null;
@@ -177,7 +178,6 @@ class TvvsmClient extends EventEmitter {
     ws.on('open', () => {
       if (this.ws !== ws) return;
       this.retryDelayMs = 500;
-      this.setConnected(true);
       this.startHeartbeat();
       this.log('Connected to TVVSM (127.0.0.1:' + port + ')');
       this.emit('state');
@@ -190,6 +190,7 @@ class TvvsmClient extends EventEmitter {
       if (!msg || msg.type !== 'state') return;
       if (msg.version !== undefined && msg.version !== null) this.version = String(msg.version);
       this.buttons = normaliseButtons(msg.buttons);
+      this.setConnected(true);
       this.emit('state');
     });
 

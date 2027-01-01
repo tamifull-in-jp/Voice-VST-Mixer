@@ -3,8 +3,9 @@
  * Dynamic key images. Stream Deck accepts an SVG data URI in setImage,
  * which lets the key background follow the TVVSM button colour and the
  * on / partial / off / disconnected state without shipping PNGs for
- * every colour. The button name itself is shown via setTitle, so no
- * user text is embedded in the SVG.
+ * every colour. The label is drawn in the image at a larger size than
+ * the default title; long labels are marquee-scrolled by the plugin
+ * re-rendering with a changing offset. User text is XML-escaped.
  */
 
 const DEFAULT_COLOUR = { r: 14, g: 116, b: 144 }; // teal, close to the TVVSM icon
@@ -71,7 +72,52 @@ const GREY = { r: 90, g: 96, b: 106 };
  * mode: 'on' | 'partial' | 'off' | 'disconnected' | 'unassigned'
  * Returns a data:image/svg+xml;base64 URI (144x144, i.e. @2x key size).
  */
-function keyImageDataUri({ colour, mode = 'off', momentary = false } = {}) {
+function escapeXml(text) {
+  return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
+function estimateTextWidth(text, fontSize) {
+  let width = 0;
+  for (const ch of String(text)) {
+    const cp = ch.codePointAt(0);
+    if (cp >= 0x1100 && (cp <= 0x115f || cp >= 0x2e80)) width += fontSize;
+    else if ('WM@%'.includes(ch)) width += fontSize * 0.98;
+    else if (ch >= 'A' && ch <= 'Z') width += fontSize * 0.78;
+    else if ('iljtf.,:;|!\''.includes(ch)) width += fontSize * 0.34;
+    else width += fontSize * 0.62;
+  }
+  return width;
+}
+function labelNeedsMarquee(label, fontSize = 30) {
+  return estimateTextWidth(label || '', fontSize) > 124;
+}
+function labelSvg(label, sublabel, offset) {
+  if (!label) return '';
+  const fontSize = 30;
+  const width = estimateTextWidth(label, fontSize);
+  const y = sublabel ? 76 : 88;
+  const text = escapeXml(label);
+  let main;
+  if (width <= 124) {
+    main = '<text x="72" y="' + y + '" font-family="sans-serif" font-size="' + fontSize +
+      '" font-weight="bold" fill="#ffffff" text-anchor="middle">' + text + '</text>';
+  } else {
+    const cycle = width + 42;
+    const x = 10 - ((offset || 0) % cycle);
+    const attrs = ' font-family="sans-serif" font-size="' + fontSize +
+      '" font-weight="bold" fill="#ffffff"';
+    main = '<clipPath id="labelClip"><rect x="8" y="34" width="128" height="58" rx="8"/></clipPath>' +
+      '<g clip-path="url(#labelClip)">' +
+      '<text x="' + x.toFixed(1) + '" y="' + y + '"' + attrs + '>' + text + '</text>' +
+      '<text x="' + (x + cycle).toFixed(1) + '" y="' + y + '"' + attrs + '>' + text + '</text></g>';
+  }
+  const sub = sublabel
+    ? '<text x="72" y="108" font-family="sans-serif" font-size="21" font-weight="bold" ' +
+      'fill="rgba(255,255,255,0.88)" text-anchor="middle">' + escapeXml(sublabel) + '</text>'
+    : '';
+  return main + sub;
+}
+function keyImageDataUri({ colour, mode = 'off', momentary = false, label = '', sublabel = '', marqueeOffset = 0 } = {}) {
   const base = parseColour(colour) || DEFAULT_COLOUR;
   let top;
   let bottom;
@@ -132,10 +178,10 @@ function keyImageDataUri({ colour, mode = 'off', momentary = false } = {}) {
     '</linearGradient></defs>' +
     '<rect x="2" y="2" width="140" height="140" rx="18" fill="url(#g)" ' +
     'stroke="' + css(border) + '" stroke-width="4"/>' +
-    extra + holdMark + dotSvg +
+    extra + holdMark + labelSvg(label, sublabel, marqueeOffset) + dotSvg +
     '</svg>';
 
   return 'data:image/svg+xml;base64,' + Buffer.from(svg, 'utf8').toString('base64');
 }
 
-module.exports = { parseColour, keyImageDataUri, DEFAULT_COLOUR };
+module.exports = { parseColour, keyImageDataUri, DEFAULT_COLOUR, escapeXml, estimateTextWidth, labelNeedsMarquee };

@@ -13,7 +13,7 @@
   }
   .row { margin-bottom: 12px; }
   label { display: block; margin-bottom: 4px; color: #bdbdbd; }
-  select, input[type="text"] {
+  select, input[type="text"], input[type="color"] {
     width: 100%; padding: 6px 8px;
     color: #f0f0f0; background: #3a3a3a;
     border: 1px solid #555; border-radius: 4px;
@@ -54,6 +54,13 @@
   <div class="row">
     <label for="displayName">表示名（任意・空欄でTVVSMのボタン名）</label>
     <input type="text" id="displayName" maxlength="40" placeholder="例: BEEP">
+    <div class="hint">長い名前はキー上で横に流れます（マーキー表示）。</div>
+  </div>
+
+  <div class="row">
+    <label><input type="checkbox" id="useCustomColour"> キーの色を自分で決める</label>
+    <input type="color" id="customColour" value="#0e7490">
+    <div class="hint">OFFならTVVSM側のボタン色に同期します。ONならこのキーだけ選んだ色になります。表示名と色はキーごとに自由に変えられます。</div>
   </div>
 
 <script>
@@ -70,7 +77,7 @@ var ws = null;
 var piUUID = null;
 var actionUUID = 'jp.tamifull.tvvsm.quick-button';
 var actionContext = null;
-var settings = { buttonId: '', displayName: '' };
+var settings = { buttonId: '', displayName: '', customColour: '' };
 var lastState = { connected: false, version: null, buttons: [] };
 var saveTimer = null;
 
@@ -79,6 +86,8 @@ var statusTextEl = document.getElementById('statusText');
 var statusHintEl = document.getElementById('statusHint');
 var selectEl = document.getElementById('buttonSelect');
 var nameEl = document.getElementById('displayName');
+var useColourEl = document.getElementById('useCustomColour');
+var colourEl = document.getElementById('customColour');
 
 function send(obj) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
@@ -87,7 +96,8 @@ function send(obj) {
 function saveSettings() {
   settings = {
     buttonId: selectEl.value || '',
-    displayName: nameEl.value.trim()
+    displayName: nameEl.value.trim(),
+    customColour: useColourEl.checked ? colourEl.value : ''
   };
   send({ event: 'setSettings', context: piUUID, payload: settings });
 }
@@ -152,12 +162,20 @@ function render() {
   if (document.activeElement !== nameEl) {
     nameEl.value = settings.displayName || '';
   }
+  useColourEl.checked = !!settings.customColour;
+  if (settings.customColour) colourEl.value = settings.customColour;
+  colourEl.disabled = !useColourEl.checked;
 }
 
 selectEl.addEventListener('change', saveSettings);
+useColourEl.addEventListener('change', function () {
+  colourEl.disabled = !useColourEl.checked;
+  saveSettings();
+});
+colourEl.addEventListener('input', saveSettings);
 nameEl.addEventListener('input', function () {
   if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(saveSettings, 400);
+  saveTimer = setTimeout(saveSettings, 120);
 });
 
 // Called by the Stream Deck app when the Property Inspector opens.
@@ -171,7 +189,8 @@ function connectElgatoStreamDeckSocket(port, uuid, registerEvent, info, actionIn
     var stored = (parsedAction.payload && parsedAction.payload.settings) || {};
     settings = {
       buttonId: stored.buttonId ? String(stored.buttonId) : '',
-      displayName: stored.displayName ? String(stored.displayName) : ''
+      displayName: stored.displayName ? String(stored.displayName) : '',
+      customColour: stored.customColour ? String(stored.customColour) : ''
     };
   } catch (e) { /* keep defaults; plugin state will still arrive */ }
 
@@ -206,7 +225,9 @@ function connectElgatoStreamDeckSocket(port, uuid, registerEvent, info, actionIn
         buttonId: msg.payload.settings.buttonId
           ? String(msg.payload.settings.buttonId) : '',
         displayName: msg.payload.settings.displayName
-          ? String(msg.payload.settings.displayName) : ''
+          ? String(msg.payload.settings.displayName) : '',
+        customColour: msg.payload.settings.customColour
+          ? String(msg.payload.settings.customColour) : ''
       };
       render();
     }

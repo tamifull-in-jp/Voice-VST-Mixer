@@ -41,6 +41,15 @@ static const uint32_t kApoSharedMagic = 0x4C504153u;  // 'LPAS'
 static const uint32_t kApoSharedVersion = 1;
 static const uint32_t kApoSharedSampleRate = 48000;
 static const uint32_t kApoSharedChannels = 2;
+// v0.64.21: the ring stays 48 kHz, but the APO output (Discord/game VC
+// endpoint) may be 44.1/48/96 kHz. The consumer converts 48 kHz ring
+// audio to the locked output rate; other rates stay passthrough.
+inline bool ApoRateSupported(uint32_t rate) {
+    return rate == 44100 || rate == 48000 || rate == 96000;
+}
+inline uint32_t ApoRateMode(uint32_t rate) {
+    return rate == 44100 ? 1 : rate == 48000 ? 2 : rate == 96000 ? 3 : 0;
+}
 static const uint32_t kApoSharedRingFrames = 48000;  // 1 second at 48 kHz
 
 // Consumer tuning (see ApoRingConsumer below).
@@ -110,6 +119,132 @@ inline bool ApoSharedSenderValid(const ApoSharedMemory* shared,
     if (heartbeat == 0 || heartbeat > nowTick) return false;
     return nowTick - heartbeat <= kApoHeartbeatTimeoutMs;
 }
+
+
+// --- APO diagnostics back-channel (v0.64.21) ------------------------------
+// Separate mapping so the proven V1 audio ring layout is untouched. The
+// most recently locked APO instance claims it; TVVSM only opens existing.
+static const wchar_t* kApoDiagName = L"Global\\LatencyProbeApoProbeDiagV1";
+static const uint32_t kApoDiagMagic = 0x4C504144u;  // 'LPAD'
+static const uint32_t kApoDiagVersion = 1;
+enum ApoDiagReason : uint32_t {
+    kApoDiagNone = 0,
+    kApoDiagUnsupportedRate = 1,
+    kApoDiagSharedFailed = 2,
+    kApoDiagSharedNotReady = 3,
+    kApoDiagSenderInvalid = 4,
+    kApoDiagActive = 5,
+    kApoDiagUnlocked = 6,
+    kApoDiagWaitingSender = 7,
+};
+struct ApoDiagMemory {
+    std::atomic<uint32_t> magic;
+    uint32_t version;
+    std::atomic<uint64_t> claimId;
+    std::atomic<uint64_t> lockSeq;
+    std::atomic<uint64_t> lastLockTick;
+    std::atomic<uint64_t> lastUnlockTick;
+    std::atomic<uint64_t> lastProcessTick;
+    std::atomic<uint32_t> rate;
+    std::atomic<uint32_t> channels;
+    std::atomic<uint32_t> mode;      // 0 unsupported, 1=44.1k, 2=48k, 3=96k
+    std::atomic<uint32_t> reason;    // ApoDiagReason
+    std::atomic<uint32_t> locked;
+    std::atomic<uint32_t> active;
+    std::atomic<uint32_t> senderEnabled;
+    std::atomic<uint32_t> senderPid;
+    std::atomic<uint64_t> heartbeatTick;
+    std::atomic<uint64_t> replacedFrames;
+    std::atomic<uint64_t> underruns;
+    std::atomic<uint64_t> resyncs;
+};
+inline void ApoDiagInitialize(ApoDiagMemory* d) {
+    d->version = kApoDiagVersion;
+    d->claimId.store(0, std::memory_order_relaxed);
+    d->lockSeq.store(0, std::memory_order_relaxed);
+    d->lastLockTick.store(0, std::memory_order_relaxed);
+    d->lastUnlockTick.store(0, std::memory_order_relaxed);
+    d->lastProcessTick.store(0, std::memory_order_relaxed);
+    d->rate.store(0, std::memory_order_relaxed);
+    d->channels.store(0, std::memory_order_relaxed);
+    d->mode.store(0, std::memory_order_relaxed);
+    d->reason.store(kApoDiagNone, std::memory_order_relaxed);
+    d->locked.store(0, std::memory_order_relaxed);
+    d->active.store(0, std::memory_order_relaxed);
+    d->senderEnabled.store(0, std::memory_order_relaxed);
+    d->senderPid.store(0, std::memory_order_relaxed);
+    d->heartbeatTick.store(0, std::memory_order_relaxed);
+    d->replacedFrames.store(0, std::memory_order_relaxed);
+    d->underruns.store(0, std::memory_order_relaxed);
+    d->resyncs.store(0, std::memory_order_relaxed);
+    d->magic.store(kApoDiagMagic, std::memory_order_release);
+}
+inline bool ApoDiagIsReady(const ApoDiagMemory* d) {
+    return d && d->magic.load(std::memory_order_acquire) == kApoDiagMagic
+        && d->version == kApoDiagVersion;
+}
+
+#ifdef _WIN32
+struct ApoDiagMapping {
+    HANDLE handle = nullptr;
+    ApoDiagMemory* view = nullptr;
+    bool created = false;
+    DWORD error = ERROR_SUCCESS;
+};
+inline void ApoDiagClose(ApoDiagMapping& m) {
+    if (m.view) UnmapViewOfFile(m.view);
+    if (m.handle) CloseHandle(m.handle);
+    m = ApoDiagMapping{};
+}
+inline bool ApoDiagCreateOrOpen(ApoDiagMapping& m) {
+    m = ApoDiagMapping{};
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;AU)(A;;GA;;;LS)(A;;GA;;;SY)", SDDL_REVISION_1,
+            &descriptor, nullptr)) {
+        m.error = GetLastError();
+        return false;
+    }
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.lpSecurityDescriptor = descriptor;
+    attributes.bInheritHandle = FALSE;
+    SetLastError(ERROR_SUCCESS);
+    HANDLE handle = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, &attributes, PAGE_READWRITE, 0,
+        (DWORD)sizeof(ApoDiagMemory), kApoDiagName);
+    DWORD error = GetLastError();
+    LocalFree(descriptor);
+    if (!handle) { m.error = error; return false; }
+    void* view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0,
+                               sizeof(ApoDiagMemory));
+    if (!view) {
+        m.error = GetLastError();
+        CloseHandle(handle);
+        return false;
+    }
+    m.handle = handle;
+    m.view = static_cast<ApoDiagMemory*>(view);
+    m.created = error != ERROR_ALREADY_EXISTS;
+    if (m.created) ApoDiagInitialize(m.view);
+    return true;
+}
+inline bool ApoDiagOpenExisting(ApoDiagMapping& m) {
+    m = ApoDiagMapping{};
+    HANDLE handle = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, kApoDiagName);
+    if (!handle) { m.error = GetLastError(); return false; }
+    void* view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0,
+                               sizeof(ApoDiagMemory));
+    if (!view) {
+        m.error = GetLastError();
+        CloseHandle(handle);
+        return false;
+    }
+    m.handle = handle;
+    m.view = static_cast<ApoDiagMemory*>(view);
+    return true;
+}
+#endif
 
 #ifdef _WIN32
 struct ApoSharedMapping {
@@ -218,9 +353,9 @@ inline bool ApoSharedCreateOrOpen(ApoSharedMapping& mapping) {
 //   fading out (fade -> 0): if the sender is valid again and the backlog
 //     is sane, fade back in without a read-position jump.
 //
-// Clock drift: the fractional read position advances by ratio per frame,
-// ratio = 1 + clamp((backlog-target)/target * 0.005, +/-0.005), smoothed
-// per buffer. Linear interpolation between adjacent ring frames.
+// Clock drift: the fractional read position advances by ratio per output
+// frame, ratio = (48000/outputRate) * (1 + clamp((backlog-target)/target
+// * 0.005, +/-0.005)), smoothed per buffer. Windowed-sinc conversion.
 // Counters are atomics recorded in the real-time path and reported by
 // UnlockForProcess (no file I/O in APOProcess).
 class ApoRingConsumer {
@@ -238,11 +373,49 @@ public:
 
     // Processing state only (counters survive; see ResetCounters).
     // Call from LockForProcess / Reset, never concurrently with NextFrame.
+    void SetOutputRate(uint32_t rate) {
+        outputRate_ = ApoRateSupported(rate) ? rate : 48000;
+        baseRatio_ = (double)kApoSharedSampleRate / (double)outputRate_;
+        // Same fade duration at every output rate (~2.67 ms).
+        fadeFrames_ = (double)kApoFadeFrames * (double)outputRate_
+                    / (double)kApoSharedSampleRate;
+        // Polyphase coefficients are built here (LockForProcess, non-RT):
+        // 1024 phases x 32 taps. APOProcess only does table lookup + MAC,
+        // no per-frame trigonometry in audiodg's real-time thread.
+        const double cutoff = baseRatio_ > 1.0 ? 0.92 / baseRatio_ : 0.95;
+        for (int phase = 0; phase < 1024; ++phase) {
+            const double frac = (double)phase / 1024.0;
+            double sum = 0.0;
+            double raw[32];
+            for (int k = -15; k <= 16; ++k) {
+                const double d = frac - (double)k;
+                const double x = cutoff * d;
+                double sinc = 1.0;
+                if (std::abs(x) > 1.0e-9) {
+                    const double px = 3.14159265358979323846 * x;
+                    sinc = std::sin(px) / px;
+                }
+                const double u = d / 16.0;
+                double window = 0.0;
+                if (u > -1.0 && u < 1.0) {
+                    const double pu = 3.14159265358979323846 * u;
+                    window = 0.42 + 0.5 * std::cos(pu)
+                           + 0.08 * std::cos(2.0 * pu);
+                }
+                raw[k + 15] = cutoff * sinc * window;
+                sum += raw[k + 15];
+            }
+            for (int k = 0; k < 32; ++k)
+                coeff_[phase][k] = (float)(raw[k] / sum);
+        }
+        ResetState();
+    }
+    uint32_t outputRate() const { return outputRate_; }
     void ResetState() {
         active_ = false;
         fade_ = 0.0f;
         readPos_ = 0.0;
-        ratio_ = 1.0;
+        ratio_ = baseRatio_;
         senderWasValid_ = false;
         startGateWritePos_ = 0;
     }
@@ -252,6 +425,7 @@ public:
         resyncs_.store(0, std::memory_order_relaxed);
         underruns_.store(0, std::memory_order_relaxed);
         replacedFrames_.store(0, std::memory_order_relaxed);
+        replacedLocal_ = 0;
         lastStopReason_.store(kStopNone, std::memory_order_relaxed);
     }
     uint64_t starts() const { return starts_.load(std::memory_order_relaxed); }
@@ -259,7 +433,7 @@ public:
     uint64_t resyncs() const { return resyncs_.load(std::memory_order_relaxed); }
     uint64_t underruns() const { return underruns_.load(std::memory_order_relaxed); }
     uint64_t replacedFrames() const {
-        return replacedFrames_.load(std::memory_order_relaxed);
+        return replacedFrames_.load(std::memory_order_relaxed) + replacedLocal_;
     }
     uint32_t lastStopReason() const {
         return lastStopReason_.load(std::memory_order_relaxed);
@@ -297,9 +471,9 @@ public:
                 // Consumer paused (or producer burst / writePos reset):
                 // jump to the target latency instead of draining slowly.
                 readPos_ = (double)writePos - kApoTargetBacklogFrames;
-                ratio_ = 1.0;
+                ratio_ = baseRatio_;
                 resyncs_.fetch_add(1, std::memory_order_relaxed);
-            } else if (backlog < (double)kApoFadeFrames + 2.0) {
+            } else if (backlog < 176.0) {
                 Stop(kStopUnderrun);
                 underruns_.fetch_add(1, std::memory_order_relaxed);
                 // Restart only once target frames of new audio exist.
@@ -311,12 +485,12 @@ public:
         } else if (fade_ > 0.0f) {
             // Fading out, sender valid again: resume in place when the
             // backlog is sane (no read-position jump, no click).
-            if (backlog >= (double)kApoFadeFrames + 2.0 &&
+            if (backlog >= 176.0 &&
                 backlog <= kApoResyncBacklogFrames) {
                 active_ = true;
                 starts_.fetch_add(1, std::memory_order_relaxed);
                 UpdateRatio(backlog, frames);
-            } else if (backlog < (double)kApoFadeFrames + 2.0) {
+            } else if (backlog < 176.0) {
                 // Nearly dry while fading out: after the fade, require
                 // target frames of fresh audio before restarting, so the
                 // restart resync cannot replay the ring tail.
@@ -325,7 +499,7 @@ public:
             }
         } else if (writePos >= startGateWritePos_) {
             readPos_ = (double)writePos - kApoTargetBacklogFrames;
-            ratio_ = 1.0;
+            ratio_ = baseRatio_;
             active_ = true;
             starts_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -343,7 +517,7 @@ public:
             frame.fade = 0.0f;
             return frame;
         }
-        const float step = 1.0f / (float)kApoFadeFrames;
+        const float step = (float)(1.0 / fadeFrames_);
         if (active_) {
             fade_ += step;
             if (fade_ > 1.0f) fade_ = 1.0f;
@@ -356,7 +530,7 @@ public:
         const uint64_t writePos =
             shared->writePos.load(std::memory_order_acquire);
         const double backlog = (double)writePos - readPos_;
-        if (active_ && backlog < (double)kApoFadeFrames + 2.0) {
+        if (active_ && backlog < 176.0) {
             // Producer stalled (or this buffer is longer than the
             // backlog): start fading out while ring frames remain for
             // the crossfade, instead of reading past writePos into
@@ -365,30 +539,34 @@ public:
             underruns_.fetch_add(1, std::memory_order_relaxed);
             startGateWritePos_ = writePos + (uint64_t)kApoTargetBacklogFrames;
         }
-        if (backlog > 1.0) {
-            // Linear interpolation between frame i and i+1 (both below
-            // writePos, so both fully written by the sender).
-            const uint64_t index = (uint64_t)readPos_;
+        if (backlog > 20.0) {
+            // 32-tap Blackman windowed-sinc conversion from the 48 kHz
+            // ring to 44.1/48/96 kHz. The 960-frame (20 ms) target
+            // backlog covers the +16-frame future taps, so every tap is
+            // below writePos. Downsampling lowers the cutoff for
+            // anti-aliasing; coefficients are normalized per frame.
+            const int64_t index = (int64_t)readPos_;
             const double frac = readPos_ - (double)index;
-            const uint32_t slot0 =
-                (uint32_t)(index % kApoSharedRingFrames) * kApoSharedChannels;
-            const uint32_t slot1 =
-                (uint32_t)((index + 1) % kApoSharedRingFrames) *
-                kApoSharedChannels;
-            const float w1 = (float)frac;
-            const float w0 = 1.0f - w1;
-            frame.left = shared->ring[slot0] * w0 + shared->ring[slot1] * w1;
-            frame.right =
-                shared->ring[slot0 + 1] * w0 + shared->ring[slot1 + 1] * w1;
-            // A NaN/Inf written by a buggy sender must not reach the
-            // output (it can mute or wedge downstream processing).
+            const int phase = (int)(frac * 1024.0) & 1023;
+            double sumL = 0.0, sumR = 0.0;
+            for (int k = -15; k <= 16; ++k) {
+                const double w = (double)coeff_[phase][k + 15];
+                const uint64_t tap = (uint64_t)(index + k);
+                const uint32_t slot =
+                    (uint32_t)(tap % kApoSharedRingFrames)
+                    * kApoSharedChannels;
+                sumL += (double)shared->ring[slot] * w;
+                sumR += (double)shared->ring[slot + 1] * w;
+            }
+            frame.left = (float)sumL;
+            frame.right = (float)sumR;
             if (!std::isfinite(frame.left)) frame.left = 0.0f;
             if (!std::isfinite(frame.right)) frame.right = 0.0f;
         }
         // backlog <= 1: ring frame stays zero; the fade-out above (or
         // BeginBuffer's underrun check) is already bringing fade to 0.
         readPos_ += ratio_;
-        replacedFrames_.fetch_add(1, std::memory_order_relaxed);
+        ++replacedLocal_;
         return frame;
     }
 
@@ -403,17 +581,23 @@ private:
                         kApoTargetBacklogFrames * kApoMaxRatioAdjust;
         if (adjust > kApoMaxRatioAdjust) adjust = kApoMaxRatioAdjust;
         if (adjust < -kApoMaxRatioAdjust) adjust = -kApoMaxRatioAdjust;
-        const double target = 1.0 + adjust;
-        // Smooth over roughly 10 ms of audio so the sender's 480-frame
+        const double target = baseRatio_ * (1.0 + adjust);
+        // Smooth over roughly 10 ms of output audio so the sender's
         // write quantization does not wobble the pitch buffer to buffer.
-        const double alpha = (double)frames / ((double)frames + 480.0);
+        const double frames48 = (double)frames * baseRatio_;
+        const double alpha = frames48 / (frames48 + 480.0);
         ratio_ += (target - ratio_) * alpha;
     }
 
     bool active_ = false;
     float fade_ = 0.0f;
     double readPos_ = 0.0;
+    uint32_t outputRate_ = 48000;
+    double baseRatio_ = 1.0;
+    double fadeFrames_ = (double)kApoFadeFrames;
     double ratio_ = 1.0;
+    float coeff_[1024][32] {};
+    uint64_t replacedLocal_ = 0;
     bool senderWasValid_ = false;
     uint64_t startGateWritePos_ = 0;
     std::atomic<uint64_t> starts_{0};

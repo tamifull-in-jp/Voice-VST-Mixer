@@ -24,19 +24,19 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.19";
+static constexpr const char* kAppVersion = "0.64.21";
 
 // 版別確認アイコン(v0.64.18): 配布案内(Discord/BOOTH/GitHub)の画像と
 // アプリ右上表示が一致するかで本物の目印にする。最終確認はSHA-256。
 // 生成: tools/make_verify_icon.py <version> (FNV-1a32("TVVSM-v"+版)から
 // パレット/形/ドット数/ストライプを決める)。次版ではスクリプト出力の
 // 定数をここへ差し替え、Assets/verify-v<版>.png も作り直す。
-static constexpr juce::uint32 kVerifyBg = 0xff0e1728;
-static constexpr juce::uint32 kVerifyFg = 0xff38c6ee;
+static constexpr juce::uint32 kVerifyBg = 0xff2a1e3f;
+static constexpr juce::uint32 kVerifyFg = 0xffffa726;
 static constexpr juce::uint32 kVerifyDot = 0xffffffff;
-static constexpr int kVerifyShape = 1;  // 0円 1ひし形 2三角 3六角形
-static constexpr int kVerifyDots = 2;
-static constexpr int kVerifyStripe = 2; // 0なし 1斜線 2下バー
+static constexpr int kVerifyShape = 3;  // 0円 1ひし形 2三角 3六角形
+static constexpr int kVerifyDots = 3;
+static constexpr int kVerifyStripe = 1; // 0なし 1斜線 2下バー
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
@@ -341,6 +341,14 @@ public:
     { return ui::fontBodyBold(); }
     juce::Font getTabButtonFont (juce::TabBarButton&, float) override
     { return ui::fontBodyBold(); }
+    int getTabButtonBestWidth (juce::TabBarButton& button, int) override
+    {
+        // 17pt太字の実測幅+余白。既定計算だとAbout窓の
+        // 「Special Thanks」等が省略表示になるため。
+        return (int) std::ceil (juce::GlyphArrangement::getStringWidth (
+                   getTabButtonFont (button, 48.0f),
+                   button.getButtonText())) + 40;
+    }
     juce::Font getSliderPopupFont (juce::Slider&) override { return ui::fontBody(); }
     // スライダーの数値欄も同じ段に揃える(v0.38)
     juce::Label* createSliderTextBox (juce::Slider& slider) override
@@ -2520,7 +2528,7 @@ private:
 
 // ===== バス→共有メモリ送信(v0.61 VC→APO、v0.63 配信→OBS) =====
 // VCバスのミックスを共有メモリ Global\LatencyProbeApoProbeSharedV1
-// へ書き、実マイクに挟んだAPO(ApoProbe v0.2.0、LFX)がDiscord/
+// へ書き、実マイクに挟んだAPO(ApoProbe v0.64.21、LFX、44.1/48/96kHz自動)がDiscord/
 // ゲームVC側のマイク音声を差し替える。仮想ケーブルなしで
 // 「同じ声をゲームにも配信にも」届けるための送信側。
 // 契約は apo-probe/Source/ApoShared.h と同一(レイアウト・magic・
@@ -2566,6 +2574,16 @@ struct SharedBusSender
         const wchar_t* mappingName;
         const wchar_t* mutexName;
         bool wideDacl; // APO(audiodg共有)はtrue、OBS(同一ユーザー)はfalse
+        bool apoDiagnostics = false; // v0.64.21 APO診断逆向き共有メモリ
+    };
+    struct ApoDiagSnapshot
+    {
+        bool present = false;
+        uint64_t lockSeq = 0, lastLockTick = 0, lastUnlockTick = 0;
+        uint64_t lastProcessTick = 0, heartbeatTick = 0;
+        uint64_t replacedFrames = 0, underruns = 0, resyncs = 0;
+        uint32_t rate = 0, channels = 0, mode = 0, reason = 0;
+        uint32_t locked = 0, active = 0, senderEnabled = 0, senderPid = 0;
     };
     const Config config;
 
@@ -2611,6 +2629,28 @@ struct SharedBusSender
     }
     bool isDesired() const { return desired.load(); }
     int getStatus() const { return status.load(); }
+    ApoDiagSnapshot getApoDiag() const
+    {
+        ApoDiagSnapshot d;
+        d.present = diagPresent.load (std::memory_order_acquire);
+        d.lockSeq = diagLockSeq.load (std::memory_order_relaxed);
+        d.lastLockTick = diagLastLockTick.load (std::memory_order_relaxed);
+        d.lastUnlockTick = diagLastUnlockTick.load (std::memory_order_relaxed);
+        d.lastProcessTick = diagLastProcessTick.load (std::memory_order_relaxed);
+        d.heartbeatTick = diagHeartbeatTick.load (std::memory_order_relaxed);
+        d.replacedFrames = diagReplacedFrames.load (std::memory_order_relaxed);
+        d.underruns = diagUnderruns.load (std::memory_order_relaxed);
+        d.resyncs = diagResyncs.load (std::memory_order_relaxed);
+        d.rate = diagRate.load (std::memory_order_relaxed);
+        d.channels = diagChannels.load (std::memory_order_relaxed);
+        d.mode = diagMode.load (std::memory_order_relaxed);
+        d.reason = diagReason.load (std::memory_order_relaxed);
+        d.locked = diagLocked.load (std::memory_order_relaxed);
+        d.active = diagActive.load (std::memory_order_relaxed);
+        d.senderEnabled = diagSenderEnabled.load (std::memory_order_relaxed);
+        d.senderPid = diagSenderPid.load (std::memory_order_relaxed);
+        return d;
+    }
     // prepareToPlayから呼ぶ: 音声スレッドで確保しないよう先に広げる
     void prepare (int samplesPerBlock, double sampleRate)
     {
@@ -2720,6 +2760,16 @@ private:
     std::atomic<uint64_t> audioBlockSeq { 0 };
     std::atomic<int> lastBlockFrames48k { 0 };
     std::atomic<uint64_t> droppedFrames { 0 }; // 診断用(満杯/過剰滞留)
+    // APO診断スナップショット(v0.64.21、ワーカーが更新/UIが読む)
+    std::atomic<bool> diagPresent { false };
+    std::atomic<uint64_t> diagLockSeq { 0 }, diagLastLockTick { 0 };
+    std::atomic<uint64_t> diagLastUnlockTick { 0 }, diagLastProcessTick { 0 };
+    std::atomic<uint64_t> diagHeartbeatTick { 0 }, diagReplacedFrames { 0 };
+    std::atomic<uint64_t> diagUnderruns { 0 }, diagResyncs { 0 };
+    std::atomic<uint32_t> diagRate { 0 }, diagChannels { 0 };
+    std::atomic<uint32_t> diagMode { 0 }, diagReason { 0 };
+    std::atomic<uint32_t> diagLocked { 0 }, diagActive { 0 };
+    std::atomic<uint32_t> diagSenderEnabled { 0 }, diagSenderPid { 0 };
 
     // 音声スレッド専用の変換状態
     juce::AudioBuffer<float> inBuf { 2, 32768 };  // 持ち越し+今ブロック(事前確保)
@@ -3098,6 +3148,101 @@ private:
         HANDLE mapHandle = nullptr;
         SharedMemory* shared = nullptr;
         PacingState pacing;
+        // APO診断(v0.64.21): 既存マッピングだけ開く。作らないので
+        // 「APOがまだ一度もLockしていない」状態を隠さない。
+        HANDLE diagHandle = nullptr;
+        void* diagView = nullptr;
+        uint64_t diagNextOpenTick = 0;
+        struct DiagMemory
+        {
+            std::atomic<uint32_t> magic;
+            uint32_t version;
+            std::atomic<uint64_t> claimId, lockSeq, lastLockTick;
+            std::atomic<uint64_t> lastUnlockTick, lastProcessTick;
+            std::atomic<uint32_t> rate, channels, mode, reason;
+            std::atomic<uint32_t> locked, active, senderEnabled, senderPid;
+            std::atomic<uint64_t> heartbeatTick, replacedFrames;
+            std::atomic<uint64_t> underruns, resyncs;
+        };
+        auto pollApoDiag = [&]
+        {
+            if (! config.apoDiagnostics) return;
+            const uint64_t now = (uint64_t) GetTickCount64();
+            if (diagView == nullptr && now >= diagNextOpenTick)
+            {
+                diagNextOpenTick = now + 500;
+                diagHandle = OpenFileMappingW (
+                    FILE_MAP_READ, FALSE,
+                    L"Global\\LatencyProbeApoProbeDiagV1");
+                if (diagHandle != nullptr)
+                {
+                    diagView = MapViewOfFile (diagHandle, FILE_MAP_READ,
+                                              0, 0, sizeof (DiagMemory));
+                    if (diagView == nullptr)
+                    {
+                        CloseHandle (diagHandle);
+                        diagHandle = nullptr;
+                    }
+                }
+            }
+            if (diagView == nullptr)
+            {
+                diagPresent.store (false, std::memory_order_release);
+                return;
+            }
+            auto* d = static_cast<DiagMemory*> (diagView);
+            static_assert (sizeof (DiagMemory) == 112, "diag layout");
+            static_assert (offsetof (DiagMemory, claimId) == 8, "diag layout");
+            static_assert (offsetof (DiagMemory, rate) == 48, "diag layout");
+            static_assert (offsetof (DiagMemory, heartbeatTick) == 80, "diag layout");
+            static_assert (offsetof (DiagMemory, resyncs) == 104, "diag layout");
+            const uint64_t claimBefore =
+                d->claimId.load (std::memory_order_acquire);
+            const uint64_t seqBefore =
+                d->lockSeq.load (std::memory_order_acquire);
+            if (d->magic.load (std::memory_order_acquire) != 0x4C504144u
+                || d->version != 1)
+            {
+                diagPresent.store (false, std::memory_order_release);
+                return;
+            }
+            diagLockSeq.store (d->lockSeq.load (std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+            diagLastLockTick.store (d->lastLockTick.load (std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+            diagLastUnlockTick.store (d->lastUnlockTick.load (std::memory_order_relaxed),
+                                      std::memory_order_relaxed);
+            diagLastProcessTick.store (d->lastProcessTick.load (std::memory_order_relaxed),
+                                       std::memory_order_relaxed);
+            diagHeartbeatTick.store (d->heartbeatTick.load (std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+            diagReplacedFrames.store (d->replacedFrames.load (std::memory_order_relaxed),
+                                      std::memory_order_relaxed);
+            diagUnderruns.store (d->underruns.load (std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+            diagResyncs.store (d->resyncs.load (std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+            diagRate.store (d->rate.load (std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+            diagChannels.store (d->channels.load (std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+            diagMode.store (d->mode.load (std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+            diagReason.store (d->reason.load (std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+            diagLocked.store (d->locked.load (std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+            diagActive.store (d->active.load (std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+            diagSenderEnabled.store (d->senderEnabled.load (std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+            diagSenderPid.store (d->senderPid.load (std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+            if (d->claimId.load (std::memory_order_acquire) != claimBefore
+                || d->lockSeq.load (std::memory_order_acquire) != seqBefore)
+                return; // Lockと重なった。次回pollで読み直す
+            diagPresent.store (true, std::memory_order_release);
+        };
         // 約2ms周期の待ち。高分解能タイマ(Win10 1803以降)を使う。
         // 使えない環境ではSleepの起床が約15ms刻みになり、書く量を
         // QPC経過で決めてもチャンク間隔が開いてAPO側滞留が枯れ
@@ -3172,6 +3317,7 @@ private:
         };
         while (! quit.load())
         {
+            pollApoDiag();
             if (! desired.load())
             {
                 if (state.load() == 1 || shared != nullptr
@@ -3348,6 +3494,8 @@ private:
             stopClaim();
         else
             closeAll();
+        if (diagView != nullptr) UnmapViewOfFile (diagView);
+        if (diagHandle != nullptr) CloseHandle (diagHandle);
         if (timerHandle != nullptr) CloseHandle (timerHandle);
         if (timeEndPeriodFn != nullptr) timeEndPeriodFn (1);
         if (winmm != nullptr) FreeLibrary (winmm);
@@ -4002,6 +4150,8 @@ private:
                               ? statusReceiving : statusWaiting);
             waitStep();
         }
+        if (diagView != nullptr) UnmapViewOfFile (diagView);
+        if (diagHandle != nullptr) CloseHandle (diagHandle);
         if (timerHandle != nullptr) CloseHandle (timerHandle);
         if (timeEndPeriodFn != nullptr) timeEndPeriodFn (1);
         if (winmm != nullptr) FreeLibrary (winmm);
@@ -4808,6 +4958,18 @@ public:
         apoStatusLabel.setJustificationType (juce::Justification::centredLeft);
         apoStatusLabel.setText (juce::String::fromUTF8 ("APO送信: OFF"),
                                 juce::dontSendNotification);
+        apoDiagLabel.setFont (ui::fontSmall());
+        apoDiagLabel.setJustificationType (juce::Justification::topLeft);
+        apoDiagLabel.setText (juce::String::fromUTF8 (
+            "APO診断: まだAPOのLock記録がありません（Discord等でマイク使用を開始）"),
+            juce::dontSendNotification);
+        apoDiagCopyButton.setTooltip (juce::String::fromUTF8 (
+            "APO診断表示をクリップボードへコピーします（報告用）"));
+        apoDiagCopyButton.onClick = [this]
+        {
+            juce::SystemClipboard::copyTextToClipboard (
+                apoStatusLabel.getText() + "\n" + apoDiagLabel.getText());
+        };
         // APO自動導入(v0.62): 設定「出力分け」タブ下部。状態は導入記録
         // (レジストリ)から読むので、別ツールで導入済みでも表示できる。
         apoInstallTitleLabel.setText (
@@ -4971,7 +5133,7 @@ public:
                     "開き直し／再起動して反映を確認。"
                     "この欄の変更でも開き直すため一瞬途切れます。"));
                 bus.sampleRateBox.setTooltip (juce::String::fromUTF8 (
-                    "このデバイスのサンプリングレート（SR）。複数機器は全機器でSR・バッファを統一するのが基本（VC／APO吸収を使うなら48000Hzで統一）。自動はメインと同じが基本だが、候補に無い場合は近い値になるため、状態表示の実値同士が揃っているか確認。ここで変えられない値はWindows側のメーカーASIOドライバ設定アプリ、またはWindowsのサウンド設定で変更し、開き直し／再起動して反映を確認。"
+                    "このデバイスのサンプリングレート（SR）。複数機器は全機器でSR・バッファを統一するのが基本（マイクAPOは44.1/48/96kHz自動判定、複数機器自体は統一が基本）。自動はメインと同じが基本だが、候補に無い場合は近い値になるため、状態表示の実値同士が揃っているか確認。ここで変えられない値はWindows側のメーカーASIOドライバ設定アプリ、またはWindowsのサウンド設定で変更し、開き直し／再起動して反映を確認。"
                     "変更すると開き直すため一瞬途切れます。"));
                 bus.bufferBox.onChange = [this, b]
                 {
@@ -5485,7 +5647,7 @@ public:
                 "開き直し／再起動して反映を確認。"
                 "変更すると開き直すため一瞬途切れます。"));
             ch.sampleRateBox.setTooltip (juce::String::fromUTF8 (
-                "このデバイスのサンプリングレート（SR）。複数機器は全機器でSR・バッファを統一するのが基本（VC／APO吸収を使うなら48000Hzで統一）。自動はメインと同じが基本だが、候補に無い場合は近い値になるため、状態表示の実値同士が揃っているか確認。ここで変えられない値はWindows側のメーカーASIOドライバ設定アプリ、またはWindowsのサウンド設定で変更し、開き直し／再起動して反映を確認。"
+                "このデバイスのサンプリングレート（SR）。複数機器は全機器でSR・バッファを統一するのが基本（マイクAPOは44.1/48/96kHz自動判定、複数機器自体は統一が基本）。自動はメインと同じが基本だが、候補に無い場合は近い値になるため、状態表示の実値同士が揃っているか確認。ここで変えられない値はWindows側のメーカーASIOドライバ設定アプリ、またはWindowsのサウンド設定で変更し、開き直し／再起動して反映を確認。"
                 "変更すると開き直すため一瞬途切れます。"));
             ch.bufferBox.onChange = [this, c]
             {
@@ -8469,16 +8631,17 @@ public:
             else if (! st.dllExists)
             {
                 status += juce::String::fromUTF8 (
-                    "\nDLLが見つかりません。「元に戻す」→PC再起動→「APOを導入」で入れ直してください。");
+                    "\nDLLが見つかりません。「APOを導入／更新」でDLLを配置し直してください。");
                 colour = ui::yellow;
             }
             else
             {
                 status += juce::String::fromUTF8 (
-                    "\nDLL: あり。入れ直しは「元に戻す」→PC再起動→「APOを導入」の順です。");
+                    "\nDLL: あり。版更新は同じマイクのまま「APOを導入／更新」→PC再起動です。");
                 colour = ui::green;
             }
             canUninstall = true;
+            canInstall = selectId > 0; // 同じマイクならDLL更新(v0.64.21)
         }
         else if (st.orphan)
         {
@@ -8511,21 +8674,20 @@ public:
         if (id < 1 || id > (int) apoMicGuids.size()) return;
         const std::wstring guid = apoMicGuids[(size_t) id - 1];
         auto* alert = new juce::AlertWindow (
-            juce::String::fromUTF8 ("APOを導入"),
+            juce::String::fromUTF8 ("APOを導入／更新"),
             juce::String::fromUTF8 ("「") + apoMicBox.getText()
                 + juce::String::fromUTF8 (
-                    "」にAPOを導入します。\n"
+                    "」にAPOを導入／更新します。導入済みの同じマイクではDLLだけ更新し、設定・バックアップはそのままです。\n"
                     "・管理者確認（UAC）が出たら許可してください\n"
                     "・触る設定はバックアップされ「元に戻す」で戻せます\n"
-                    "・未署名APOのため、Windowsの保護付きオーディオ"
-                    "（DisableProtectedAudioDG）を無効化します"
-                    "（「元に戻す」で戻ります）\n"
-                    "・ゲインは1.000（素通し）にそろえます"
-                    "（元の値はバックアップされます）\n"
+                    "・新規導入時は、未署名APOのためWindowsの保護付きオーディオ"
+                    "（DisableProtectedAudioDG）を無効化し、ゲインを1.000にそろえます"
+                    "（元の値はバックアップされ「元に戻す」で戻ります）\n"
+                    "・導入済みの同じマイクではDLLだけ更新し、設定は変えません\n"
                     "・既存のドライバAPOは上書きしません\n"
                     "・導入後はPC再起動が必要です\n\n続けますか？"),
             juce::AlertWindow::QuestionIcon);
-        alert->addButton (juce::String::fromUTF8 ("導入する"), 1);
+        alert->addButton (juce::String::fromUTF8 ("導入／更新する"), 1);
         alert->addButton (juce::String::fromUTF8 ("やめる"), 0);
         alert->enterModalState (true,
             juce::ModalCallbackFunction::create ([this, alert, guid] (int result)
@@ -8975,7 +9137,7 @@ public:
             // ローカル定義クラス内ではstaticデータメンバ不可(C2246)なのでenum定数にする(v0.64.17)
             enum { devicePageHeight = 634,
                    latencyPageHeight = 716, // info92+detail600(8ch助言まで)
-                   busPageHeight = 1372 };
+                   busPageHeight = 1444 };
             struct Page : public juce::Component
             {
                 MainComponent& owner; int mode;
@@ -9073,6 +9235,12 @@ public:
                             auto r = area.removeFromTop (44);
                             owner.apoVcToggle.setBounds (r.removeFromLeft (360));
                             owner.apoStatusLabel.setBounds (r);
+                        }
+                        {   // APO診断(v0.64.21)
+                            auto r = area.removeFromTop (72);
+                            owner.apoDiagCopyButton.setBounds (
+                                r.removeFromRight (180).reduced (0, 12));
+                            owner.apoDiagLabel.setBounds (r);
                         }
                         {   // APO自動導入(v0.62)
                             area.removeFromTop (14);
@@ -9207,6 +9375,8 @@ public:
                 busPage->addAndMakeVisible (owner.obsStatusLabel);
                 busPage->addAndMakeVisible (owner.apoVcToggle); // v0.61
                 busPage->addAndMakeVisible (owner.apoStatusLabel);
+                busPage->addAndMakeVisible (owner.apoDiagLabel);
+                busPage->addAndMakeVisible (owner.apoDiagCopyButton);
                 busPage->addAndMakeVisible (owner.apoInstallTitleLabel); // v0.62
                 busPage->addAndMakeVisible (owner.apoMicLabel);
                 busPage->addAndMakeVisible (owner.apoMicBox);
@@ -10412,13 +10582,19 @@ public:
             // 4帯域分割(250Hz/1kHz/4kHz)で、帯域ごとにノイズフロアを
             // 追跡して下げる。ファンの低域やキーボードの高域だけを強く
             // 下げ、声の帯域が開いている間も他帯域は抑えられる。
-            // params[0]=強さ%（既定60） params[1]=最大低減dB（既定18、
-            // 旧設定0は18として移行。既存の強さ値は変えない）
+            // params[0]=強さ%（新規既定70） params[1]=最大低減dB
+            // （新規既定24、上限36）。v0.64.20では保存値を書き換えず、
+            // 低レベル定常ノイズにも効くよう閾値側を一段強めた。
+            // 旧設定で最大低減が未設定(0)の場合だけ24dBとして扱う。
             const float amount = juce::jlimit (0.0f, 1.0f, p (0) / 100.0f);
             const float maxRedDb = p (1) > 0.0f
-                ? juce::jlimit (6.0f, 30.0f, p (1)) : 18.0f;
-            const float minGain = juce::Decibels::decibelsToGain (
-                -maxRedDb * std::pow (amount, 1.15f));
+                ? juce::jlimit (6.0f, 36.0f, p (1)) : 24.0f;
+            const float amountCurve = std::pow (amount, 0.82f);
+            static constexpr float bandDepth[4] = { 1.0f, 0.94f, 0.86f, 0.74f };
+            float bandMinGain[4];
+            for (int b = 0; b < 4; ++b)
+                bandMinGain[b] = juce::Decibels::decibelsToGain (
+                    -maxRedDb * amountCurve * bandDepth[b]);
             auto lpCoeff = [sr] (float hz)
             { return 1.0f - std::exp (-2.0f * juce::MathConstants<float>::pi
                                       * hz / (float) sr); };
@@ -10431,8 +10607,8 @@ public:
             const float envAtk = std::exp (-1.0f / (0.003f * (float) sr));
             const float envRel = std::exp (-1.0f / (0.090f * (float) sr));
             const float gainOpen = std::exp (-1.0f / (0.004f * (float) sr));
-            const float gainClose = std::exp (-1.0f / (0.110f * (float) sr));
-            const int holdSamples = (int) (0.070 * sr);
+            const float gainClose = std::exp (-1.0f / (0.082f * (float) sr));
+            const int holdSamples = (int) (0.095 * sr);
             slot.noiseInitSamples = juce::jmin ((int) sr,
                                                 slot.noiseInitSamples + num);
             for (int i = 0; i < num; ++i)
@@ -10468,21 +10644,25 @@ public:
                     // 声の間はフロアをほぼ凍結し、静かな時だけ学習する。
                     // 持続音をノイズと誤認して声を沈めるのを防ぐ。
                     const bool initBoost = slot.noiseInitSamples < (int) sr
-                                           && env < 0.02f;
-                    const float fc = initBoost || env < floor * 1.8f ? floorLearn
-                                   : env < floor * 4.0f ? floorMid
+                                           && env < 0.018f;
+                    const float fc = initBoost || env < floor * 2.7f ? floorLearn
+                                   : env < floor * 5.5f ? floorMid
                                                         : floorFreeze;
                     floor = juce::jlimit (1.0e-5f, 0.5f,
                         fc * floor + (1.0f - fc) * env);
-                    const float snr = env / juce::jmax (floor * 1.7f, 1.0e-6f);
-                    const float snr2 = snr * snr;
-                    const float open = (snr2 * snr2) / (1.0f + snr2 * snr2);
+                    // 閾値感を弱める: フロアの1.22倍付近から開き始め、
+                    // 声らしい大きな立ち上がりではほぼ全開にする。
+                    const float snr = env / juce::jmax (floor * 1.22f, 1.0e-6f);
+                    const float snr3 = snr * snr * snr;
+                    const float open = snr3 / (1.0f + snr3);
                     if (open > 0.8f)
                         slot.noiseBandHold[(size_t) b] = holdSamples;
                     else if (slot.noiseBandHold[(size_t) b] > 0)
                         --slot.noiseBandHold[(size_t) b];
                     const float heldOpen = slot.noiseBandHold[(size_t) b] > 0
-                        ? juce::jmax (open, 0.85f) : open;
+                        ? juce::jmax (open, 0.90f) : open;
+                    // 高域は子音保護のため最大低減を少し弱める。
+                    const float minGain = bandMinGain[b];
                     const float target = minGain
                         + (1.0f - minGain) * heldOpen;
                     auto& gain = slot.noiseBandGain[(size_t) b];
@@ -13577,7 +13757,7 @@ private:
                         slot->params[(size_t) i].store (vals[i].getFloatValue());
                     if (slot->kind == SlotKind::noise
                         && slot->params[1].load() <= 0.0f)
-                        slot->params[1].store (18.0f); // 旧設定の表示ずれ防止
+                        slot->params[1].store (24.0f); // 未設定の旧設定は新既定へ移行
                 }
                 slot->id = nextSlotId++;
                 {
@@ -14306,7 +14486,9 @@ private:
     int registeredKeyCount() const
     {
         int n = 0;
-        for (bool b : hotkeyRegistered) if (b) ++n;
+        if (hotkeyRegistered[0] && muteHotkey.isNotEmpty()) ++n;
+        if (hotkeyRegistered[1] && soloHotkey.isNotEmpty()) ++n;
+        if (hotkeyRegistered[2] && directHotkey.isNotEmpty()) ++n;
         for (auto& def : quickButtons)
             if (! def.empty && def.keyConfigRegistered && def.hotkey.isNotEmpty()) ++n;
         return n;
@@ -14531,6 +14713,7 @@ private:
             juce::ModalCallbackFunction::create ([this] (int result)
             {
                 if (result != 1) return;
+                cancelHotkeyCapture();
                 releaseAllKeyMomentary();
                 muteHotkey = "M"; soloHotkey = "S"; directHotkey = "D";
                 hotkeyRegistered = { false, false, false };
@@ -14565,7 +14748,7 @@ private:
         {
             MainComponent& owner;
             juce::ToggleButton master {
-                juce::String::fromUTF8 ("裏画面でも使う（コンフィグ登録済みだけ）") };
+                juce::String::fromUTF8 ("裏画面でも使う（全体スイッチはこの一つだけ）") };
             juce::Label guide;
             juce::Viewport viewport;
             juce::Component rowsHolder;
@@ -14575,8 +14758,9 @@ private:
                 juce::String::fromUTF8 ("閉じる") };
             struct Row
             {
-                juce::Label name, key;
-                juce::TextButton assign { juce::String::fromUTF8 ("割り当て") };
+                juce::Label name;
+                juce::TextButton key;
+                juce::String keyText;
                 juce::TextButton clear { juce::String::fromUTF8 ("解除") };
                 juce::ToggleButton registered {
                     juce::String::fromUTF8 ("登録") };
@@ -14588,6 +14772,8 @@ private:
                 juce::String stableId;
             };
             std::vector<std::unique_ptr<Row>> rows;
+            int capturingKind = -1, capturingQuickIndex = -1;
+            juce::String capturingStableId;
             juce::Label muteTargetLabel;
             juce::ComboBox muteChannelBox, muteLayerBox;
             explicit Content (MainComponent& o) : owner (o)
@@ -14596,9 +14782,11 @@ private:
                 setWantsKeyboardFocus (true);
                 addKeyListener (&owner);
                 guide.setText (juce::String::fromUTF8 (
-                    "✅は上の一つだけです。裏画面で動かしたい項目に「登録」を入れてください。"
-                    "未登録のM/S/D・クイック/PADはゲーム中に押しても動きません。"
-                    "アンラッチは「押すたび切替」にもできます。"),
+                    "キーを変える時は、現在のキー表示（例: ミュートの「M」）をクリックして、"
+                    "使いたいキーを押してください。Escで取消できます。\n"
+                    "裏画面で使う全体スイッチは上の一つだけです。PADを何個登録しても、"
+                    "この一つをONにすれば登録した全部が裏画面で動きます。"
+                    "登録していない項目はゲーム中に押しても動きません。キー入力受付は15秒で終わります。"),
                     juce::dontSendNotification);
                 guide.setJustificationType (juce::Justification::centredLeft);
                 addAndMakeVisible (master);
@@ -14616,6 +14804,9 @@ private:
                 resetAll.onClick = [this] { owner.resetAllKeyConfig(); };
                 closeButton.onClick = [this]
                 {
+                    owner.cancelHotkeyCapture();
+                    capturingKind = -1; capturingQuickIndex = -1;
+                    capturingStableId.clear();
                     if (auto* w = findParentComponentOfClass<juce::DocumentWindow>())
                         w->setVisible (false);
                 };
@@ -14643,6 +14834,21 @@ private:
             {
                 master.setToggleState (owner.globalHotkeys,
                                        juce::dontSendNotification);
+                if (capturingKind == 3
+                    && (capturingQuickIndex < 0
+                        || capturingQuickIndex >= (int) owner.quickButtons.size()
+                        || owner.quickButtons[(size_t) capturingQuickIndex].stableId
+                               != capturingStableId))
+                {
+                    owner.cancelHotkeyCapture();
+                    capturingKind = -1; capturingQuickIndex = -1;
+                    capturingStableId.clear();
+                }
+                if (owner.hotkeyCaptureTarget < 0)
+                {
+                    capturingKind = -1; capturingQuickIndex = -1;
+                    capturingStableId.clear();
+                }
                 rows.clear();
                 auto validRow = [this] (Row* rp)
                 {
@@ -14662,11 +14868,23 @@ private:
                         && qi < (int) owner.quickButtons.size())
                         row->stableId = owner.quickButtons[(size_t) qi].stableId;
                     row->name.setText (name, juce::dontSendNotification);
-                    row->key.setText (key.isEmpty()
-                        ? juce::String::fromUTF8 ("（未割り当て）") : key,
-                        juce::dontSendNotification);
-                    row->registered.setToggleState (reg,
+                    row->name.setTooltip (name);
+                    row->keyText = key;
+                    const bool capturing = capturingKind == kind
+                        && (kind != 3 || capturingQuickIndex == qi);
+                    row->key.setButtonText (capturing
+                        ? juce::String::fromUTF8 ("キー入力受付中… Escで取消")
+                        : key.isEmpty()
+                            ? juce::String::fromUTF8 ("（未割り当て）") : key);
+                    row->key.setWantsKeyboardFocus (false);
+                    row->key.setTooltip (juce::String::fromUTF8 (
+                        "クリックして使いたいキーを押すと変更できます"));
+                    row->registered.setToggleState (reg && key.isNotEmpty(),
                                                    juce::dontSendNotification);
+                    row->registered.setEnabled (key.isNotEmpty());
+                    if (key.isEmpty())
+                        row->registered.setTooltip (juce::String::fromUTF8 (
+                            "先に現在のキー表示をクリックしてキーを割り当ててください"));
                     row->toggleMode.setToggleState (toggleMode,
                                                     juce::dontSendNotification);
                     row->toggleMode.setEnabled (momentary);
@@ -14678,7 +14896,6 @@ private:
                     row->minOn.setEnabled (momentary);
                     for (auto* c : { (juce::Component*) &row->name,
                                      (juce::Component*) &row->key,
-                                     (juce::Component*) &row->assign,
                                      (juce::Component*) &row->clear,
                                      (juce::Component*) &row->registered,
                                      (juce::Component*) &row->toggleMode,
@@ -14686,15 +14903,24 @@ private:
                                      (juce::Component*) &row->reset })
                         rowsHolder.addAndMakeVisible (c);
                     Row* rp = row.get();
-                    rp->assign.onClick = [this, rp, validRow]
+                    rp->key.onClick = [this, rp, validRow]
                     {
                         if (! validRow (rp)) { if (owner.keySettingsRefresh) owner.keySettingsRefresh(); return; }
+                        capturingKind = rp->kind;
+                        capturingQuickIndex = rp->quickIndex;
+                        capturingStableId = rp->stableId;
                         owner.hotkeyCaptureQuickIndex = rp->quickIndex;
-                        owner.beginHotkeyCapture (rp->kind);
+                        owner.hotkeyCaptureStableId = rp->stableId;
+                        owner.beginHotkeyCapture (rp->kind, false);
+                        rp->key.setButtonText (juce::String::fromUTF8 (
+                            "キー入力受付中… Escで取消"));
+                        grabKeyboardFocus();
                     };
                     rp->clear.onClick = [this, rp, validRow]
                     {
                         if (! validRow (rp)) { if (owner.keySettingsRefresh) owner.keySettingsRefresh(); return; }
+                        owner.cancelHotkeyCapture();
+                        capturingKind = -1; capturingQuickIndex = -1; capturingStableId.clear();
                         owner.releaseAllKeyMomentary();
                         if (rp->kind == 3)
                         {
@@ -14751,10 +14977,13 @@ private:
                     };
                     rp->reset.onClick = [this, rp, validRow]
                     {
-                        if (! validRow (rp)) { if (owner.keySettingsRefresh) owner.keySettingsRefresh(); return; } owner.resetOneKeyConfig (rp->kind, rp->quickIndex); };
+                        if (! validRow (rp)) { if (owner.keySettingsRefresh) owner.keySettingsRefresh(); return; }
+                        owner.cancelHotkeyCapture();
+                        capturingKind = -1; capturingQuickIndex = -1; capturingStableId.clear();
+                        owner.resetOneKeyConfig (rp->kind, rp->quickIndex); };
                     rows.push_back (std::move (row));
                 };
-                addRow (0, -1, juce::String::fromUTF8 ("ミュート（M）"),
+                addRow (0, -1, juce::String::fromUTF8 ("ミュート"),
                         owner.muteHotkey, owner.hotkeyRegistered[0],
                         false, false, 0);
                 addRow (1, -1, "SOLO", owner.soloHotkey,
@@ -14799,7 +15028,7 @@ private:
             {
                 auto area = getLocalBounds().reduced (14);
                 master.setBounds (area.removeFromTop (42));
-                guide.setBounds (area.removeFromTop (54));
+                guide.setBounds (area.removeFromTop (88));
                 auto bottom = area.removeFromBottom (52);
                 resetAll.setBounds (bottom.removeFromLeft (180).reduced (0, 4));
                 closeButton.setBounds (bottom.removeFromRight (160).reduced (0, 4));
@@ -14816,9 +15045,8 @@ private:
                 {
                     auto& r = *rows[(size_t) i];
                     auto b = juce::Rectangle<int> (0, i * rowH, w, rowH).reduced (2, 4);
-                    r.name.setBounds (b.removeFromLeft (220));
-                    r.key.setBounds (b.removeFromLeft (130));
-                    r.assign.setBounds (b.removeFromLeft (88));
+                    r.name.setBounds (b.removeFromLeft (230));
+                    r.key.setBounds (b.removeFromLeft (238));
                     r.clear.setBounds (b.removeFromLeft (64));
                     r.registered.setBounds (b.removeFromLeft (76));
                     r.toggleMode.setBounds (b.removeFromLeft (120));
@@ -14829,19 +15057,25 @@ private:
         };
         struct Window : public juce::DocumentWindow
         {
+            MainComponent& owner;
             explicit Window (MainComponent& o)
-                : DocumentWindow (juce::String::fromUTF8 ("キー設定")
+                : owner (o),
+                  DocumentWindow (juce::String::fromUTF8 ("キー設定")
                                       + MainComponent::versionSuffix(),
                                   ui::bg, DocumentWindow::closeButton)
             {
                 setUsingNativeTitleBar (true);
                 setContentOwned (new Content (o), true);
                 setResizable (true, false);
-                setResizeLimits (940, 520, 100000, 100000);
+                setResizeLimits (1020, 540, 100000, 100000);
                 centreWithSize (getWidth(), getHeight());
                 setVisible (true);
             }
-            void closeButtonPressed() override { setVisible (false); }
+            void closeButtonPressed() override
+            {
+                owner.cancelHotkeyCapture();
+                setVisible (false);
+            }
         };
         keySettingsWindow = std::make_unique<Window> (*this);
     }
@@ -14925,12 +15159,244 @@ private:
         {
             MainComponent& owner;
             juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
-            struct Page : public juce::Component
+            struct Page : public juce::Component,
+                          public juce::FileDragAndDropTarget
             {
                 int mode;
                 VerifyArt art;
                 juce::TextEditor text;
                 juce::Image vstLogo, asioLogo;
+                // SHA-256照合(v0.64.20差し替え、v0.64.21継続): exe/plugin等をローカル計算。
+                // 外部送信なし。末尾3ケタは簡易チェック専用。
+                juce::Label shaTitle, shaStatus, shaFile, shaTail, shaResult;
+                juce::TextButton shaChoose { juce::String::fromUTF8 ("ファイルを選ぶ") };
+                juce::TextEditor shaHash, shaOfficial;
+                std::unique_ptr<juce::FileChooser> shaChooser;
+                std::thread shaThread;
+                std::atomic<int> shaGeneration { 0 };
+                juce::String shaCurrent;
+                ~Page() override
+                {
+                    ++shaGeneration;
+                    if (shaThread.joinable()) shaThread.join();
+                }
+                static juce::String normalizeHex (const juce::String& in)
+                {
+                    juce::String out;
+                    for (auto c : in)
+                        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                            || (c >= 'A' && c <= 'F'))
+                            out += juce::CharacterFunctions::toLowerCase (c);
+                    return out;
+                }
+                void updateShaResult()
+                {
+                    const auto official = normalizeHex (shaOfficial.getText());
+                    if (shaCurrent.isEmpty())
+                    {
+                        shaResult.setText (juce::String::fromUTF8 (
+                            "ファイルを選ぶか、この画面へドラッグしてください。"),
+                            juce::dontSendNotification);
+                        return;
+                    }
+                    if (official.isEmpty())
+                    {
+                        shaResult.setText (juce::String::fromUTF8 (
+                            "公式案内のSHA-256全文を貼ると一致／不一致を表示します。"),
+                            juce::dontSendNotification);
+                        return;
+                    }
+                    if (official.length() == 64)
+                    {
+                        const bool ok = official == shaCurrent;
+                        shaResult.setColour (juce::Label::textColourId,
+                                             ok ? ui::green : ui::red);
+                        shaResult.setText (juce::String::fromUTF8 (ok
+                            ? "一致しました。公式配布先の全文と一致しています。"
+                            : "不一致です。このファイルは使わず、公式配布先から入手し直してください。"),
+                            juce::dontSendNotification);
+                    }
+                    else if (official.length() == 3)
+                    {
+                        const bool ok = official == shaCurrent.getLastCharacters (3);
+                        shaResult.setColour (juce::Label::textColourId,
+                                             ok ? ui::yellow : ui::red);
+                        shaResult.setText (juce::String::fromUTF8 (ok
+                            ? "末尾3ケタは一致（簡易チェックのみ。本物保証ではありません）。"
+                            : "末尾3ケタが不一致です。公式配布先の全文で確認してください。"),
+                            juce::dontSendNotification);
+                    }
+                    else
+                    {
+                        shaResult.setColour (juce::Label::textColourId, ui::yellow);
+                        shaResult.setText (juce::String::fromUTF8 (
+                            "公式コードはSHA-256全文（64文字）を貼ってください。末尾3ケタだけでも簡易チェックできます。"),
+                            juce::dontSendNotification);
+                    }
+                }
+                static bool sha256File (const juce::File& file,
+                                        const std::atomic<int>& generation,
+                                        int myGeneration,
+                                        juce::String& outHex,
+                                        std::function<void (int)> progress)
+                {
+                    static constexpr juce::uint32 k[64] = {
+                        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+                        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+                        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+                        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+                        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+                        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+                        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+                        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u };
+                    juce::uint32 h[8] = { 0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+                                          0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u };
+                    auto rotr = [] (juce::uint32 v, int n)
+                    { return (juce::uint32) ((v >> n) | (v << (32 - n))); };
+                    juce::FileInputStream in (file);
+                    if (! in.openedOk()) return false;
+                    const juce::int64 total = file.getSize();
+                    juce::int64 done = 0;
+                    int lastPercent = -1;
+                    std::array<juce::uint8, 64> block {};
+                    size_t blockLen = 0;
+                    auto processBlock = [&]
+                    {
+                        juce::uint32 w[64] {};
+                        for (int i = 0; i < 16; ++i)
+                            w[i] = ((juce::uint32) block[(size_t) i * 4] << 24)
+                                 | ((juce::uint32) block[(size_t) i * 4 + 1] << 16)
+                                 | ((juce::uint32) block[(size_t) i * 4 + 2] << 8)
+                                 | (juce::uint32) block[(size_t) i * 4 + 3];
+                        for (int i = 16; i < 64; ++i)
+                        {
+                            const auto s0 = rotr (w[i-15], 7) ^ rotr (w[i-15], 18) ^ (w[i-15] >> 3);
+                            const auto s1 = rotr (w[i-2], 17) ^ rotr (w[i-2], 19) ^ (w[i-2] >> 10);
+                            w[i] = w[i-16] + s0 + w[i-7] + s1;
+                        }
+                        juce::uint32 a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+                        for (int i = 0; i < 64; ++i)
+                        {
+                            const auto s1 = rotr (e,6) ^ rotr (e,11) ^ rotr (e,25);
+                            const auto ch = (e & f) ^ ((~e) & g);
+                            const auto t1 = hh + s1 + ch + k[i] + w[i];
+                            const auto s0 = rotr (a,2) ^ rotr (a,13) ^ rotr (a,22);
+                            const auto maj = (a & b) ^ (a & c) ^ (b & c);
+                            const auto t2 = s0 + maj;
+                            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+                        }
+                        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d;
+                        h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+                    };
+                    auto feed = [&] (const juce::uint8* data, size_t len)
+                    {
+                        while (len > 0)
+                        {
+                            const size_t take = juce::jmin (len, block.size() - blockLen);
+                            std::memcpy (block.data() + blockLen, data, take);
+                            blockLen += take; data += take; len -= take;
+                            if (blockLen == block.size()) { processBlock(); blockLen = 0; }
+                        }
+                    };
+                    std::array<juce::uint8, 65536> buf {};
+                    while (! in.isExhausted())
+                    {
+                        if (generation.load() != myGeneration) return false;
+                        const int n = in.read (buf.data(), (int) buf.size());
+                        if (n < 0) return false;
+                        if (n == 0) break;
+                        feed (buf.data(), (size_t) n);
+                        done += n;
+                        if (total > 0 && progress)
+                        {
+                            const int percent = (int) (done * 100 / total);
+                            if (percent != lastPercent)
+                            { lastPercent = percent; progress (percent); }
+                        }
+                    }
+                    if (generation.load() != myGeneration) return false;
+                    const juce::uint64 bitLen = (juce::uint64) total * 8;
+                    const juce::uint8 one = 0x80, zero = 0;
+                    feed (&one, 1);
+                    while (blockLen != 56) feed (&zero, 1);
+                    std::array<juce::uint8, 8> lenBytes {};
+                    for (int i = 0; i < 8; ++i)
+                        lenBytes[(size_t) i] = (juce::uint8) (bitLen >> (56 - i * 8));
+                    feed (lenBytes.data(), lenBytes.size());
+                    outHex.clear();
+                    for (auto v : h)
+                        outHex += juce::String::toHexString ((int) v).paddedLeft ('0', 8);
+                    return outHex.length() == 64;
+                }
+                void startSha256 (const juce::File& file)
+                {
+                    if (mode != 0) return;
+                    const int gen = ++shaGeneration;
+                    if (shaThread.joinable()) shaThread.join();
+                    shaCurrent.clear();
+                    shaHash.clear();
+                    shaTail.setText (juce::String::fromUTF8 ("末尾3ケタ: ---"),
+                                     juce::dontSendNotification);
+                    shaFile.setText (file.getFileName() + " ("
+                        + juce::String (file.getSize()) + " bytes)",
+                        juce::dontSendNotification);
+                    if (! file.existsAsFile())
+                    {
+                        shaStatus.setText (juce::String::fromUTF8 ("失敗: ファイルが見つかりません。"),
+                                           juce::dontSendNotification);
+                        updateShaResult();
+                        return;
+                    }
+                    shaStatus.setText (juce::String::fromUTF8 ("計算中… 0%（外部送信はしません）"),
+                                       juce::dontSendNotification);
+                    updateShaResult();
+                    juce::Component::SafePointer<Page> safe (this);
+                    shaThread = std::thread ([this, safe, file, gen]
+                    {
+                        juce::String hex;
+                        const bool ok = sha256File (file, shaGeneration,
+                            gen, hex,
+                            [safe, gen] (int percent)
+                            {
+                                juce::MessageManager::callAsync ([safe, gen, percent]
+                                {
+                                    if (safe != nullptr && safe->shaGeneration.load() == gen)
+                                        safe->shaStatus.setText (
+                                            juce::String::fromUTF8 ("計算中… ")
+                                                + juce::String (percent)
+                                                + juce::String::fromUTF8 ("%（外部送信はしません）"),
+                                            juce::dontSendNotification);
+                                });
+                            });
+                        juce::MessageManager::callAsync ([safe, gen, ok, hex]
+                        {
+                            if (safe == nullptr || safe->shaGeneration.load() != gen) return;
+                            if (! ok)
+                            {
+                                safe->shaStatus.setText (juce::String::fromUTF8 (
+                                    "失敗: 読めませんでした。別のファイルで試してください。"),
+                                    juce::dontSendNotification);
+                                safe->updateShaResult();
+                                return;
+                            }
+                            safe->shaCurrent = hex;
+                            safe->shaHash.setText (hex, false);
+                            safe->shaTail.setText (juce::String::fromUTF8 ("末尾3ケタ: ")
+                                + hex.getLastCharacters (3),
+                                juce::dontSendNotification);
+                            safe->shaStatus.setText (juce::String::fromUTF8 (
+                                "計算完了。末尾3ケタは簡易チェックで、本物保証ではありません。"),
+                                juce::dontSendNotification);
+                            safe->updateShaResult();
+                        });
+                    });
+                }
+                bool isInterestedInFileDrag (const juce::StringArray&) override
+                { return mode == 0; }
+                void filesDropped (const juce::StringArray& files, int, int) override
+                {
+                    if (! files.isEmpty()) startSha256 (juce::File (files[0]));
+                }
                 explicit Page (int m) : mode (m)
                 {
                     text.setMultiLine (true);
@@ -14938,7 +15404,51 @@ private:
                     text.setScrollbarsShown (true);
                     text.setFont (ui::fontBody());
                     addAndMakeVisible (text);
-                    if (mode == 0) addAndMakeVisible (art);
+                    if (mode == 0)
+                    {
+                        addAndMakeVisible (art);
+                        shaTitle.setText (juce::String::fromUTF8 (
+                            "SHA-256照合（TVVSM.exe／Stream Deckプラグイン等）"),
+                            juce::dontSendNotification);
+                        shaTitle.setFont (ui::fontHeading());
+                        shaStatus.setFont (ui::fontSmall());
+                        shaFile.setFont (ui::fontSmall());
+                        shaTail.setFont (juce::FontOptions (34.0f, juce::Font::bold));
+                        shaTail.setText (juce::String::fromUTF8 ("末尾3ケタ: ---"),
+                                         juce::dontSendNotification);
+                        shaResult.setFont (ui::fontBodyBold());
+                        shaHash.setReadOnly (true);
+                        shaHash.setMultiLine (false);
+                        shaHash.setTextToShowWhenEmpty (
+                            juce::String::fromUTF8 ("計算したSHA-256全文がここに出ます"),
+                            ui::muted);
+                        shaOfficial.setMultiLine (false);
+                        shaOfficial.setTextToShowWhenEmpty (
+                            juce::String::fromUTF8 ("公式案内のSHA-256全文をここへ貼り付け"),
+                            ui::muted);
+                        shaOfficial.onTextChange = [this] { updateShaResult(); };
+                        shaChoose.onClick = [this]
+                        {
+                            shaChooser = std::make_unique<juce::FileChooser> (
+                                juce::String::fromUTF8 ("SHA-256を計算するファイルを選ぶ"),
+                                juce::File::getSpecialLocation (
+                                    juce::File::userHomeDirectory),
+                                "*");
+                            shaChooser->launchAsync (
+                                juce::FileBrowserComponent::openMode
+                                    | juce::FileBrowserComponent::canSelectFiles,
+                                [this] (const juce::FileChooser& fc)
+                                {
+                                    const auto f = fc.getResult();
+                                    if (f.existsAsFile()) startSha256 (f);
+                                });
+                        };
+                        for (auto* c : std::initializer_list<juce::Component*> {
+                                 &shaTitle, &shaChoose, &shaStatus, &shaFile,
+                                 &shaTail, &shaHash, &shaOfficial, &shaResult })
+                            addAndMakeVisible (c);
+                        updateShaResult();
+                    }
                     if (mode == 1)
                     {
                         vstLogo = juce::ImageCache::getFromMemory (
@@ -14956,8 +15466,9 @@ private:
                             "1. 公式配布案内のバージョンと確認画像を見る\n"
                             "2. この画面の大きな確認画像と、アプリ右上の小さい"
                             "確認アイコンが一致するか見る\n"
-                            "3. 最終確認は配布案内のSHA-256と、ダウンロードした"
-                            "ファイルのSHA-256を比べる\n\n"
+                            "3. 下のSHA-256照合で、公式配布先の全文と"
+                            "ダウンロードしたファイルを比べる\n"
+                            "末尾3ケタは簡易チェックで、本物保証ではありません。\n\n"
                             "確認画像にQRやリンクは入れていません。"),
                             false);
                     else if (mode == 1)
@@ -15005,8 +15516,23 @@ private:
                     auto area = getLocalBounds().reduced (16);
                     if (mode == 0)
                     {
-                        art.setBounds (area.removeFromTop (220));
-                        area.removeFromTop (10);
+                        auto top = area.removeFromTop (150);
+                        art.setBounds (top.removeFromLeft (170));
+                        text.setBounds (top);
+                        area.removeFromTop (8);
+                        shaTitle.setBounds (area.removeFromTop (30));
+                        auto row = area.removeFromTop (42);
+                        shaChoose.setBounds (row.removeFromLeft (180));
+                        row.removeFromLeft (10);
+                        shaStatus.setBounds (row);
+                        shaFile.setBounds (area.removeFromTop (28));
+                        shaTail.setBounds (area.removeFromTop (52));
+                        shaHash.setBounds (area.removeFromTop (38));
+                        area.removeFromTop (6);
+                        shaOfficial.setBounds (area.removeFromTop (38));
+                        area.removeFromTop (6);
+                        shaResult.setBounds (area.removeFromTop (64));
+                        return;
                     }
                     if (mode == 1) area.removeFromTop (160);
                     text.setBounds (area);
@@ -15014,9 +15540,10 @@ private:
             };
             explicit Content (MainComponent& o) : owner (o)
             {
-                setSize (820, 720);
+                setSize (900, 760);
                 setWantsKeyboardFocus (true);
                 addKeyListener (&owner);
+                tabs.setTabBarDepth (48);
                 tabs.addTab (juce::String::fromUTF8 ("概要・公式確認"),
                              ui::bg, new Page (0), true);
                 tabs.addTab (juce::String::fromUTF8 ("ライセンス・商標"),
@@ -15494,13 +16021,21 @@ private:
     // チャンネルへの操作で、既定 M/S/D、設定メニューで変更できる。
     // このアプリの窓が手前にある時だけ効く（全体ホットキーではない）。
     // 文字入力中（名前・プロファイル名等）は効かせない。
-    void beginHotkeyCapture (int target) // 0=M 1=SOLO 2=DIRECT 3=クイック(quickIndex指定)
+    void beginHotkeyCapture (int target, bool grabFocus = true)
     {
         hotkeyCaptureTarget = target;
         hotkeyCaptureStartMs = juce::Time::getMillisecondCounter();
-        soloStatusLabel.setText (juce::String::fromUTF8 ("割り当てたいキーを押してください（Escでキャンセル）"),
+        soloStatusLabel.setText (juce::String::fromUTF8 ("キー入力受付中… 使いたいキーを押してください（Escで取消）"),
                                  juce::dontSendNotification);
-        grabKeyboardFocus();
+        if (grabFocus) grabKeyboardFocus();
+    }
+    void cancelHotkeyCapture()
+    {
+        if (hotkeyCaptureTarget < 0) return;
+        hotkeyCaptureTarget = -1;
+        hotkeyCaptureQuickIndex = -1;
+        hotkeyCaptureStableId.clear();
+        if (keySettingsRefresh) keySettingsRefresh();
     }
     bool keyPressed (const juce::KeyPress& key, juce::Component*) override
     {
@@ -15512,9 +16047,36 @@ private:
             {
                 soloStatusLabel.setText (juce::String::fromUTF8 ("キー割り当てをキャンセルしました"),
                                          juce::dontSendNotification);
+                if (keySettingsRefresh) keySettingsRefresh();
                 return true;
             }
             const auto desc = key.getTextDescription();
+            if (juce::KeyPress::createFromDescription (desc) != key)
+            {
+                soloStatusLabel.setText (juce::String::fromUTF8 (
+                    "そのキーは割り当てに使えません。別のキーを押してください"),
+                    juce::dontSendNotification);
+                if (keySettingsRefresh) keySettingsRefresh();
+                return true;
+            }
+            if (target == 3)
+            {
+                int resolved = -1;
+                for (int i = 0; i < (int) quickButtons.size(); ++i)
+                    if (! quickButtons[(size_t) i].empty
+                        && quickButtons[(size_t) i].stableId == hotkeyCaptureStableId)
+                        resolved = i;
+                if (resolved < 0)
+                {
+                    soloStatusLabel.setText (juce::String::fromUTF8 (
+                        "割り当て先のボタンが見つからないため、変更しませんでした"),
+                        juce::dontSendNotification);
+                    hotkeyCaptureStableId.clear();
+                    if (keySettingsRefresh) keySettingsRefresh();
+                    return true;
+                }
+                hotkeyCaptureQuickIndex = resolved;
+            }
             // 割り当てたキーを押しっぱなしにしても、リピートで即発火
             // しないよう押下中として記録する(v0.36.1)
             hotkeyDownDescs.push_back (desc);
@@ -15568,6 +16130,7 @@ private:
                     + removedFrom.joinIntoString (juce::String::fromUTF8 ("・"))
                     + juce::String::fromUTF8 ("からは外しました"),
                     juce::dontSendNotification);
+            hotkeyCaptureStableId.clear();
             updateFastHotkeyTimer();
             refreshQuick();
             if (keySettingsRefresh) keySettingsRefresh();
@@ -15673,8 +16236,11 @@ private:
             && juce::Time::getMillisecondCounter() - hotkeyCaptureStartMs > 15000)
         {
             hotkeyCaptureTarget = -1; // 待ちっぱなしで対象がずれるのを防ぐ
-            soloStatusLabel.setText (juce::String::fromUTF8 ("キー割り当て待ちを終了しました（もう一度右クリックから割り当ててください）"),
+            hotkeyCaptureQuickIndex = -1;
+            hotkeyCaptureStableId.clear();
+            soloStatusLabel.setText (juce::String::fromUTF8 ("キー入力受付を終了しました（キー設定画面で現在のキー表示をクリックし直してください）"),
                                      juce::dontSendNotification);
+            if (keySettingsRefresh) keySettingsRefresh();
         }
         if (changed) { refreshQuick(); updateFastHotkeyTimer(); }
         return changed;
@@ -18264,7 +18830,7 @@ private:
             if (slot->kind == SlotKind::gate) slot->params[0].store (-50.0f);
             if (slot->kind == SlotKind::comp) { slot->params[0].store (-18.0f); slot->params[1].store (3.0f); }
             if (slot->kind == SlotKind::limiter) slot->params[0].store (-1.0f);
-            if (slot->kind == SlotKind::noise) { slot->params[0].store (60.0f); slot->params[1].store (18.0f); }
+            if (slot->kind == SlotKind::noise) { slot->params[0].store (70.0f); slot->params[1].store (24.0f); }
             if (slot->kind == SlotKind::deesser) { slot->params[0].store (30.0f); slot->params[1].store (4500.0f); slot->params[2].store (3000.0f); slot->params[3].store (-48.0f); }
             if (slot->kind == SlotKind::reverb) { slot->params[0].store (25.0f); slot->params[1].store (70.0f); slot->params[3].store (100.0f); slot->params[4].store (40.0f); slot->params[5].store (100.0f); }
             if (slot->kind == SlotKind::delay) { slot->params[0].store (375.0f); slot->params[1].store (35.0f); slot->params[2].store (25.0f); slot->params[3].store (30.0f); slot->params[5].store (100.0f); slot->params[9].store (50.0f); }
@@ -18986,7 +19552,7 @@ private:
                     case SlotKind::gate: add (0, "閾値", -60, 0, " dB"); break;
                     case SlotKind::comp: add (0, "閾値", -40, 0, " dB"); add (1, "比率", 1, 10, " :1"); break;
                     case SlotKind::limiter: add (0, "上限", -12, 0, " dB"); break;
-                    case SlotKind::noise: add (0, "強さ", 0, 100, " %"); add (1, "最大低減", 6, 30, " dB"); break;
+                    case SlotKind::noise: add (0, "強さ", 0, 100, " %"); add (1, "最大低減", 6, 36, " dB"); break;
                     case SlotKind::deesser: add (0, "強さ", 0, 100, " %"); add (1, "ターゲット周波数", 3000, 7000, " Hz"); add (2, "保護周波数(下を落とさない)", 2000, 5000, " Hz"); add (3, "閾値(下げるほど反応)", -60, -10, " dB"); break;
                     case SlotKind::reverb:
                         add (0, "ミックス", 0, 100, " %"); add (1, "残響の長さ", 10, 92, " %");
@@ -20459,7 +21025,11 @@ private:
                             slot->setBypassed (true);
         if (hotkeyCaptureTarget == 3
             && (hotkeyCaptureQuickIndex == a || hotkeyCaptureQuickIndex == b))
-        { hotkeyCaptureTarget = -1; hotkeyCaptureQuickIndex = -1; }
+        {
+            hotkeyCaptureTarget = -1; hotkeyCaptureQuickIndex = -1;
+            hotkeyCaptureStableId.clear();
+            if (keySettingsRefresh) keySettingsRefresh();
+        }
         if (pressedQuickIndex == a || pressedQuickIndex == b)
             pressedQuickIndex = -1;
         auto eraseIdx = [a, b] (std::vector<int>& v)
@@ -20600,6 +21170,7 @@ private:
         statusLabel.setText (juce::String::fromUTF8 ("PADの位置を入れ替えました"),
                              juce::dontSendNotification);
         refreshQuick();
+        if (keySettingsRefresh) keySettingsRefresh();
         saveAutosaveNow();
     }
     // ボタンへ重ねて離した時の選択(v0.64.7)。キャンセル／メニュー外
@@ -20716,7 +21287,7 @@ private:
                                 if (result == 6) beginMergeSelect (index);
                                 else if (result == 1) openQuickEdit (index);
                                 else if (result == 4)
-                                { hotkeyCaptureQuickIndex = index; beginHotkeyCapture (3); }
+                                { hotkeyCaptureQuickIndex = index; hotkeyCaptureStableId = quickButtons[(size_t) index].stableId; beginHotkeyCapture (3); }
                                 else if (result == 5)
                                 {
                                     releaseAllKeyMomentary();
@@ -20751,6 +21322,16 @@ private:
                                     quickButtons.erase (quickButtons.begin() + index);
                                     auto shiftDown = [index] (int& v)
                                     { if (v > index) --v; };
+                                    if (hotkeyCaptureTarget == 3)
+                                    {
+                                        if (hotkeyCaptureQuickIndex == index)
+                                        {
+                                            hotkeyCaptureTarget = -1;
+                                            hotkeyCaptureQuickIndex = -1;
+                                            hotkeyCaptureStableId.clear();
+                                        }
+                                        else shiftDown (hotkeyCaptureQuickIndex);
+                                    }
                                     shiftDown (pressedQuickIndex);
                                     for (int& v : pressedHotkeyIndices) shiftDown (v);
                                     for (int& v : remotePressedIndices) shiftDown (v);
@@ -21339,9 +21920,79 @@ private:
                 "APO送信: エラー（状態を確認してください）",
                 "APO送信: Windows以外では使えません" };
             const int apoSt = juce::jlimit (0, 6, apoVcSender.getStatus());
-            const auto apoText = juce::String::fromUTF8 (apoTexts[apoSt]);
+            auto apoText = juce::String::fromUTF8 (apoTexts[apoSt]);
+            const auto diag = apoVcSender.getApoDiag();
+            #if JUCE_WINDOWS
+            const uint64_t nowTick = (uint64_t) GetTickCount64();
+           #else
+            const uint64_t nowTick = (uint64_t) juce::Time::getMillisecondCounter();
+           #endif
+            auto ageText = [] (uint64_t tick, uint64_t now) -> juce::String
+            {
+                if (tick == 0) return juce::String::fromUTF8 ("なし");
+                if (tick > now) return juce::String::fromUTF8 ("未来時刻");
+                const uint64_t age = now - tick;
+                if (age < 1000) return juce::String ((int) age) + "ms前";
+                return juce::String (age / 1000.0, 1) + juce::String::fromUTF8 ("秒前");
+            };
+            juce::String diagText;
+            if (! diag.present)
+            {
+                diagText = juce::String::fromUTF8 (
+                    "APO診断: Lock記録なし（APO未導入／PC再起動前／Discord等がまだマイクを開いていない）\n"
+                    "対応レートは44.1kHz・48kHz・96kHz自動判定です");
+            }
+            else
+            {
+                const char* modeTexts[] = { "対応外", "44.1kHzモード",
+                                            "48kHzモード", "96kHzモード" };
+                const char* reasonTexts[] = {
+                    "理由なし", "対応外レートのため素通し",
+                    "共有メモリを開けないため素通し",
+                    "共有メモリ未準備のため素通し",
+                    "送信OFF／heartbeat切れのため素通し",
+                    "差し替え中", "ストリーム終了（最後の記録）",
+                    "送信開始待ち" };
+                const int mode = juce::jlimit (0, 3, (int) diag.mode);
+                int reason = juce::jlimit (0, 7, (int) diag.reason);
+                const bool processStale = diag.locked != 0
+                    && diag.lastProcessTick != 0
+                    && diag.lastProcessTick <= nowTick
+                    && nowTick - diag.lastProcessTick > 1000;
+                if (diag.rate > 0)
+                    apoText += juce::String::fromUTF8 ("（APO実レート ")
+                             + juce::String ((int) diag.rate) + "Hz・"
+                             + juce::String::fromUTF8 (modeTexts[mode])
+                             + juce::String::fromUTF8 ("）");
+                diagText = juce::String::fromUTF8 ("APO診断: 実レート ")
+                    + juce::String ((int) diag.rate) + "Hz／"
+                    + juce::String::fromUTF8 (modeTexts[mode])
+                    + juce::String::fromUTF8 ("／")
+                    + (processStale && reason == 5
+                           ? juce::String::fromUTF8 ("ストリーム停止中（最後の記録）")
+                           : juce::String::fromUTF8 (reasonTexts[reason]))
+                    + juce::String::fromUTF8 ("／Lock ")
+                    + ageText (diag.lastLockTick, nowTick)
+                    + juce::String::fromUTF8 ("（#")
+                    + juce::String ((juce::int64) diag.lockSeq) + "）\n"
+                    + juce::String::fromUTF8 ("locked=")
+                    + juce::String ((int) diag.locked)
+                    + " active=" + juce::String ((int) diag.active)
+                    + " enabled=" + juce::String ((int) diag.senderEnabled)
+                    + " heartbeat=" + ageText (diag.heartbeatTick, nowTick)
+                    + juce::String::fromUTF8 ("／処理 ")
+                    + ageText (diag.lastProcessTick, nowTick)
+                    + juce::String::fromUTF8 ("／差替 ")
+                    + juce::String ((juce::int64) diag.replacedFrames)
+                    + juce::String::fromUTF8 ("f 枯渇 ")
+                    + juce::String ((juce::int64) diag.underruns)
+                    + juce::String::fromUTF8 (" 再同期 ")
+                    + juce::String ((juce::int64) diag.resyncs);
+            }
             if (apoStatusLabel.getText() != apoText)
                 apoStatusLabel.setText (apoText, juce::dontSendNotification);
+            if (apoDiagLabel.getText() != diagText)
+                apoDiagLabel.setText (diagText, juce::dontSendNotification);
         }
         {   // 配信バス→OBS直結の状態表示(v0.63)
             const char* obsTexts[] = {
@@ -22086,10 +22737,13 @@ private:
     juce::ToggleButton apoVcToggle {
         juce::String::fromUTF8 ("VCバスをAPOへ送る（Discord／ゲームVC）") };
     juce::Label apoStatusLabel;
+    juce::Label apoDiagLabel;
+    juce::TextButton apoDiagCopyButton {
+        juce::String::fromUTF8 ("診断をコピー") };
     SharedBusSender apoVcSender { SharedBusSender::Config {
         0x4C504153u, // 'LPAS' (ApoShared.hと同一)
         L"Global\\LatencyProbeApoProbeSharedV1",
-        L"Local\\LatencyProbeApoProbeSenderV1", true } };
+        L"Local\\LatencyProbeApoProbeSenderV1", true, true } };
     // 配信バス→OBS直結(v0.63): 既定OFF、設定「出力分け」タブ
     juce::ToggleButton obsStreamToggle {
         juce::String::fromUTF8 ("配信バスをOBSへ送る") };
@@ -22110,7 +22764,7 @@ private:
     juce::Label apoInstallStatusLabel, apoInstallNoteLabel;
     juce::ComboBox apoMicBox;
     juce::TextButton apoInstallButton {
-        juce::String::fromUTF8 ("APOを導入") };
+        juce::String::fromUTF8 ("APOを導入／更新") };
     juce::TextButton apoUninstallButton {
         juce::String::fromUTF8 ("元に戻す") };
     juce::TextButton apoInstallRefreshButton {
@@ -22208,6 +22862,7 @@ private:
     juce::String muteHotkey { "M" }, soloHotkey { "S" }, directHotkey { "D" };
     int hotkeyCaptureTarget = -1;    // -1=なし 0=M 1=SOLO 2=DIRECT 3=クイック
     int hotkeyCaptureQuickIndex = -1;
+    juce::String hotkeyCaptureStableId;
     juce::int64 hotkeyCaptureStartMs = 0; // 割り当て待ちの期限切れ用(v0.36.1)
     std::vector<int> pressedHotkeyIndices; // キーで押しているアンラッチ（複数同時押し可 v0.36.1）
     std::vector<juce::String> hotkeyDownDescs; // 押下中キー（オートリピート抑止 v0.36.1）
