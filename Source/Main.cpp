@@ -24,19 +24,19 @@
 // バージョン表示の正(v0.49)。以前はgetApplicationVersion()に
 // 0.45.1が固定されたまま更新されず、CMakeを上げてもタイトルが
 // 古いままだった。ここ1か所だけを更新すれば全窓に反映される。
-static constexpr const char* kAppVersion = "0.64.22";
+static constexpr const char* kAppVersion = "1.0.0";
 
 // 版別確認アイコン(v0.64.18): 配布案内(Discord/BOOTH/GitHub)の画像と
 // アプリ右上表示が一致するかで本物の目印にする。最終確認はSHA-256。
 // 生成: tools/make_verify_icon.py <version> (FNV-1a32("TVVSM-v"+版)から
 // パレット/形/ドット数/ストライプを決める)。次版ではスクリプト出力の
 // 定数をここへ差し替え、Assets/verify-v<版>.png も作り直す。
-static constexpr juce::uint32 kVerifyBg = 0xff1e2a1e;
-static constexpr juce::uint32 kVerifyFg = 0xff3ddc8e;
+static constexpr juce::uint32 kVerifyBg = 0xff2a1e3f;
+static constexpr juce::uint32 kVerifyFg = 0xffffa726;
 static constexpr juce::uint32 kVerifyDot = 0xffffffff;
-static constexpr int kVerifyShape = 1;  // 0円 1ひし形 2三角 3六角形
-static constexpr int kVerifyDots = 4;
-static constexpr int kVerifyStripe = 1; // 0なし 1斜線 2下バー
+static constexpr int kVerifyShape = 0;  // 0円 1ひし形 2三角 3六角形
+static constexpr int kVerifyDots = 2;
+static constexpr int kVerifyStripe = 2; // 0なし 1斜線 2下バー
 
 // ===== UIテーマ(v0.29、v0.38で洗練): 濃紺+シアン/紫、ポップだが
 // チープでない質感。色の意味は全画面で統一する:
